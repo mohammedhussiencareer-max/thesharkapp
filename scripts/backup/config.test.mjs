@@ -378,3 +378,44 @@ test('settlement-identity durable and scratch tables are registered for backup w
     );
   }
 });
+
+test('20261108090000_replay_checkpoint.sql revokes backup_reader helper grants inside the install transaction before accounting_scaling_ready and commit', () => {
+  const migration = readFileSync(
+    join(
+      repoRoot,
+      'supabase',
+      'migrations',
+      '20261108090000_replay_checkpoint.sql',
+    ),
+    'utf8',
+  );
+  const grantsPos = migration.indexOf('do $posting_helper_grants$');
+  const readyPos = migration.indexOf(
+    'create or replace function app.accounting_scaling_ready ()',
+  );
+  const commitMatches = [...migration.matchAll(/^\s*commit;\s*$/gm)];
+  assert.ok(grantsPos > 0, 'posting_helper_grants block must exist');
+  assert.ok(readyPos > 0, 'accounting_scaling_ready function must exist');
+  assert.equal(
+    commitMatches.length,
+    1,
+    'migration must have exactly one top-level commit;',
+  );
+  const commitPos = commitMatches[0].index;
+  assert.ok(
+    grantsPos < readyPos,
+    'posting_helper_grants must execute before accounting_scaling_ready() is enabled',
+  );
+  assert.ok(
+    readyPos < commitPos,
+    'accounting_scaling_ready() must be defined before commit;',
+  );
+  const trailing = migration
+    .slice(commitPos + commitMatches[0][0].length)
+    .trim();
+  assert.equal(
+    trailing,
+    '',
+    'no SQL statements may execute after the install transaction commit;',
+  );
+});

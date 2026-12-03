@@ -540,6 +540,11 @@ create table ledger_scratch.recompute_cover_pair (
   deficit_movement_id bigint not null,
   covered_qty numeric(20, 6) not null,
   value_adj numeric(14, 2) not null,
+  settlement_kind text null check (
+    settlement_kind in ('fifo', 'own_source', 'inactive')
+  ),
+  provisional_value numeric(14, 2),
+  inflow_value numeric(14, 2),
   primary key (inflow_movement_id, deficit_movement_id)
 );
 
@@ -575,7 +580,7 @@ from
 create table ledger_scratch.accounting_run_context (
   backend_pid integer not null,
   xact_id xid8 not null,
-  run_token uuid not null unique,
+  run_token uuid not null,
   entry_point text not null check (
     pg_catalog.length (pg_catalog.btrim (entry_point)) > 0
   ),
@@ -591,6 +596,14 @@ create table ledger_scratch.accounting_run_context (
   t_change timestamptz not null,
   window_start timestamptz not null,
   historical_authorized boolean not null default false,
+  posting_run_id bigint null,
+  active boolean not null default true,
+  source_kind text null,
+  source_id text null,
+  waste_reason text null,
+  report_class text null,
+  starting_balances jsonb not null default '{}'::jsonb,
+  work_t_change timestamptz null,
   entered_at timestamptz not null default pg_catalog.clock_timestamp (),
   primary key (backend_pid, xact_id)
 );
@@ -831,6 +844,8 @@ create table app.deficit_settlements (
 
 comment on table app.deficit_settlements is 'Canonical current head for each (deficit_piece_id, inflow_piece_id) settlement pair. Retained as inactive rows rather than deleted; carrier_shift_id is immutable once carrier_shift_resolved is true.';
 
+create index deficit_settlements_inflow_piece_idx on app.deficit_settlements (inflow_piece_id);
+
 create index deficit_settlements_active_inflow_idx on app.deficit_settlements (inflow_piece_id)
 where
   settled_qty > 0;
@@ -1050,6 +1065,8 @@ create table app.deficit_settlement_events (
   unique (settlement_id, event_no),
   unique (settlement_id, run_id)
 );
+
+create index deficit_settlement_events_run_idx on app.deficit_settlement_events (run_id, settlement_id);
 
 comment on table app.deficit_settlement_events is 'Append-only settlement lifecycle history. Records old and new economic and report-class state, including changes with no monetary deltas.';
 
@@ -1521,6 +1538,14 @@ begin
       and deficit.movement_id = v_rev.reverses_movement_id
       and event.run_id = v_rev.accounting_run_id
       and event.operation = 'remove'
+      and exists (
+        select 1 from app.deficit_settlement_event_deltas delta
+        where delta.event_id = event.id and delta.locus = 'deficit'
+          and delta.bucket = new.bucket
+          and delta.waste_reason is not distinct from new.waste_reason
+          and delta.report_class is not distinct from new.report_class
+          and delta.delta_amount = new.amount
+      )
       and event.new_kind = 'inactive'
       and event.new_qty = 0
       and event.new_provisional_value = 0
@@ -1825,6 +1850,10 @@ add constraint stock_movements_cap_offset_no_pair_chk check (
   )
 );
 
+create index stock_movements_accounting_run_item_idx on app.stock_movements (accounting_run_id, item_id) include (quantity, total_cost)
+where
+  accounting_run_id is not null;
+
 create index stock_movements_settlement_event_idx on app.stock_movements (settlement_event_id)
 where
   settlement_event_id is not null;
@@ -2062,36 +2091,48 @@ from
   authenticated,
   service_role;
 
-create function app.restatement_window_start (p_at timestamptz default null) returns timestamptz language sql stable security definer
+create function app.restatement_window_start (p_at timestamptz default null) returns timestamptz language plpgsql stable security definer
 set
-  search_path = '' as $$
-  select
-    (
-      (
-        (
-          coalesce(
-            p_at,
-            case
-              when coalesce(
-                pg_catalog.current_setting('app.t_change_chosen', true),
-                ''
-              ) = '1'
-              and coalesce(
-                pg_catalog.current_setting('app.t_change', true),
-                ''
-              ) <> '' then pg_catalog.current_setting('app.t_change', true)::timestamptz
-              else coalesce(
-                app.test_clock_pin (),
-                pg_catalog.clock_timestamp()
-              )
-            end
-          ) at time zone 'Africa/Cairo'
-        )::date - 34
-      )::timestamp
-    ) at time zone 'Africa/Cairo';
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_at timestamptz := p_at;
+  v_window timestamptz;
+begin
+  if v_at is null then
+    select
+      case
+        when ctx.active then ctx.window_start
+      end,
+      ctx.work_t_change
+    into
+      v_window,
+      v_at
+    from
+      ledger_scratch.accounting_run_context ctx
+    where
+      ctx.backend_pid = pg_catalog.pg_backend_pid()
+      and ctx.xact_id = pg_catalog.pg_current_xact_id_if_assigned()
+      and (
+        ctx.active
+        or ctx.work_t_change is not null
+      );
+
+    if v_window is not null then
+      return v_window;
+    end if;
+
+    if v_at is null then
+      v_at := coalesce(app.test_clock_pin (), pg_catalog.statement_timestamp());
+    end if;
+  end if;
+
+  return (((v_at at time zone 'Africa/Cairo')::date - 34)::timestamp) at time zone 'Africa/Cairo';
+end;
 $$;
 
-comment on function app.restatement_window_start (timestamptz) is 'Cairo midnight 34 days before the Cairo date of p_at. The window is that instant through the current Cairo date, inclusive. An effect at this instant is inside the window.';
+comment on function app.restatement_window_start (timestamptz) is 'Cairo midnight 34 days before the Cairo date of p_at (or the active accounting run window_start when p_at is null). Caller-settable GUCs are ignored; app.test_clock_pin is the only privileged override.';
 
 revoke all on function app.restatement_window_start (timestamptz)
 from
@@ -2102,34 +2143,39 @@ from
 
 create function app.note_change_instant () returns timestamptz language plpgsql security definer
 set
-  search_path = '' as $$
+  search_path = ''
+set
+  enable_seqscan = off as $$
 declare
   v_at timestamptz;
 begin
-  if coalesce(pg_catalog.current_setting('app.t_change_chosen', true), '') = '1'
-  and coalesce(pg_catalog.current_setting('app.t_change', true), '') <> '' then
-    return pg_catalog.current_setting('app.t_change', true)::timestamptz;
+  select
+    case
+      when ctx.active then ctx.t_change
+      else ctx.work_t_change
+    end
+  into v_at
+  from
+    ledger_scratch.accounting_run_context ctx
+  where
+    ctx.backend_pid = pg_catalog.pg_backend_pid()
+    and ctx.xact_id = pg_catalog.pg_current_xact_id_if_assigned()
+    and (
+      ctx.active
+      or ctx.work_t_change is not null
+    );
+
+  if v_at is not null then
+    return v_at;
   end if;
 
-  -- A pin set by an API role is not a chosen instant. Only the database
-  -- owner (the test session) can move the window, via app.test_clock.
-  v_at := coalesce(app.test_clock_pin (), pg_catalog.clock_timestamp());
-
-  perform pg_catalog.set_config('app.t_change', v_at::text, true);
-
-  perform pg_catalog.set_config('app.t_change_chosen', '1', true);
-
-  perform pg_catalog.set_config(
-    'app.restatement_window_start',
-    app.restatement_window_start (v_at)::text,
-    true
-  );
-
-  return v_at;
+  -- Only the database owner (the test session) can pin the clock via app.test_clock.
+  -- Outside an active run, match restatement_window_start(null) on statement_timestamp().
+  return coalesce(app.test_clock_pin (), pg_catalog.statement_timestamp());
 end;
 $$;
 
-comment on function app.note_change_instant () is 'The change instant of this transaction, taken once. A later call returns the same value. The window is computed from it.';
+comment on function app.note_change_instant () is 'Returns the single trusted change instant of the active accounting run (chosen once after locks), or the trusted server clock / app.test_clock_pin outside a run. Never reads or writes caller-settable session GUCs.';
 
 revoke all on function app.note_change_instant ()
 from
@@ -2273,11 +2319,14 @@ $$;
 
 create function app.accounting_run_enter (p_entry_point text) returns uuid language plpgsql security definer
 set
-  search_path = '' as $$
+  search_path = ''
+set
+  enable_seqscan = off as $$
 declare
   v_pid integer := pg_catalog.pg_backend_pid();
   v_xid xid8 := pg_catalog.pg_current_xact_id();
   v_token uuid;
+  v_work_t_change timestamptz;
   v_t_change timestamptz;
   v_window_start timestamptz;
 begin
@@ -2302,18 +2351,60 @@ begin
     where
       ctx.backend_pid = v_pid
       and ctx.xact_id = v_xid
+      and ctx.active
   ) then
     raise exception 'accounting run already active in this transaction'
       using errcode = '55000';
   end if;
 
-  if app.is_trusted_fixture_caller () then
-    v_t_change := app.test_clock_pin ();
-  end if;
+  select
+    ctx.work_t_change
+  into v_work_t_change
+  from
+    ledger_scratch.accounting_run_context ctx
+  where
+    ctx.backend_pid = v_pid
+    and ctx.xact_id = v_xid;
 
-  v_t_change := coalesce(v_t_change, pg_catalog.clock_timestamp());
+  v_t_change := coalesce(v_work_t_change, app.test_clock_pin (), pg_catalog.clock_timestamp());
   v_window_start := app.restatement_window_start (v_t_change);
   v_token := pg_catalog.gen_random_uuid();
+
+  -- The ledger lock serializes all use of these slots. Reclaim at 128 KB when
+  -- the current transaction itself has accumulated dead versions (an idle row
+  -- already exists for this xact_id), and cap cross-transaction bloat at 2 MB
+  -- so fresh single-run RPCs never hit TRUNCATE relcache churn during steady
+  -- state while long multi-run transactions keep PK chains short.
+  if (
+    pg_catalog.pg_relation_size('ledger_scratch.accounting_run_context'::regclass) > 131072
+    and exists (
+      select
+        1
+      from
+        ledger_scratch.accounting_run_context ctx
+      where
+        ctx.backend_pid = v_pid
+        and ctx.xact_id = v_xid
+        and not ctx.active
+    )
+  )
+  or pg_catalog.pg_relation_size('ledger_scratch.accounting_run_context'::regclass) > 2097152 then
+    truncate ledger_scratch.accounting_run_context;
+  end if;
+
+  -- A transaction may issue several owner statements. Reuse its idle
+  -- context slot so active lookups do not traverse dead duplicate index keys.
+  update ledger_scratch.accounting_run_context ctx set
+    run_token = v_token, entry_point = p_entry_point, phase = 'authorize',
+    t_change = v_t_change, window_start = v_window_start, historical_authorized = false,
+    posting_run_id = null, source_kind = null, source_id = null, waste_reason = null,
+    report_class = null, starting_balances = '{}'::jsonb, active = true,
+    entered_at = pg_catalog.clock_timestamp()
+  where ctx.backend_pid = v_pid and ctx.xact_id = v_xid and not ctx.active;
+
+  if found then
+    return v_token;
+  end if;
 
   insert into
     ledger_scratch.accounting_run_context (
@@ -2324,7 +2415,8 @@ begin
       phase,
       t_change,
       window_start,
-      historical_authorized
+      historical_authorized,
+      work_t_change
     )
   values
     (
@@ -2335,7 +2427,8 @@ begin
       'authorize',
       v_t_change,
       v_window_start,
-      false
+      false,
+      v_work_t_change
     );
 
   return v_token;
@@ -2361,7 +2454,7 @@ begin
     ledger_scratch.accounting_run_context ctx
   where
     ctx.backend_pid = v_pid
-    and ctx.xact_id = v_xid;
+    and ctx.xact_id = v_xid and ctx.active;
 
   if not found
   or p_run_token is null
@@ -2391,7 +2484,7 @@ begin
     phase = p_next_phase
   where
     ctx.backend_pid = v_pid
-    and ctx.xact_id = v_xid;
+    and ctx.xact_id = v_xid and ctx.active;
 end;
 $$;
 
@@ -2417,7 +2510,7 @@ begin
     ledger_scratch.accounting_run_context ctx
   where
     ctx.backend_pid = v_pid
-    and ctx.xact_id = v_xid;
+    and ctx.xact_id = v_xid and ctx.active;
 
   if not found then
     raise exception 'missing accounting run authority'
@@ -2458,7 +2551,7 @@ begin
     ledger_scratch.accounting_run_context ctx
   where
     ctx.backend_pid = v_pid
-    and ctx.xact_id = v_xid;
+    and ctx.xact_id = v_xid and ctx.active;
 
   if not found
   or p_run_token is null
@@ -2472,7 +2565,7 @@ begin
   delete from ledger_scratch.accounting_run_context ctx
   where
     ctx.backend_pid = v_pid
-    and ctx.xact_id = v_xid;
+    and ctx.xact_id = v_xid and ctx.active;
 end;
 $$;
 
@@ -3059,32 +3152,14 @@ from
 create function app.replay_note_window () returns void language plpgsql security definer
 set
   search_path = '' as $$
-declare
-  v_at timestamptz;
 begin
-  if coalesce(
-    pg_catalog.current_setting('app.restatement_window_start', true),
-    ''
-  ) <> '' then
-    return;
-  end if;
-
-  if coalesce(pg_catalog.current_setting('app.t_change_chosen', true), '') = '1'
-  and coalesce(pg_catalog.current_setting('app.t_change', true), '') <> '' then
-    v_at := pg_catalog.current_setting('app.t_change', true)::timestamptz;
-  else
-    v_at := coalesce(app.test_clock_pin (), pg_catalog.clock_timestamp());
-  end if;
-
-  perform pg_catalog.set_config(
-    'app.restatement_window_start',
-    app.restatement_window_start (v_at)::text,
-    true
-  );
+  -- The active accounting run context carries the single trusted window_start
+  -- chosen after locks; caller-settable session GUCs are no longer used.
+  return;
 end;
 $$;
 
-comment on function app.replay_note_window () is 'Makes the window visible to the cover loop for this transaction. Does not move an instant that was already chosen.';
+comment on function app.replay_note_window () is 'Retained no-op stub. The active accounting run context supplies the single trusted restatement window without session GUCs.';
 
 revoke all on function app.replay_note_window ()
 from
@@ -4835,7 +4910,7 @@ begin
       app.stock_movements sm
     where
       sm.id = p_movement_id
-      and sm.cover_inflow_movement_id is not null
+      and (sm.cover_inflow_movement_id is not null or sm.settlement_event_id is not null)
   ) then
     return;
   end if;
@@ -5113,6 +5188,7 @@ begin
     and first_leg.quantity = 0
     and first_leg.event_position is null
     and first_leg.cover_inflow_movement_id is null
+    and first_leg.settlement_event_id is null
     and second_leg.item_id = first_leg.item_id
     and second_leg.occurred_at = first_leg.occurred_at
     and second_leg.event_position = first_leg.id
@@ -5229,6 +5305,22 @@ begin
     join app.stock_movements carrier
       on carrier.cover_deficit_movement_id = piece.id
       and carrier.cover_inflow_movement_id is not null
+      and carrier.settlement_event_id is null
+      and carrier.movement_type = 'closed_period'::app.movement_type
+    where (carrier.occurred_at, coalesce(carrier.event_position, carrier.id))
+      < (p_at, p_transfer_id)
+    union all
+    select carrier.total_cost, carrier.closed_bucket
+    from pieces piece
+    join app.accounting_piece_keys pk
+      on pk.movement_id = piece.id
+    join app.deficit_settlements pair
+      on pair.deficit_piece_id = pk.id
+    join app.deficit_settlement_events ev
+      on ev.settlement_id = pair.id
+    join app.stock_movements carrier
+      on carrier.settlement_event_id = ev.id
+      and carrier.settlement_locus = 'inflow'
       and carrier.movement_type = 'closed_period'::app.movement_type
     where (carrier.occurred_at, coalesce(carrier.event_position, carrier.id))
       < (p_at, p_transfer_id)
@@ -5265,6 +5357,125 @@ from
   authenticated,
   service_role;
 
+create function app.reconcile_cover_transfers (
+  p_cause uuid,
+  p_item uuid,
+  p_deficit_id bigint,
+  p_inflow_at timestamptz,
+  p_inflow_event bigint
+) returns void language plpgsql security definer
+set
+  search_path = '' as $$
+declare
+  v_xfer record;
+  v_required numeric(14, 2);
+  v_posted_from numeric(14, 2);
+  v_extra numeric(14, 2);
+  v_xfer_shift text;
+  v_xfer_piece integer;
+begin
+  -- Reconcile the ordered source balance against this exact transfer.
+  for v_xfer in
+    select transfer.*
+    from app.cover_transfers (p_deficit_id) transfer
+    where (transfer.occurred_at, transfer.transfer_id)
+      > (p_inflow_at, p_inflow_event)
+    order by transfer.occurred_at, transfer.transfer_id
+  loop
+    v_required := app.cover_transfer_value (
+      v_xfer.order_id,
+      p_item,
+      v_xfer.from_bucket,
+      v_xfer.occurred_at,
+      v_xfer.transfer_id
+    );
+
+    select
+      coalesce(sum(sm.total_cost), 0),
+      coalesce(max(sm.piece_position), v_xfer.piece_position + 1)
+    into v_posted_from, v_xfer_piece
+    from
+      app.stock_movements sm
+      join app.closed_period_sources src on src.movement_id = sm.id
+    where
+      src.source_kind = 'order'
+      and src.source_id = v_xfer.order_id
+      and sm.item_id = p_item
+      and sm.movement_type = 'closed_period'::app.movement_type
+      and sm.closed_bucket = v_xfer.from_bucket
+      and sm.occurred_at = v_xfer.occurred_at
+      and (sm.id = v_xfer.transfer_id or sm.event_position = v_xfer.transfer_id)
+      and sm.quantity = 0
+      and sm.cover_inflow_movement_id is null
+      and sm.settlement_event_id is null;
+
+    v_extra := v_required - v_posted_from;
+
+    if v_extra = 0 then
+      continue;
+    end if;
+
+    v_xfer_shift := app.closed_containing_shift (v_xfer.occurred_at);
+
+    perform app.insert_closed_movement (
+      p_cause,
+      p_item,
+      v_xfer.occurred_at,
+      0,
+      v_extra,
+      v_xfer.from_bucket,
+      case
+        when v_xfer.from_bucket = 'waste' then 'waste'
+        when v_xfer.from_bucket = 'count' then 'count'
+        else 'sale'
+      end,
+      v_xfer_shift,
+      'order',
+      v_xfer.order_id,
+      null,
+      null,
+      null,
+      null,
+      null,
+      v_xfer.transfer_id,
+      v_xfer_piece + 2
+    );
+
+    perform app.insert_closed_movement (
+      p_cause,
+      p_item,
+      v_xfer.occurred_at,
+      0,
+      -v_extra,
+      v_xfer.to_bucket,
+      case
+        when v_xfer.to_bucket = 'waste' then 'waste'
+        when v_xfer.to_bucket = 'count' then 'count'
+        else 'sale'
+      end,
+      v_xfer_shift,
+      'order',
+      v_xfer.order_id,
+      null,
+      null,
+      null,
+      null,
+      null,
+      v_xfer.transfer_id,
+      v_xfer_piece + 3
+    );
+  end loop;
+
+end;
+$$;
+
+revoke all on function app.reconcile_cover_transfers (uuid, uuid, bigint, timestamptz, bigint)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 create function app.replay_write_cover_pairs (p_cause uuid) returns void language plpgsql security definer
 set
   search_path = '' as $$
@@ -5286,12 +5497,6 @@ declare
   v_n integer;
   v_sum numeric(14, 2);
   v_found boolean;
-  v_xfer record;
-  v_required numeric(14, 2);
-  v_posted_from numeric(14, 2);
-  v_extra numeric(14, 2);
-  v_xfer_shift text;
-  v_xfer_piece integer;
   v_walked_ids bigint[];
 begin
   v_cause := coalesce(p_cause, pg_catalog.gen_random_uuid ());
@@ -5332,6 +5537,7 @@ begin
           app.stock_movements sm
         where
           sm.movement_type = 'closed_period'::app.movement_type
+          and sm.settlement_event_id is null
           and sm.cover_inflow_movement_id is not null
           and sm.cover_inflow_movement_id = any (v_walked_ids)
       ) as posted
@@ -5352,7 +5558,8 @@ begin
     from
       ledger_scratch.recompute_cover_pair pair
     where
-      pair.value_adj <> 0
+      pair.settlement_kind is null
+      and pair.value_adj <> 0
   loop
     -- A resumed walk does not re-derive prefix covers. Their adjustments
     -- belong to those missing pairs, not to a suffix cover.
@@ -5384,6 +5591,7 @@ begin
     where
       adjustment.adjusts_movement_id = v_deficit_id
       and adjustment.movement_type = 'cost_adjustment'::app.movement_type
+      and adjustment.settlement_event_id is null
       and adjustment.total_cost <> 0;
 
     select
@@ -5421,6 +5629,7 @@ begin
                 app.stock_movements carrier
               where
                 carrier.movement_type = 'closed_period'::app.movement_type
+                and carrier.settlement_event_id is null
                 and carrier.cover_inflow_movement_id = pair.inflow_movement_id
                 and carrier.cover_deficit_movement_id = pair.deficit_movement_id
             ),
@@ -5431,6 +5640,7 @@ begin
           join app.stock_movements inflow on inflow.id = pair.inflow_movement_id
         where
           pair.deficit_movement_id = v_deficit_id
+          and pair.settlement_kind is null
       ) open_pair
     where
       open_pair.open_value <> 0;
@@ -5463,6 +5673,7 @@ begin
             value_adj = pair.value_adj - v_vals[v_j]
           where
             pair.deficit_movement_id = v_deficit_id
+          and pair.settlement_kind is null
             and pair.inflow_movement_id = v_inflows[v_j];
         end loop;
 
@@ -5484,6 +5695,7 @@ begin
           value_adj = pair.value_adj - v_adj[v_adj_i]
         where
           pair.deficit_movement_id = v_deficit_id
+          and pair.settlement_kind is null
           and pair.inflow_movement_id = v_inflows[v_i];
 
         v_vals[v_i] := v_vals[v_i] - v_adj[v_adj_i];
@@ -5502,6 +5714,7 @@ begin
       pair.value_adj
     from
       ledger_scratch.recompute_cover_pair pair
+    where pair.settlement_kind is null
     order by
       pair.inflow_movement_id,
       pair.deficit_movement_id
@@ -5513,6 +5726,7 @@ begin
       app.stock_movements sm
     where
       sm.movement_type = 'closed_period'::app.movement_type
+      and sm.settlement_event_id is null
       and sm.cover_inflow_movement_id = v_pair.inflow_movement_id
       and sm.cover_deficit_movement_id = v_pair.deficit_movement_id;
 
@@ -5562,96 +5776,8 @@ begin
     -- moves with it in this same transaction.
     perform app.note_recognized_cover (v_pair.deficit_movement_id, - v_delta);
 
-    -- Reconcile the ordered source balance against this exact transfer.
-    for v_xfer in
-      select transfer.*
-      from app.cover_transfers (v_pair.deficit_movement_id) transfer
-      where (transfer.occurred_at, transfer.transfer_id)
-        > (v_inflow.occurred_at, v_inflow.event_position)
-      order by transfer.occurred_at, transfer.transfer_id
-    loop
-      v_required := app.cover_transfer_value (
-        v_xfer.order_id,
-        v_inflow.item_id,
-        v_xfer.from_bucket,
-        v_xfer.occurred_at,
-        v_xfer.transfer_id
-      );
-
-      select
-        coalesce(sum(sm.total_cost), 0),
-        coalesce(max(sm.piece_position), v_xfer.piece_position + 1)
-      into v_posted_from, v_xfer_piece
-      from
-        app.stock_movements sm
-        join app.closed_period_sources src on src.movement_id = sm.id
-      where
-        src.source_kind = 'order'
-        and src.source_id = v_xfer.order_id
-        and sm.item_id = v_inflow.item_id
-        and sm.movement_type = 'closed_period'::app.movement_type
-        and sm.closed_bucket = v_xfer.from_bucket
-        and sm.occurred_at = v_xfer.occurred_at
-        and (sm.id = v_xfer.transfer_id or sm.event_position = v_xfer.transfer_id)
-        and sm.quantity = 0
-        and sm.cover_inflow_movement_id is null;
-
-      v_extra := v_required - v_posted_from;
-
-      if v_extra = 0 then
-        continue;
-      end if;
-
-      v_xfer_shift := app.closed_containing_shift (v_xfer.occurred_at);
-
-      perform app.insert_closed_movement (
-        v_cause,
-        v_inflow.item_id,
-        v_xfer.occurred_at,
-        0,
-        v_extra,
-        v_xfer.from_bucket,
-        case
-          when v_xfer.from_bucket = 'waste' then 'waste'
-          when v_xfer.from_bucket = 'count' then 'count'
-          else 'sale'
-        end,
-        v_xfer_shift,
-        'order',
-        v_xfer.order_id,
-        null,
-        null,
-        null,
-        null,
-        null,
-        v_xfer.transfer_id,
-        v_xfer_piece + 2
-      );
-
-      perform app.insert_closed_movement (
-        v_cause,
-        v_inflow.item_id,
-        v_xfer.occurred_at,
-        0,
-        -v_extra,
-        v_xfer.to_bucket,
-        case
-          when v_xfer.to_bucket = 'waste' then 'waste'
-          when v_xfer.to_bucket = 'count' then 'count'
-          else 'sale'
-        end,
-        v_xfer_shift,
-        'order',
-        v_xfer.order_id,
-        null,
-        null,
-        null,
-        null,
-        null,
-        v_xfer.transfer_id,
-        v_xfer_piece + 3
-      );
-    end loop;
+    perform app.reconcile_cover_transfers(v_cause, v_inflow.item_id, v_pair.deficit_movement_id,
+      v_inflow.occurred_at, v_inflow.event_position);
 
     perform app.invalidate_checkpoints_from (
       v_inflow.item_id,
@@ -7049,9 +7175,16 @@ create function app.finish_closed_cause (p_cause uuid, p_items uuid[]) returns v
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_item uuid;
   v_change timestamptz;
 begin
+  if (app.current_accounting_posting ()).id is null then
+    perform app.assert_ledger_write_allowed ();
+    perform app.lock_owner_sync_shares ();
+    v_posting_token := app.open_accounting_posting('finish_closed_cause', p_cause);
+  end if;
+
   v_change := app.note_change_instant ();
 
   foreach v_item in array p_items loop
@@ -7066,6 +7199,8 @@ begin
     p_cause,
     true
   );
+
+  perform app.finish_accounting_posting(v_posting_token);
 end;
 $$;
 
@@ -7095,6 +7230,7 @@ create function app.post_closed_document_correction (
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_cause uuid;
   v_change timestamptz;
   v_doc_at timestamptz;
@@ -7104,8 +7240,9 @@ begin
 
   perform app.lock_owner_sync_shares ();
 
-  v_change := app.note_change_instant ();
   v_cause := coalesce(p_cause, pg_catalog.gen_random_uuid ());
+  v_posting_token := app.open_accounting_posting('post_closed_document_correction', v_cause);
+  v_change := app.note_change_instant ();
 
   select
     sm.occurred_at
@@ -7177,6 +7314,7 @@ begin
 
   perform app.finish_closed_cause (v_cause, array[p_item_id]);
 
+  perform app.finish_accounting_posting(v_posting_token);
   return v_cause;
 end;
 $$;
@@ -7220,6 +7358,7 @@ create function app.post_closed_legs (p_cause uuid, p_legs jsonb) returns uuid l
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_cause uuid;
   v_change timestamptz;
   v_leg jsonb;
@@ -7230,8 +7369,9 @@ begin
 
   perform app.lock_owner_sync_shares ();
 
-  v_change := app.note_change_instant ();
   v_cause := coalesce(p_cause, pg_catalog.gen_random_uuid ());
+  v_posting_token := app.open_accounting_posting('post_closed_legs', v_cause);
+  v_change := app.note_change_instant ();
 
   for v_leg in
     select
@@ -7265,6 +7405,7 @@ begin
 
   perform app.finish_closed_cause (v_cause, v_items);
 
+  perform app.finish_accounting_posting(v_posting_token);
   return v_cause;
 end;
 $$;
@@ -7760,6 +7901,7 @@ create function app.post_closed_historical_order (
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_res jsonb;
   v_elem jsonb;
   v_item uuid;
@@ -7777,7 +7919,6 @@ declare
 begin
   perform app.assert_ledger_lock_held ();
 
-  v_change := app.note_change_instant ();
   v_res := app.resolve_order_requirements (p_order_id, null);
 
   if v_res ->> 'status' is distinct from 'ready' then
@@ -7872,6 +8013,8 @@ begin
   end loop;
 
   v_cause := pg_catalog.gen_random_uuid ();
+  v_posting_token := app.open_accounting_posting('post_closed_historical_order', v_cause, 'order', p_order_id);
+  v_change := app.note_change_instant ();
 
   for v_elem in
     select
@@ -7978,6 +8121,7 @@ begin
 
   perform app.finish_closed_cause (v_cause, v_items);
 
+  perform app.finish_accounting_posting(v_posting_token);
   return pg_catalog.jsonb_build_object(
     'outcome',
     'applied',
@@ -8229,8 +8373,6 @@ begin
 
   -- Serialize all ledger writes with a single fixed transaction-level advisory lock key.
   perform pg_catalog.pg_advisory_xact_lock(7342750000000000001::bigint);
-
-  perform app.note_change_instant ();
 end;
 $$;
 
@@ -8273,7 +8415,9 @@ begin
     ledger_scratch.replay_restore_plan,
     ledger_scratch.replay_probe_pieces;
   else
-    if pg_catalog.pg_relation_size('ledger_scratch.recompute_bal'::regclass) > 0 then
+    if pg_catalog.pg_relation_size('ledger_scratch.recompute_bal'::regclass) > 524288 then
+      truncate ledger_scratch.recompute_bal;
+    elsif pg_catalog.pg_relation_size('ledger_scratch.recompute_bal'::regclass) > 0 then
       delete from ledger_scratch.recompute_bal where item_id is not null;
     end if;
     if pg_catalog.pg_relation_size('ledger_scratch.recompute_def'::regclass) > 0 then
@@ -8303,7 +8447,9 @@ begin
     if pg_catalog.pg_relation_size('ledger_scratch.replay_restore_plan'::regclass) > 0 then
       delete from ledger_scratch.replay_restore_plan where checkpoint_id is not null;
     end if;
-    if pg_catalog.pg_relation_size('ledger_scratch.replay_probe_pieces'::regclass) > 0 then
+    if pg_catalog.pg_relation_size('ledger_scratch.replay_probe_pieces'::regclass) > 262144 then
+      truncate ledger_scratch.replay_probe_pieces;
+    elsif pg_catalog.pg_relation_size('ledger_scratch.replay_probe_pieces'::regclass) > 0 then
       delete from ledger_scratch.replay_probe_pieces where piece_seq is not null;
     end if;
   end if;
@@ -8338,6 +8484,7 @@ declare
   v_normal_qty numeric(20, 6);
   v_prov_qty numeric(20, 6);
   v_normal_cost numeric(14, 2);
+  v_certified app.movement_value_heads;
   v_prov_cost numeric(14, 2);
   v_base numeric(14, 2);
   v_piece integer := 0;
@@ -8384,7 +8531,21 @@ begin
   v_unit := app.assert_recompute_range (v_avg, 6, false);
   v_prov_unit := v_unit;
 
-  if p_forced_total is not null then
+  if not p_is_pending and p_movement_id > 0 and p_forced_total is null
+  and app.replay_keeps_certified_piece(p_item_id, p_occurred_at) then
+    select h.* into v_certified
+    from app.accounting_piece_keys k join app.movement_value_heads h on h.piece_id = k.id
+    where k.movement_id = p_movement_id;
+  end if;
+
+  if v_certified.piece_id is not null then
+    v_unit := v_certified.base_unit_cost;
+    v_prov_qty := v_certified.opened_deficit_qty;
+    v_prov_cost := -v_certified.opened_deficit_value;
+    v_prov_unit := coalesce(pg_catalog.round(v_certified.opened_deficit_value / nullif(v_prov_qty, 0), 6), v_unit);
+    v_normal_qty := p_out_qty - v_prov_qty;
+    v_normal_cost := v_certified.base_total - v_prov_cost;
+  elsif p_forced_total is not null then
     v_normal_qty := p_out_qty;
     v_prov_qty := 0;
     v_normal_cost := app.assert_recompute_range (p_forced_total, 2, true);
@@ -8861,6 +9022,7 @@ begin
             select 1 from app.stock_count_postings posting
             where posting.movement_id = sm.id
           )
+        order by sm.occurred_at, sm.id
         $explain$,
         v_resume.item_id,
         v_resume.cut_occurred_at
@@ -9163,6 +9325,278 @@ from
   authenticated,
   service_role;
 
+-- Count compensation values only the effective base. Settlement effects
+-- against an anchor reconcile through its own event, even on a member CA.
+create or replace function app.settle_count_anchors (p_cause uuid, p_item_ids uuid[]) returns void language plpgsql security definer
+set
+  search_path = '' as $$
+declare
+  a record;
+  v_posted_qty numeric(20, 6);
+  v_posted_value numeric(14, 2);
+  v_qty_diff numeric(20, 6);
+  v_val_diff numeric(14, 2);
+  v_new_id bigint;
+  v_target_id bigint;
+  v_target_type app.movement_type;
+  v_line_qty numeric(20, 6);
+  v_line_value numeric(14, 2);
+  v_prev_id bigint;
+  v_prev_qty numeric(20, 6);
+  v_prev_value numeric(14, 2);
+  v_compare_qty numeric(20, 6);
+  v_compare_value numeric(14, 2);
+begin
+  for a in
+    select
+      anchor.anchor_ord,
+      anchor.count_id,
+      anchor.line_no,
+      anchor.item_id,
+      anchor.counted_at,
+      anchor.shift_id,
+      anchor.expected_qty,
+      anchor.required_qty,
+      anchor.required_value
+    from
+      ledger_scratch.recompute_anchor anchor
+    where
+      anchor.item_id = any (p_item_ids)
+    order by
+      anchor.anchor_ord
+  loop
+    if a.required_qty is null
+    or a.required_value is null
+    or a.expected_qty is null then
+      perform app.raise_recompute_failure ('critical');
+    end if;
+
+    select
+      coalesce(sum(sm.quantity), 0),
+      coalesce(
+        sum(
+          sm.total_cost + coalesce(
+            (
+              select
+                sum(ca.total_cost)
+              from
+                app.stock_movements ca
+              where
+                ca.adjusts_movement_id = sm.id
+                and ca.movement_type = 'cost_adjustment'
+                and ca.settlement_event_id is null
+            ),
+            0
+          )
+        ),
+        0
+      )
+    into
+      v_posted_qty,
+      v_posted_value
+    from
+      app.stock_count_postings posting
+      join app.stock_movements sm on sm.id = posting.movement_id
+    where
+      posting.count_id = a.count_id
+      and posting.line_no = a.line_no
+      and sm.movement_type in ('count_adjustment', 'count_compensation');
+
+    v_qty_diff := app.assert_recompute_range (a.required_qty - v_posted_qty, 6, true);
+    v_val_diff := app.assert_recompute_range (a.required_value - v_posted_value, 2, true);
+
+    if v_qty_diff <> 0 then
+      insert into
+        app.stock_movements (
+          batch_id,
+          item_id,
+          movement_type,
+          occurred_at,
+          quantity,
+          unit_cost,
+          total_cost,
+          is_provisional,
+          shift_id,
+          source_type,
+          source_id
+        )
+      values
+        (
+          p_cause,
+          a.item_id,
+          'count_compensation',
+          a.counted_at,
+          v_qty_diff,
+          0,
+          v_val_diff,
+          false,
+          a.shift_id,
+          'recompute',
+          p_cause::text
+        )
+      returning
+        id into v_new_id;
+
+      insert into
+        app.stock_count_postings (movement_id, count_id, line_no, posting_role)
+      values
+        (v_new_id, a.count_id, a.line_no, 'compensation');
+
+      perform app.note_period_revision (
+        v_new_id,
+        a.shift_id,
+        'count',
+        v_val_diff,
+        a.item_id,
+        p_cause
+      );
+    elsif v_val_diff <> 0 then
+      select
+        sm.id,
+        sm.movement_type
+      into
+        v_target_id,
+        v_target_type
+      from
+        app.stock_count_postings posting
+        join app.stock_movements sm on sm.id = posting.movement_id
+      where
+        posting.count_id = a.count_id
+        and posting.line_no = a.line_no
+        and sm.movement_type in ('count_adjustment', 'count_compensation')
+      order by
+        sm.id
+      limit
+        1;
+
+      if v_target_id is null then
+        perform app.raise_recompute_failure ('critical');
+      end if;
+
+      insert into
+        app.stock_movements (
+          batch_id,
+          item_id,
+          movement_type,
+          occurred_at,
+          quantity,
+          unit_cost,
+          total_cost,
+          is_provisional,
+          adjusts_movement_id,
+          shift_id,
+          source_type,
+          source_id,
+          posting_bucket
+        )
+      values
+        (
+          p_cause,
+          a.item_id,
+          'cost_adjustment',
+          a.counted_at,
+          0,
+          0,
+          v_val_diff,
+          false,
+          v_target_id,
+          a.shift_id,
+          'recompute',
+          p_cause::text,
+          'count'
+        )
+      returning
+        id into v_new_id;
+
+      perform app.note_period_revision (
+        v_new_id,
+        a.shift_id,
+        app.profit_bucket (v_target_type),
+        v_val_diff,
+        a.item_id,
+        p_cause
+      );
+    end if;
+
+    select
+      line.delta_qty,
+      line.delta_value
+    into
+      v_line_qty,
+      v_line_value
+    from
+      app.stock_count_lines line
+    where
+      line.count_id = a.count_id
+      and line.line_no = a.line_no;
+
+    select
+      deriv.id,
+      deriv.required_qty,
+      deriv.required_value
+    into
+      v_prev_id,
+      v_prev_qty,
+      v_prev_value
+    from
+      app.stock_count_derivations deriv
+    where
+      deriv.count_id = a.count_id
+      and deriv.line_no = a.line_no
+    order by
+      deriv.id desc
+    limit
+      1;
+
+    if found then
+      v_compare_qty := v_prev_qty;
+      v_compare_value := v_prev_value;
+    else
+      v_prev_id := null;
+      v_compare_qty := v_line_qty;
+      v_compare_value := v_line_value;
+    end if;
+
+    if a.required_qty is distinct from v_compare_qty
+    or a.required_value is distinct from v_compare_value then
+      if exists (
+        select
+          1
+        from
+          app.stock_count_derivations deriv
+        where
+          deriv.count_id = a.count_id
+          and deriv.line_no = a.line_no
+          and deriv.cause_batch_id = p_cause
+      ) then
+        perform app.raise_recompute_failure ('critical');
+      end if;
+
+      insert into
+        app.stock_count_derivations (
+          count_id,
+          line_no,
+          expected_qty,
+          required_qty,
+          required_value,
+          cause_batch_id,
+          predecessor_id
+        )
+      values
+        (
+          a.count_id,
+          a.line_no,
+          a.expected_qty,
+          a.required_qty,
+          a.required_value,
+          p_cause,
+          v_prev_id
+        );
+    end if;
+  end loop;
+end;
+$$;
+
 create or replace function app.replay_execute (
   p_item_ids uuid[],
   p_pending jsonb,
@@ -9172,6 +9606,7 @@ create or replace function app.replay_execute (
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   r record;
   s record;
   sz record;
@@ -9221,6 +9656,7 @@ declare
   v_uncut_ids uuid[];
   v_before_sort_at timestamptz;
   v_cap_waived boolean;
+  v_bal_updated integer;
   v_probe_enabled boolean := app.replay_probe_is_enabled ();
 begin
   if p_pending is null then
@@ -9438,26 +9874,30 @@ begin
         coalesce(sm.piece_position, 0),
         coalesce(sm.engine_valued, false)
       from (
-        select sm.*
-        from app.stock_movements sm
-        where sm.item_id = %1$L
-          and sm.occurred_at > %2$L::timestamptz
-          %4$s
-          and sm.movement_type <> 'cost_adjustment'
-          and sm.reverses_movement_id is null
-          and sm.movement_type not in ('sale_reversal', 'waste_reversal')
-          and not exists (
-            select 1 from app.stock_movements rev
-            where rev.reverses_movement_id = sm.id
-          )
-          and not exists (
-            select 1 from app.stock_count_lines linked
-            where linked.movement_id = sm.id
-          )
-          and not exists (
-            select 1 from app.stock_count_postings posting
-            where posting.movement_id = sm.id
-          )
+        (
+          select sm.*
+          from app.stock_movements sm
+          where sm.item_id = %1$L
+            and sm.occurred_at > %2$L::timestamptz
+            %4$s
+            and sm.movement_type <> 'cost_adjustment'
+            and sm.reverses_movement_id is null
+            and sm.movement_type not in ('sale_reversal', 'waste_reversal')
+            and not exists (
+              select 1 from app.stock_movements rev
+              where rev.reverses_movement_id = sm.id
+            )
+            and not exists (
+              select 1 from app.stock_count_lines linked
+              where linked.movement_id = sm.id
+            )
+            and not exists (
+              select 1 from app.stock_count_postings posting
+              where posting.movement_id = sm.id
+            )
+          order by sm.occurred_at, sm.id
+          offset 0
+        )
         union
         select sm.*
         from app.stock_movements sm
@@ -10035,6 +10475,11 @@ begin
     return;
   end if;
 
+  if (app.current_accounting_posting ()).id is null
+  and exists (select 1 from ledger_scratch.recompute_cover_pair p where p.settlement_kind is not null) then
+    v_posting_token := app.open_accounting_posting('replay_execute', p_cause);
+  end if;
+
   if v_probe_enabled then
     update app.replay_read_probe probe
     set
@@ -10116,7 +10561,8 @@ begin
       app.stock_movements ca
     where
       ca.adjusts_movement_id = e.movement_id
-      and ca.movement_type = 'cost_adjustment';
+      and ca.movement_type = 'cost_adjustment'
+      and ca.settlement_event_id is null;
 
     v_required := e.base_total + e.cover_total;
     v_existing := v_stored_total + v_old;
@@ -10140,7 +10586,8 @@ begin
           adjusts_movement_id,
           shift_id,
           source_type,
-          source_id
+          source_id,
+          posting_bucket
         )
       values
         (
@@ -10155,7 +10602,12 @@ begin
           e.movement_id,
           v_shift,
           'recompute',
-          p_cause::text
+          p_cause::text,
+          case when e.cover_total = 0 and not exists (
+            select 1 from app.stock_movements legacy
+            where legacy.adjusts_movement_id = e.movement_id
+              and legacy.settlement_event_id is null and legacy.posting_bucket is null
+          ) then coalesce(app.profit_bucket(e.movement_type), v_fx_bucket, 'inventory') end
         )
       returning
         id into v_new_id;
@@ -10204,6 +10656,8 @@ begin
       1
     from
       ledger_scratch.recompute_cover_pair
+    where
+      settlement_kind is null
   )
   or (
     coalesce(pg_catalog.cardinality(v_walked_ids), 0) > 0
@@ -10214,12 +10668,15 @@ begin
         app.stock_movements sm
       where
         sm.movement_type = 'closed_period'::app.movement_type
+        and sm.settlement_event_id is null
         and sm.cover_inflow_movement_id is not null
         and sm.cover_inflow_movement_id = any (v_walked_ids)
     )
   ) then
     perform app.replay_write_cover_pairs (p_cause);
   end if;
+
+  perform app.publish_replayed_settlements(p_cause, v_walked_ids);
 
   -- Replace only the deficits this walk recomputed. The frozen prefix is
   -- not in the suffix and not in the rebuilt set, so those settled rows are
@@ -10464,6 +10921,75 @@ begin
     ib.item_id = b.item_id
     and ib.item_id = any (p_item_ids);
 
+  get diagnostics v_bal_updated = row_count;
+
+  if pg_catalog.jsonb_array_length(p_pending) = 0
+  and v_bal_updated < (
+    select
+      count(*)
+    from
+      ledger_scratch.recompute_bal b
+    where
+      b.item_id = any (p_item_ids)
+  ) then
+    insert into
+      app.item_balances (
+        item_id,
+        on_hand_qty,
+        on_hand_value,
+        avg_cost,
+        has_uncovered_deficit,
+        last_occurred_at
+      )
+    select
+      b.item_id,
+      b.on_hand_qty,
+      b.on_hand_value,
+      b.avg_cost,
+      exists (
+        select
+          1
+        from
+          app.provisional_deficits pd
+        where
+          pd.item_id = b.item_id
+          and pd.qty_uncovered > 0
+      ),
+      greatest(
+        (
+          select
+            max(sm.occurred_at)
+          from
+            app.stock_movements sm
+          where
+            sm.item_id = b.item_id
+            and sm.movement_type <> 'cost_adjustment'
+        ),
+        (
+          select
+            max(sc.counted_at + interval '1 microsecond')
+          from
+            app.stock_count_lines scl
+            join app.stock_counts sc on sc.id = scl.count_id
+          where
+            scl.item_id = b.item_id
+        )
+      )
+    from
+      ledger_scratch.recompute_bal b
+    where
+      b.item_id = any (p_item_ids)
+      and not exists (
+        select
+          1
+        from
+          app.item_balances existing
+        where
+          existing.item_id = b.item_id
+      )
+    on conflict (item_id) do nothing;
+  end if;
+
   -- A resumed item's checkpoint already holds the prefix totals and verified
   -- prefix reversals. Check only suffix reversals and suffix totals so a long
   -- frozen history (or unanalyzed unrelated rows) is never scanned.
@@ -10593,11 +11119,22 @@ begin
             sm.quantity,
             sm.total_cost
           from
-            app.stock_movements sm
-          where
-            sm.item_id = r.item_id
-            and sm.occurred_at > v_resume.cut_occurred_at
-            and sm.movement_type <> 'cost_adjustment'::app.movement_type
+            (
+              select
+                sm.quantity,
+                sm.total_cost
+              from
+                app.stock_movements sm
+              where
+                sm.item_id = r.item_id
+                and sm.occurred_at > v_resume.cut_occurred_at
+                and sm.movement_type <> 'cost_adjustment'::app.movement_type
+              order by
+                sm.occurred_at,
+                sm.id
+              offset
+                0
+            ) sm
           union all
           select
             sm.quantity,
@@ -10641,10 +11178,32 @@ begin
                 sm.quantity,
                 sm.total_cost
               from
+                (
+                  select
+                    sm.quantity,
+                    sm.total_cost
+                  from
+                    app.stock_movements sm
+                  where
+                    sm.item_id = %1$L::uuid
+                    and sm.occurred_at > %2$L::timestamptz
+                    and sm.movement_type <> 'cost_adjustment'
+                  order by
+                    sm.occurred_at,
+                    sm.id
+                  offset
+                    0
+                ) sm
+              union all
+              select
+                sm.quantity,
+                sm.total_cost
+              from
                 app.stock_movements sm
               where
-                sm.item_id = %L::uuid
-                and sm.occurred_at > %L::timestamptz
+                sm.item_id = %3$L::uuid
+                and sm.id > %4$L::bigint
+                and sm.occurred_at <= %5$L::timestamptz
                 and sm.movement_type <> 'cost_adjustment'
               union all
               select
@@ -10653,21 +11212,10 @@ begin
               from
                 app.stock_movements sm
               where
-                sm.item_id = %L::uuid
-                and sm.id > %L::bigint
-                and sm.occurred_at <= %L::timestamptz
-                and sm.movement_type <> 'cost_adjustment'
-              union all
-              select
-                sm.quantity,
-                sm.total_cost
-              from
-                app.stock_movements sm
-              where
-                sm.item_id = %L::uuid
+                sm.item_id = %6$L::uuid
                 and sm.movement_type = 'cost_adjustment'
-                and %L::bigint is not null
-                and sm.id > %L::bigint
+                and %7$L::bigint is not null
+                and sm.id > %8$L::bigint
             ) suffix
           $explain$,
           r.item_id,
@@ -10757,6 +11305,7 @@ begin
   end if;
 
   perform app.replay_publish_checkpoints (p_item_ids);
+  perform app.finish_accounting_posting(v_posting_token);
 
   if v_probe_enabled then
     perform app.replay_note_probe_ms ();
@@ -10829,7 +11378,10 @@ declare
   v_new_avg numeric(20, 6);
   r_def record;
   v_own bigint;
+  v_certified_inflow bigint;
+  v_certified record;
   v_closed_receipt boolean := false;
+  v_window timestamptz;
 begin
   if p_type = 'closed_period'::app.movement_type then
     declare
@@ -10885,28 +11437,173 @@ begin
     v_total := app.assert_recompute_range (p_total_cost, 2, false);
   end if;
 
+  -- A closed receipt with explicit settlements carries its certified amount
+  -- and allocations in an ordinary full walk. Activation's historical
+  -- publication continues through its existing worker route until round 8e.
+  if not p_is_pending and p_movement_id > 0
+  and app.replay_keeps_certified_piece(p_item_id, p_occurred_at) then
+    select k.id, h.base_total, h.base_unit_cost
+    into v_certified
+    from app.accounting_piece_keys k
+    join app.movement_value_heads h on h.piece_id = k.id
+    where k.movement_id = p_movement_id and exists (
+      select 1 from app.deficit_settlements pair
+      where pair.inflow_piece_id = k.id and pair.settlement_kind <> 'inactive'
+    );
+
+    if found then
+      v_certified_inflow := v_certified.id;
+      v_total := v_certified.base_total;
+      v_unit := v_certified.base_unit_cost;
+    end if;
+  end if;
+
   v_delta := v_total;
   v_remaining_qty := p_in_qty;
   v_remaining_value := v_total;
 
-  -- Q6. A return cancels every outstanding deficit of the returned source
-  -- before FIFO. The named movement may be an earlier covered row of the
-  -- same order; the deficits opened by a later increase of that source
-  -- still belong to it. The agreed value is already this row's total, so
-  -- that slice does not post another adjustment. Only the quantity still
-  -- remaining enters the ordinary cover loop.
-  select
-    src.source_id::bigint
-  into v_own
-  from
-    app.closed_period_sources src
-  where
-    src.movement_id = p_movement_id
-    and src.source_kind = 'return'
-    and src.source_id ~ '^[0-9]+$';
+  if v_certified_inflow is not null then
+    for v_certified in
+      select pair.settlement_kind, pair.settled_qty, pair.provisional_value, pair.inflow_value,
+        coalesce(d.movement_id, -a.anchor_ord) as deficit_movement_id
+      from app.deficit_settlements pair
+      join app.accounting_piece_keys d on d.id = pair.deficit_piece_id
+      left join ledger_scratch.recompute_anchor a on a.count_id = d.count_id and a.line_no = d.count_line_no
+      where pair.inflow_piece_id = v_certified_inflow and pair.settlement_kind <> 'inactive'
+      order by d.occurred_at, d.ord_class, d.event_position, d.piece_position, d.tie_breaker
+    loop
+      update ledger_scratch.recompute_def d set
+        qty_uncovered = d.qty_uncovered - v_certified.settled_qty,
+        value_uncovered = d.value_uncovered - v_certified.provisional_value
+      where d.movement_id = v_certified.deficit_movement_id
+        and d.qty_uncovered >= v_certified.settled_qty
+        and d.value_uncovered >= v_certified.provisional_value;
 
-  if v_own is not null
-  and v_remaining_qty > 0 then
+      if not found then
+        perform app.raise_recompute_failure('critical');
+      end if;
+
+      v_adj := case when v_certified.settlement_kind = 'fifo'
+        then v_certified.provisional_value - v_certified.inflow_value else 0 end;
+      v_remaining_qty := v_remaining_qty - v_certified.settled_qty;
+      v_remaining_value := v_remaining_value - v_certified.inflow_value;
+      v_delta := app.assert_recompute_range(v_delta + v_adj, 2, true);
+
+      insert into ledger_scratch.recompute_cover_pair (
+        deficit_movement_id, inflow_movement_id, settlement_kind, covered_qty, value_adj,
+        provisional_value, inflow_value
+      ) values (
+        v_certified.deficit_movement_id, p_movement_id, v_certified.settlement_kind,
+        v_certified.settled_qty, v_adj, v_certified.provisional_value, v_certified.inflow_value
+      );
+    end loop;
+  else
+    -- Q6. A return cancels every outstanding deficit of the returned source
+    -- before FIFO. The named movement may be an earlier covered row of the
+    -- same order; the deficits opened by a later increase of that source
+    -- still belong to it. The agreed value is already this row's total, so
+    -- that slice does not post another adjustment. Only the quantity still
+    -- remaining enters the ordinary cover loop.
+    select
+      src.source_id::bigint
+    into v_own
+    from
+      app.closed_period_sources src
+    where
+      src.movement_id = p_movement_id
+      and src.source_kind = 'return'
+      and src.source_id ~ '^[0-9]+$';
+
+    if v_own is not null
+    and v_remaining_qty > 0 then
+      for r_def in
+        select
+          d.movement_id,
+          d.qty_uncovered,
+          d.value_uncovered,
+          d.provisional_unit_cost,
+          d.occurred_at
+        from
+          ledger_scratch.recompute_def d
+        where
+          d.item_id = p_item_id
+          and d.qty_uncovered > 0
+          and (
+            d.movement_id = v_own
+            or exists (
+              select
+                1
+              from
+                app.order_cost_movement_links mine
+                join app.order_cost_movement_links sibling on sibling.order_id = mine.order_id
+                and sibling.item_id = mine.item_id
+              where
+                mine.movement_id = v_own
+                and sibling.movement_id = d.movement_id
+            )
+            or exists (
+              select
+                1
+              from
+                app.closed_period_sources mine
+                join app.closed_period_sources sibling on sibling.source_kind = mine.source_kind
+                and sibling.source_id = mine.source_id
+                and sibling.source_kind in ('order', 'waste')
+              where
+                mine.movement_id = v_own
+                and sibling.movement_id = d.movement_id
+            )
+            or exists (
+              select
+                1
+              from
+                app.waste_line_movements mine
+                join app.waste_line_movements sibling on sibling.document_id = mine.document_id
+              where
+                mine.movement_id = v_own
+                and sibling.movement_id = d.movement_id
+            )
+            or (
+              app.waste_piece_root (d.movement_id) is not null
+              and app.waste_piece_root (d.movement_id) = app.waste_piece_root (v_own)
+            )
+          )
+        order by
+          d.occurred_at asc,
+          d.ord_class asc,
+          d.event_position asc,
+          d.piece_position asc,
+          d.movement_id asc
+      loop
+        exit when v_remaining_qty <= 0;
+
+        select s.quantity, s.provisional_value, s.inflow_value
+        into strict v_covered_qty, v_covered_prov, v_covered_inflow
+        from app.settlement_slice(v_remaining_qty, v_remaining_value,
+          r_def.qty_uncovered, r_def.value_uncovered) s;
+
+        v_covered_inflow := app.assert_recompute_range (v_covered_inflow, 2, true);
+        v_covered_prov := app.assert_recompute_range (v_covered_prov, 2, true);
+
+        update ledger_scratch.recompute_def
+        set
+          qty_uncovered = qty_uncovered - v_covered_qty,
+          value_uncovered = value_uncovered - v_covered_prov
+        where
+          movement_id = r_def.movement_id;
+
+        if not p_is_pending and p_movement_id > 0 and r_def.movement_id > 0 then
+          insert into ledger_scratch.recompute_cover_pair
+            (deficit_movement_id, inflow_movement_id, settlement_kind, covered_qty, value_adj, provisional_value, inflow_value)
+          values (r_def.movement_id, p_movement_id, 'own_source',
+            v_covered_qty, 0, v_covered_prov, v_covered_inflow);
+        end if;
+
+        v_remaining_qty := v_remaining_qty - v_covered_qty;
+        v_remaining_value := v_remaining_value - v_covered_inflow;
+      end loop;
+    end if;
+
     for r_def in
       select
         d.movement_id,
@@ -10919,46 +11616,6 @@ begin
       where
         d.item_id = p_item_id
         and d.qty_uncovered > 0
-        and (
-          d.movement_id = v_own
-          or exists (
-            select
-              1
-            from
-              app.order_cost_movement_links mine
-              join app.order_cost_movement_links sibling on sibling.order_id = mine.order_id
-              and sibling.item_id = mine.item_id
-            where
-              mine.movement_id = v_own
-              and sibling.movement_id = d.movement_id
-          )
-          or exists (
-            select
-              1
-            from
-              app.closed_period_sources mine
-              join app.closed_period_sources sibling on sibling.source_kind = mine.source_kind
-              and sibling.source_id = mine.source_id
-              and sibling.source_kind in ('order', 'waste')
-            where
-              mine.movement_id = v_own
-              and sibling.movement_id = d.movement_id
-          )
-          or exists (
-            select
-              1
-            from
-              app.waste_line_movements mine
-              join app.waste_line_movements sibling on sibling.document_id = mine.document_id
-            where
-              mine.movement_id = v_own
-              and sibling.movement_id = d.movement_id
-          )
-          or (
-            app.waste_piece_root (d.movement_id) is not null
-            and app.waste_piece_root (d.movement_id) = app.waste_piece_root (v_own)
-          )
-        )
       order by
         d.occurred_at asc,
         d.ord_class asc,
@@ -10968,28 +11625,14 @@ begin
     loop
       exit when v_remaining_qty <= 0;
 
-      v_covered_qty := least(v_remaining_qty, r_def.qty_uncovered);
-
-      if v_covered_qty = v_remaining_qty then
-        v_covered_inflow := v_remaining_value;
-      else
-        v_covered_inflow := pg_catalog.round(
-          v_remaining_value * v_covered_qty / v_remaining_qty,
-          2
-        );
-      end if;
-
-      if v_covered_qty = r_def.qty_uncovered then
-        v_covered_prov := r_def.value_uncovered;
-      else
-        v_covered_prov := pg_catalog.round(
-          r_def.value_uncovered * v_covered_qty / r_def.qty_uncovered,
-          2
-        );
-      end if;
+      select s.quantity, s.provisional_value, s.inflow_value
+      into strict v_covered_qty, v_covered_prov, v_covered_inflow
+      from app.settlement_slice(v_remaining_qty, v_remaining_value,
+        r_def.qty_uncovered, r_def.value_uncovered) s;
 
       v_covered_inflow := app.assert_recompute_range (v_covered_inflow, 2, true);
       v_covered_prov := app.assert_recompute_range (v_covered_prov, 2, true);
+      v_adj := app.assert_recompute_range (-(v_covered_inflow - v_covered_prov), 2, true);
 
       update ledger_scratch.recompute_def
       set
@@ -10998,202 +11641,166 @@ begin
       where
         movement_id = r_def.movement_id;
 
+      if not p_is_pending
+      and (r_def.movement_id > 0 or exists (
+        select 1 from ledger_scratch.recompute_anchor a
+        join app.accounting_piece_keys k on k.count_id = a.count_id and k.count_line_no = a.line_no
+        where a.anchor_ord = -r_def.movement_id
+      ))
+      and (p_movement_id > 0 or exists (
+        select 1 from ledger_scratch.recompute_anchor a
+        join app.accounting_piece_keys k on k.count_id = a.count_id and k.count_line_no = a.line_no
+        where a.anchor_ord = -p_movement_id
+      ))
+      and app.settlement_replay_has_exact_identity(r_def.movement_id, p_movement_id) then
+        insert into ledger_scratch.recompute_cover_pair
+          (deficit_movement_id, inflow_movement_id, settlement_kind, covered_qty, value_adj, provisional_value, inflow_value)
+        values (r_def.movement_id, p_movement_id, 'fifo',
+          v_covered_qty, v_adj, v_covered_prov, v_covered_inflow);
+      elsif r_def.occurred_at < coalesce(v_window, app.restatement_window_start ()) then
+        v_window := coalesce(v_window, app.restatement_window_start ());
+        insert into
+          ledger_scratch.recompute_cover_pair (
+            inflow_movement_id,
+            deficit_movement_id,
+            covered_qty,
+            value_adj
+          )
+        values
+          (
+            p_movement_id,
+            r_def.movement_id,
+            v_covered_qty,
+            v_adj
+          )
+        on conflict (inflow_movement_id, deficit_movement_id) do update
+        set
+          covered_qty = ledger_scratch.recompute_cover_pair.covered_qty + excluded.covered_qty,
+          value_adj = ledger_scratch.recompute_cover_pair.value_adj + excluded.value_adj;
+
+        -- The carrier holds the new cover. Covers already in the frozen prefix
+        -- stay on the deficit, the same way an in-window resume seeds them, so
+        -- this write does not reverse a legitimate earlier adjustment.
+        insert into
+          ledger_scratch.recompute_effect (
+            movement_id,
+            item_id,
+            movement_type,
+            base_total,
+            unit_cost,
+            cover_total
+          )
+        select
+          sm.id,
+          sm.item_id,
+          sm.movement_type,
+          sm.total_cost,
+          coalesce(sm.unit_cost, 0),
+          coalesce(
+            (
+              select
+                sum(adjustment.total_cost)
+              from
+                app.stock_movements adjustment
+              where
+                adjustment.adjusts_movement_id = sm.id
+                and adjustment.movement_type = 'cost_adjustment'::app.movement_type
+                and adjustment.settlement_event_id is null
+            ),
+            0
+          )
+        from
+          app.stock_movements sm
+        where
+          sm.id = r_def.movement_id
+          and not exists (
+            select
+              1
+            from
+              ledger_scratch.recompute_effect existing
+            where
+              existing.movement_id = sm.id
+          );
+
+        -- replay_outflow seeds cover_total at 0, and a full walk already has
+        -- that row, so the insert above does not run. The posted adjustments
+        -- are the frozen cover. Leaving 0 makes the writer reverse them and
+        -- post the same cover again on the old inflow.
+        update ledger_scratch.recompute_effect effect
+        set
+          cover_total = coalesce(
+            (
+              select
+                sum(adjustment.total_cost)
+              from
+                app.stock_movements adjustment
+              where
+                adjustment.adjusts_movement_id = effect.movement_id
+                and adjustment.movement_type = 'cost_adjustment'::app.movement_type
+                and adjustment.settlement_event_id is null
+            ),
+            0
+          )
+        where
+          effect.movement_id = r_def.movement_id;
+      else
+        -- A resume does not re-walk the deficit, so its effect row is absent.
+        -- The stored total omits covers already posted. Start from those
+        -- adjustments so this walk adds only the new cover.
+        insert into
+          ledger_scratch.recompute_effect (
+            movement_id,
+            item_id,
+            movement_type,
+            base_total,
+            unit_cost,
+            cover_total
+          )
+        select
+          sm.id,
+          sm.item_id,
+          sm.movement_type,
+          sm.total_cost,
+          coalesce(sm.unit_cost, 0),
+          coalesce(
+            (
+              select
+                sum(adjustment.total_cost)
+              from
+                app.stock_movements adjustment
+              where
+                adjustment.adjusts_movement_id = sm.id
+                and adjustment.movement_type = 'cost_adjustment'::app.movement_type
+                and adjustment.settlement_event_id is null
+            ),
+            0
+          )
+        from
+          app.stock_movements sm
+        where
+          sm.id = r_def.movement_id
+          and not exists (
+            select
+              1
+            from
+              ledger_scratch.recompute_effect existing
+            where
+              existing.movement_id = sm.id
+          );
+
+        update ledger_scratch.recompute_effect
+        set
+          cover_total = app.assert_recompute_range (cover_total + v_adj, 2, true)
+        where
+          movement_id = r_def.movement_id;
+      end if;
+
       v_remaining_qty := v_remaining_qty - v_covered_qty;
       v_remaining_value := v_remaining_value - v_covered_inflow;
+      v_delta := app.assert_recompute_range (v_delta + v_adj, 2, true);
     end loop;
+
   end if;
-
-  for r_def in
-    select
-      d.movement_id,
-      d.qty_uncovered,
-      d.value_uncovered,
-      d.provisional_unit_cost,
-      d.occurred_at
-    from
-      ledger_scratch.recompute_def d
-    where
-      d.item_id = p_item_id
-      and d.qty_uncovered > 0
-    order by
-      d.occurred_at asc,
-      d.ord_class asc,
-      d.event_position asc,
-      d.piece_position asc,
-      d.movement_id asc
-  loop
-    exit when v_remaining_qty <= 0;
-
-    v_covered_qty := least(v_remaining_qty, r_def.qty_uncovered);
-
-    if v_covered_qty = v_remaining_qty then
-      v_covered_inflow := v_remaining_value;
-    else
-      v_covered_inflow := pg_catalog.round(
-        v_remaining_value * v_covered_qty / v_remaining_qty,
-        2
-      );
-    end if;
-
-    if v_covered_qty = r_def.qty_uncovered then
-      v_covered_prov := r_def.value_uncovered;
-    else
-      v_covered_prov := pg_catalog.round(
-        r_def.value_uncovered * v_covered_qty / r_def.qty_uncovered,
-        2
-      );
-    end if;
-
-    v_covered_inflow := app.assert_recompute_range (v_covered_inflow, 2, true);
-    v_covered_prov := app.assert_recompute_range (v_covered_prov, 2, true);
-    v_adj := app.assert_recompute_range (-(v_covered_inflow - v_covered_prov), 2, true);
-
-    update ledger_scratch.recompute_def
-    set
-      qty_uncovered = qty_uncovered - v_covered_qty,
-      value_uncovered = value_uncovered - v_covered_prov
-    where
-      movement_id = r_def.movement_id;
-
-    if coalesce(pg_catalog.current_setting('app.restatement_window_start', true), '') <> ''
-    and r_def.occurred_at < pg_catalog.current_setting('app.restatement_window_start', true)::timestamptz then
-      insert into
-        ledger_scratch.recompute_cover_pair (
-          inflow_movement_id,
-          deficit_movement_id,
-          covered_qty,
-          value_adj
-        )
-      values
-        (
-          p_movement_id,
-          r_def.movement_id,
-          v_covered_qty,
-          v_adj
-        )
-      on conflict (inflow_movement_id, deficit_movement_id) do update
-      set
-        covered_qty = ledger_scratch.recompute_cover_pair.covered_qty + excluded.covered_qty,
-        value_adj = ledger_scratch.recompute_cover_pair.value_adj + excluded.value_adj;
-
-      -- The carrier holds the new cover. Covers already in the frozen prefix
-      -- stay on the deficit, the same way an in-window resume seeds them, so
-      -- this write does not reverse a legitimate earlier adjustment.
-      insert into
-        ledger_scratch.recompute_effect (
-          movement_id,
-          item_id,
-          movement_type,
-          base_total,
-          unit_cost,
-          cover_total
-        )
-      select
-        sm.id,
-        sm.item_id,
-        sm.movement_type,
-        sm.total_cost,
-        coalesce(sm.unit_cost, 0),
-        coalesce(
-          (
-            select
-              sum(adjustment.total_cost)
-            from
-              app.stock_movements adjustment
-            where
-              adjustment.adjusts_movement_id = sm.id
-              and adjustment.movement_type = 'cost_adjustment'::app.movement_type
-          ),
-          0
-        )
-      from
-        app.stock_movements sm
-      where
-        sm.id = r_def.movement_id
-        and not exists (
-          select
-            1
-          from
-            ledger_scratch.recompute_effect existing
-          where
-            existing.movement_id = sm.id
-        );
-
-      -- replay_outflow seeds cover_total at 0, and a full walk already has
-      -- that row, so the insert above does not run. The posted adjustments
-      -- are the frozen cover. Leaving 0 makes the writer reverse them and
-      -- post the same cover again on the old inflow.
-      update ledger_scratch.recompute_effect effect
-      set
-        cover_total = coalesce(
-          (
-            select
-              sum(adjustment.total_cost)
-            from
-              app.stock_movements adjustment
-            where
-              adjustment.adjusts_movement_id = effect.movement_id
-              and adjustment.movement_type = 'cost_adjustment'::app.movement_type
-          ),
-          0
-        )
-      where
-        effect.movement_id = r_def.movement_id;
-    else
-      -- A resume does not re-walk the deficit, so its effect row is absent.
-      -- The stored total omits covers already posted. Start from those
-      -- adjustments so this walk adds only the new cover.
-      insert into
-        ledger_scratch.recompute_effect (
-          movement_id,
-          item_id,
-          movement_type,
-          base_total,
-          unit_cost,
-          cover_total
-        )
-      select
-        sm.id,
-        sm.item_id,
-        sm.movement_type,
-        sm.total_cost,
-        coalesce(sm.unit_cost, 0),
-        coalesce(
-          (
-            select
-              sum(adjustment.total_cost)
-            from
-              app.stock_movements adjustment
-            where
-              adjustment.adjusts_movement_id = sm.id
-              and adjustment.movement_type = 'cost_adjustment'::app.movement_type
-          ),
-          0
-        )
-      from
-        app.stock_movements sm
-      where
-        sm.id = r_def.movement_id
-        and not exists (
-          select
-            1
-          from
-            ledger_scratch.recompute_effect existing
-          where
-            existing.movement_id = sm.id
-        );
-
-      update ledger_scratch.recompute_effect
-      set
-        cover_total = app.assert_recompute_range (cover_total + v_adj, 2, true)
-      where
-        movement_id = r_def.movement_id;
-    end if;
-
-    v_remaining_qty := v_remaining_qty - v_covered_qty;
-    v_remaining_value := v_remaining_value - v_covered_inflow;
-    v_delta := app.assert_recompute_range (v_delta + v_adj, 2, true);
-  end loop;
 
   v_prior_pos := greatest(v_pre_qty, 0::numeric);
   v_value_after := case
@@ -11835,6 +12442,31 @@ begin
             join app.stock_movements carrier on carrier.cover_deficit_movement_id = sm.id
             and carrier.movement_type = 'closed_period'::app.movement_type
             and carrier.cover_inflow_movement_id is not null
+            and carrier.settlement_event_id is null
+          where
+            link.order_id = p_order_id
+            and sm.movement_type <> 'cost_adjustment'::app.movement_type
+          union all
+          select
+            sm.item_id,
+            case
+              when sm.movement_type = 'waste'::app.movement_type
+              or sm.closed_bucket = 'waste' then 'waste'
+              else 'cogs'
+            end as bucket,
+            0,
+            carrier.total_cost
+          from
+            app.order_cost_movement_links link
+            join app.order_cost_state head on head.order_id = link.order_id
+            and head.owner_application_id = link.application_id
+            join app.stock_movements sm on sm.id = link.movement_id
+            join app.accounting_piece_keys pk on pk.movement_id = sm.id
+            join app.deficit_settlements pair on pair.deficit_piece_id = pk.id
+            join app.deficit_settlement_events ev on ev.settlement_id = pair.id
+            join app.stock_movements carrier on carrier.settlement_event_id = ev.id
+            and carrier.settlement_locus = 'inflow'
+            and carrier.movement_type = 'closed_period'::app.movement_type
           where
             link.order_id = p_order_id
             and sm.movement_type <> 'cost_adjustment'::app.movement_type
@@ -11866,6 +12498,7 @@ create function app.post_closed_order_difference (
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_cause uuid;
   v_elem jsonb;
   v_item uuid;
@@ -11897,9 +12530,14 @@ declare
 begin
   perform app.assert_ledger_lock_held ();
 
+  v_cause := coalesce(p_cause, pg_catalog.gen_random_uuid ());
+  if (app.current_accounting_posting ()).id is null then
+    perform app.lock_owner_sync_shares ();
+    v_posting_token := app.open_accounting_posting('post_closed_order_difference', v_cause, 'order', p_order_id);
+  end if;
+
   perform app.seed_order_recognized (p_order_id);
 
-  v_cause := coalesce(p_cause, pg_catalog.gen_random_uuid ());
   v_other := case
     when p_bucket = 'waste' then 'cogs'
     else 'waste'
@@ -12343,9 +12981,11 @@ begin
   end if;
 
   if v_posted then
+    perform app.finish_accounting_posting(v_posting_token);
     return v_cause;
   end if;
 
+  perform app.finish_accounting_posting(v_posting_token);
   return null;
 end;
 $$;
@@ -12390,8 +13030,14 @@ declare
   v_shift text;
   v_old_reason text;
   v_chain uuid;
+  v_posting_token uuid;
 begin
   perform app.assert_ledger_write_allowed ();
+
+  if (app.current_accounting_posting ()).id is null then
+    perform app.lock_owner_sync_shares ();
+    v_posting_token := app.open_accounting_posting('apply_closed_waste_delta', v_cause, 'waste', p_predecessor::text, p_reason, 'manual');
+  end if;
 
   v_root := p_predecessor;
 
@@ -12506,6 +13152,32 @@ begin
         join app.stock_movements carrier on carrier.cover_deficit_movement_id = piece.id
         and carrier.movement_type = 'closed_period'::app.movement_type
         and carrier.cover_inflow_movement_id is not null
+        and carrier.settlement_event_id is null
+      union all
+      select
+        piece.item_id,
+        0::numeric as quantity,
+        carrier.total_cost
+      from
+        (
+          select
+            base.id,
+            base.item_id
+          from
+            base
+          union all
+          select
+            reversal.id,
+            reversal.item_id
+          from
+            reversal
+        ) piece
+        join app.accounting_piece_keys pk on pk.movement_id = piece.id
+        join app.deficit_settlements pair on pair.deficit_piece_id = pk.id
+        join app.deficit_settlement_events ev on ev.settlement_id = pair.id
+        join app.stock_movements carrier on carrier.settlement_event_id = ev.id
+        and carrier.settlement_locus = 'inflow'
+        and carrier.movement_type = 'closed_period'::app.movement_type
     )
   select
     'waste',
@@ -13008,11 +13680,13 @@ begin
       )
     );
 
+    perform app.finish_accounting_posting(v_posting_token);
     return v_cause;
   end if;
 
   -- An explanation-only correction and a zero-cost reason change post no
   -- movement. The document still needs a batch id.
+  perform app.finish_accounting_posting(v_posting_token);
   return v_cause;
 end;
 $$;
@@ -13030,6 +13704,7 @@ create function app.post_accumulated_closed_span (p_span_id bigint, p_order_ids 
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_order record;
   v_res jsonb;
   v_batch uuid;
@@ -13053,6 +13728,8 @@ begin
   ) then
     return;
   end if;
+
+  v_posting_token := app.open_accounting_posting('post_accumulated_closed_span', v_cause);
 
   for v_order in
     select
@@ -13150,6 +13827,7 @@ begin
     );
   end if;
 
+  perform app.finish_accounting_posting(v_posting_token);
   perform pg_catalog.set_config('app.span_cause', '', true);
 end;
 $$;
@@ -13183,6 +13861,10 @@ declare
   v_span record;
   v_span_orders text[];
   v_span_times timestamptz[];
+  v_work_at timestamptz;
+  v_work_window timestamptz;
+  v_pid integer;
+  v_xid xid8;
   v_n integer;
   v_result jsonb;
   v_gen integer;
@@ -13244,8 +13926,6 @@ begin
     return pg_catalog.jsonb_build_object('status', 'busy');
   end if;
 
-  perform app.note_change_instant ();
-
   begin
     lock table app.pos_sync_runs in share mode;
   exception
@@ -13306,6 +13986,55 @@ begin
   -- maintenance: it expands a span slice and returns the head, so every order
   -- that is processed has a caller who can report its failure.
   v_order := p_order_id;
+
+  -- Capture one post-lock instant for the entire run_accounting_work call
+  -- (both span slice classification/publication and queued order posting).
+  v_pid := pg_catalog.pg_backend_pid ();
+  v_xid := pg_catalog.pg_current_xact_id ();
+  v_work_at := coalesce(app.test_clock_pin (), pg_catalog.clock_timestamp ());
+  v_work_window := app.restatement_window_start (v_work_at);
+
+  delete from ledger_scratch.accounting_run_context ctx
+  where
+    ctx.backend_pid = v_pid
+    and ctx.xact_id <> v_xid;
+
+  update ledger_scratch.accounting_run_context ctx
+  set
+    work_t_change = v_work_at
+  where
+    ctx.backend_pid = v_pid
+    and ctx.xact_id = v_xid
+    and not ctx.active;
+
+  if not found then
+    insert into
+      ledger_scratch.accounting_run_context (
+        backend_pid,
+        xact_id,
+        run_token,
+        entry_point,
+        phase,
+        t_change,
+        window_start,
+        historical_authorized,
+        active,
+        work_t_change
+      )
+    values
+      (
+        v_pid,
+        v_xid,
+        pg_catalog.gen_random_uuid (),
+        'run_accounting_work',
+        'authorize',
+        v_work_at,
+        v_work_window,
+        false,
+        false,
+        v_work_at
+      );
+  end if;
 
   -- One bounded slice of one rederive span. Tests may lower the bound.
   v_slice := 100;
@@ -13407,7 +14136,7 @@ begin
     from
       pg_catalog.generate_subscripts(v_span_orders, 1) as slice (idx)
     where
-      v_span_times[slice.idx] < app.restatement_window_start ()
+      v_span_times[slice.idx] < v_work_window
     on conflict (span_id, order_id) do nothing;
 
     perform app.enqueue_accounting_event (
@@ -13420,12 +14149,13 @@ begin
     from
       pg_catalog.generate_subscripts(v_span_orders, 1) as slice (idx)
     where
-      v_span_times[slice.idx] >= app.restatement_window_start ()
+      v_span_times[slice.idx] >= v_work_window
     order by
       v_span_orders[slice.idx];
 
     -- Publish this slice before the cursor moves, in this same transaction.
-    -- A later slice must not re-evaluate orders this slice already committed.
+    -- post_accumulated_closed_span opens a run only when closed rows exist,
+    -- reusing v_work_at from accounting_run_context.
     perform app.post_accumulated_closed_span (v_span.id, v_span_orders);
 
     update app.accounting_rederive_spans sp
@@ -13715,6 +14445,13 @@ begin
   values
     (p_attempt_id, v_status)
   on conflict (attempt_id) do nothing;
+
+  update ledger_scratch.accounting_run_context ctx
+  set
+    work_t_change = null
+  where
+    ctx.backend_pid = v_pid
+    and ctx.xact_id = v_xid;
 
   return pg_catalog.jsonb_build_object(
     'status',
@@ -14117,6 +14854,7 @@ create or replace function app.process_order_accounting (
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   c_algorithm constant integer := 1;
   v_start timestamptz;
   v_input record;
@@ -14844,6 +15582,14 @@ begin
     v_kind := 'posting';
 
     begin
+      v_posting_token := app.open_accounting_posting(
+        'process_order_accounting',
+        pg_catalog.gen_random_uuid(),
+        'order',
+        p_order_id,
+        null,
+        case when v_disposition = 'prepared_waste' then 'prepared_waste' end
+      );
       v_closed_post := not exists (
         select
           1
@@ -14923,7 +15669,8 @@ begin
 
         if coalesce(pg_catalog.array_length(v_retire_ids, 1), 0) > 0 then
           v_retire_batch := pg_catalog.gen_random_uuid ();
-          v_reversal := app.retire_movements (v_retire_ids, v_retire_batch);
+          v_reversal := app.retire_movement_bases(v_retire_ids, v_retire_batch,
+            v_disposition not in ('sale', 'prepared_waste'));
         end if;
       end if;
 
@@ -14959,7 +15706,7 @@ begin
           v_event
         );
 
-        v_batch := app.post_engine_outflows (v_lines);
+        v_batch := app.post_engine_outflow_bases(v_lines, v_retire_batch);
       end if;
     exception
       when sqlstate 'P0001' then
@@ -15300,6 +16047,7 @@ begin
       ds.order_id = p_order_id;
   end if;
 
+  perform app.finish_accounting_posting(v_posting_token);
   return pg_catalog.jsonb_build_object(
     'outcome',
     case
@@ -16240,6 +16988,7 @@ create or replace function app.post_backdated_batch (p_batch_id uuid, p_pending 
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   e record;
   r record;
   v_seed uuid[] := '{}'::uuid[];
@@ -16267,6 +17016,7 @@ begin
       using errcode = '22023';
   end if;
 
+  v_posting_token := app.open_accounting_posting('post_backdated_batch', p_batch_id);
   v_window := app.restatement_window_start (app.note_change_instant ());
 
   select
@@ -16295,6 +17045,7 @@ begin
   end if;
 
   if pg_catalog.jsonb_array_length(v_open_pending) = 0 then
+    perform app.finish_accounting_posting(v_posting_token);
     return v_ids;
   end if;
 
@@ -16396,6 +17147,7 @@ begin
 
     perform app.replay_execute (v_set, '[]'::jsonb, p_batch_id, true);
 
+    perform app.finish_accounting_posting(v_posting_token);
     return v_ids;
   end if;
 
@@ -16481,6 +17233,7 @@ begin
     perform app.rebuild_derived_balances (v_seed, p_batch_id);
   end if;
 
+  perform app.finish_accounting_posting(v_posting_token);
   return v_ids;
 end;
 $$;
@@ -16489,6 +17242,7 @@ create or replace function app.record_purchase (p_purchase jsonb) returns uuid l
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_purchase_id uuid;
   v_batch_id uuid;
   v_purchased_at timestamptz;
@@ -16884,6 +17638,8 @@ begin
 
   perform app.assert_not_before_opening (v_item_ids, v_times, v_type_fill);
 
+  v_posting_token := app.open_accounting_posting('record_purchase', v_batch_id, 'purchase', v_purchase_id::text);
+
   -- A newest purchase that covers an open deficit still replays. The forward
   -- applicator would hide the checkpoint restore the cover has to walk.
   -- A purchase dated before the window is a closed receipt at the change,
@@ -17080,6 +17836,7 @@ begin
       );
   end loop;
 
+  perform app.finish_accounting_posting(v_posting_token);
   return v_purchase_id;
 end;
 $$;
@@ -17129,10 +17886,11 @@ begin
 end;
 $$;
 
-create or replace function app.post_movements_internal (p_movements jsonb) returns uuid language plpgsql security definer
+create function app.post_movements_with_batch (p_movements jsonb, p_batch_id uuid) returns uuid language plpgsql security definer
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_batch_id uuid;
   v_elem jsonb;
   v_item_id uuid;
@@ -17177,7 +17935,7 @@ begin
       using errcode = '22023';
   end if;
 
-  v_batch_id := pg_catalog.gen_random_uuid();
+  v_batch_id := p_batch_id;
 
   for v_elem in
     select
@@ -17341,6 +18099,8 @@ begin
 
   perform app.assert_not_before_opening (v_item_ids, v_times, v_types);
 
+  v_posting_token := app.open_accounting_posting('post_movements_with_batch', v_batch_id);
+
   -- A newest purchase that covers an open deficit still replays. The forward
   -- applicator would hide the checkpoint restore the cover has to walk.
   -- A line dated before the window takes the closed path, except an opening
@@ -17488,7 +18248,25 @@ begin
     perform app.post_backdated_batch (v_batch_id, v_pending);
   end if;
 
+  perform app.finish_accounting_posting(v_posting_token);
   return v_batch_id;
+end;
+$$;
+
+revoke all on function app.post_movements_with_batch (jsonb, uuid)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create or replace function app.post_movements_internal (p_movements jsonb) returns uuid language plpgsql security definer
+set
+  search_path = '' as $$
+begin
+  perform app.assert_ledger_write_allowed ();
+  perform app.lock_owner_sync_shares ();
+  return app.post_movements_with_batch(p_movements, pg_catalog.gen_random_uuid());
 end;
 $$;
 
@@ -17500,6 +18278,7 @@ create or replace function app.record_opening_stock (
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_batch_id uuid;
   v_movements jsonb := '[]'::jsonb;
   v_elem jsonb;
@@ -17845,7 +18624,10 @@ begin
     );
   end loop;
 
-  v_batch_id := app.post_movements_internal (v_movements);
+  v_batch_id := pg_catalog.gen_random_uuid();
+  v_posting_token := app.open_accounting_posting('record_opening_stock', v_batch_id, 'opening', v_batch_id::text);
+
+  perform app.post_movements_with_batch(v_movements, v_batch_id);
 
   insert into
     app.opening_stocks (id, request_id, occurred_at, created_by)
@@ -17866,6 +18648,7 @@ begin
       );
   end loop;
 
+  perform app.finish_accounting_posting(v_posting_token);
   return v_batch_id;
 end;
 $$;
@@ -17880,6 +18663,7 @@ create or replace function app.post_sort (
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_batch_id uuid;
   v_mixed_kind text;
   v_mixed_unit text;
@@ -18036,6 +18820,8 @@ begin
   perform app.assert_not_before_opening (v_check_items, v_check_times, v_check_types);
 
   v_batch_id := pg_catalog.gen_random_uuid();
+
+  v_posting_token := app.open_accounting_posting('post_sort', v_batch_id);
 
   if app.batch_is_forward (v_check_items, v_check_times)
   and p_occurred_at >= app.restatement_window_start (app.note_change_instant ()) then
@@ -18264,6 +19050,7 @@ begin
     perform app.post_backdated_batch (v_batch_id, v_pending);
   end if;
 
+  perform app.finish_accounting_posting(v_posting_token);
   return v_batch_id;
 end;
 $$;
@@ -18272,6 +19059,7 @@ create or replace function app.record_sort (p_sort jsonb) returns uuid language 
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_request_text text;
   v_request_id uuid;
   v_mixed_text text;
@@ -18574,6 +19362,8 @@ begin
       pg_catalog.unnest(v_qtys)
     ) with ordinality as u (size_item_id, quantity, line_no);
 
+  v_posting_token := app.open_accounting_posting('record_sort', v_request_id);
+
   begin
     v_batch_id := app.post_sort (
       v_mixed_id,
@@ -18641,6 +19431,7 @@ begin
       (v_batch_id, v_i, v_size_ids[v_i], v_qtys[v_i]);
   end loop;
 
+  perform app.finish_accounting_posting(v_posting_token);
   return v_batch_id;
 end;
 $$;
@@ -18734,6 +19525,7 @@ create or replace function app.record_count (p_count jsonb) returns jsonb langua
 set
   search_path = '' as $$
 declare
+  v_posting_token uuid;
   v_request_text text;
   v_request_id uuid;
   v_frequency text;
@@ -19327,11 +20119,22 @@ begin
     pg_catalog.array_fill('count_adjustment'::text, array[v_n])
   );
 
+  v_count_id := pg_catalog.gen_random_uuid();
+  v_posting_token := app.open_accounting_posting('record_count', v_count_id, 'count', v_count_id::text);
   v_closed := v_counted_at < app.restatement_window_start (app.note_change_instant ());
+
+  insert into app.accounting_piece_keys (
+    item_id, origin_kind, count_id, count_line_no, occurred_at, ord_class,
+    event_position, piece_position, tie_breaker, source_kind, source_id, initial_bucket
+  )
+  select line.item_id, 'count_anchor', v_count_id, line.ordinal::integer, v_counted_at, 1,
+    0, line.ordinal::integer,
+    ('x' || pg_catalog.substr(pg_catalog.replace(v_count_id::text, '-', ''), 1, 15))::bit(60)::bigint,
+    'count', v_count_id::text, 'count'
+  from unnest(v_item_ids) with ordinality line(item_id, ordinal);
 
   if v_closed then
     perform app.prepare_balance_locks (v_item_ids);
-    v_count_id := pg_catalog.gen_random_uuid ();
 
     for v_i in 1..v_n loop
       v_hist := app.economic_on_hand_as_of (v_item_ids[v_i], v_counted_at);
@@ -19363,9 +20166,7 @@ begin
     end loop;
 
     if pg_catalog.jsonb_array_length(v_movements) > 0 then
-      v_count_id := app.post_movements_internal (v_movements);
-    else
-      v_count_id := pg_catalog.gen_random_uuid ();
+      perform app.post_movements_with_batch(v_movements, v_count_id);
     end if;
   end if;
 
@@ -19549,6 +20350,7 @@ begin
       balance.item_id = any (v_item_ids);
   end if;
 
+  perform app.finish_accounting_posting(v_posting_token);
   return pg_catalog.jsonb_build_object(
     'status',
     'posted',
@@ -22023,6 +22825,1726 @@ select
 -- A deficit from before the window is carried by a closed_period row at the
 -- inflow. An in-window deficit keeps the cost adjustment. Base:
 -- 20261108010000_outflow_reversals.sql.
+create function app.current_accounting_posting () returns app.accounting_runs language plpgsql stable security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_run_id bigint;
+  v_run app.accounting_runs;
+begin
+  select
+    ctx.posting_run_id
+  into v_run_id
+  from
+    ledger_scratch.accounting_run_context ctx
+  where
+    ctx.backend_pid = pg_catalog.pg_backend_pid()
+    and ctx.xact_id = pg_catalog.pg_current_xact_id_if_assigned()
+    and ctx.active;
+
+  if v_run_id is null then
+    return null;
+  end if;
+
+  select
+    r.*
+  into v_run
+  from
+    app.accounting_runs r
+  where
+    r.id = v_run_id;
+
+  return v_run;
+end;
+$$;
+
+-- The loaded marker protects certified history. The existing activation
+-- backfill remains the compatibility path until its claim moves into the run.
+create function app.replay_keeps_certified_piece (p_item uuid, p_at timestamptz) returns boolean language sql stable security definer
+set
+  search_path = '' as $$
+  select p_at < app.restatement_window_start ()
+    and not exists (select 1 from ledger_scratch.replay_resume r
+      where r.item_id = p_item and r.checkpoint_id is not null)
+    and (not exists (select 1 from app.inventory_activation)
+      or exists (select 1 from app.activation_history_loaded));
+$$;
+
+revoke all on function app.replay_keeps_certified_piece (uuid, timestamptz)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create function app.open_accounting_posting (
+  p_entry text,
+  p_cause uuid,
+  p_source_kind text default null,
+  p_source_id text default null,
+  p_waste_reason text default null,
+  p_report_class text default null
+) returns uuid language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_token uuid;
+  v_run_id bigint;
+begin
+  if (app.current_accounting_posting()).id is not null then
+    return null;
+  end if;
+
+  v_token := app.accounting_run_enter(p_entry);
+  update ledger_scratch.accounting_run_context ctx set phase = 'stage'
+  where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id()
+    and ctx.phase = 'authorize' and ctx.run_token = v_token;
+  insert into app.accounting_runs (cause_id, entry_point, t_change, window_start)
+  select coalesce(p_cause, gen_random_uuid()), ctx.entry_point, ctx.t_change, ctx.window_start
+  from ledger_scratch.accounting_run_context ctx
+  where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id()
+  returning id into strict v_run_id;
+
+  update ledger_scratch.accounting_run_context ctx
+  set posting_run_id = v_run_id, source_kind = p_source_kind, source_id = p_source_id,
+    waste_reason = p_waste_reason, report_class = p_report_class, phase = 'materialize'
+  where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id()
+    and ctx.phase = 'stage' and ctx.run_token = v_token;
+  return v_token;
+end;
+$$;
+
+create function app.confirm_accounting_posting () returns void language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+begin
+  update ledger_scratch.accounting_run_context ctx set phase = 'confirm'
+  where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id_if_assigned()
+    and ctx.posting_run_id is not null and ctx.phase = 'materialize';
+end;
+$$;
+
+create function app.capture_accounting_posting () returns trigger language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_run_id bigint;
+  v_already_captured boolean;
+  v_start jsonb;
+begin
+  select ctx.posting_run_id, ctx.starting_balances ? new.item_id::text
+  into v_run_id, v_already_captured
+  from ledger_scratch.accounting_run_context ctx
+  where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id_if_assigned() and ctx.active;
+
+  if v_run_id is null then
+    return new;
+  end if;
+
+  if new.accounting_run_id is not null and new.accounting_run_id <> v_run_id then
+    raise exception 'movement does not belong to the current accounting run' using errcode = '23514';
+  end if;
+  new.accounting_run_id := v_run_id;
+
+  if not v_already_captured then
+    select jsonb_build_array(b.on_hand_qty, b.on_hand_value) into v_start
+    from app.item_balances b where b.item_id = new.item_id;
+
+    update ledger_scratch.accounting_run_context ctx
+    set starting_balances = ctx.starting_balances || jsonb_build_object(new.item_id::text, coalesce(v_start, '[0,0]'::jsonb))
+    where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id()
+      and not (ctx.starting_balances ? new.item_id::text);
+  end if;
+
+  return new;
+end;
+$$;
+
+create trigger trg_stock_movements_accounting_posting
+before insert on app.stock_movements for each row
+execute function app.capture_accounting_posting ();
+
+create function app.validate_accounting_posting (p_run_id bigint) returns void language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+begin
+  if exists (
+    select 1 from app.deficit_settlement_events e where e.run_id = p_run_id
+  ) and exists (
+    with events as materialized (
+      select e.id, e.delta_b_total, e.delta_c_total
+      from app.deficit_settlement_events e where e.run_id = p_run_id
+    ), booked as (
+      select e.id as event_id, m.posting_bucket as bucket, m.posting_waste_reason as waste_reason,
+        m.posting_report_class as report_class, m.settlement_locus as locus, m.total_cost as amount
+      from events e
+      join lateral (
+        select m.posting_bucket, m.posting_waste_reason, m.posting_report_class, m.settlement_locus, m.total_cost
+        from app.stock_movements m
+        where m.settlement_event_id = e.id and m.settlement_event_id is not null
+        offset 0
+      ) m on true
+      union all
+      select e.id, s.bucket, s.waste_reason, s.report_class, 'deficit', s.amount
+      from events e
+      join lateral (
+        select s.bucket, s.waste_reason, s.report_class, s.amount
+        from app.reversal_settlement_splits s
+        where s.settlement_event_id = e.id and s.settlement_event_id is not null
+        offset 0
+      ) s on true
+    ), differences as (
+      select b.*, b.amount as variance from booked b
+      union all
+      select e.id, d.bucket, d.waste_reason, d.report_class, d.locus, d.delta_amount, -d.delta_amount
+      from events e
+      join lateral (
+        select d.bucket, d.waste_reason, d.report_class, d.locus, d.delta_amount
+        from app.deficit_settlement_event_deltas d
+        where d.event_id = e.id
+        offset 0
+      ) d on true
+    )
+    select 1
+    from differences d
+    group by d.event_id, d.bucket, d.waste_reason, d.report_class, d.locus
+    having sum(d.variance) <> 0
+    union all
+    select 1
+    from events e left join lateral (
+      select d.locus, d.delta_amount
+      from app.deficit_settlement_event_deltas d
+      where d.event_id = e.id
+      offset 0
+    ) d on true
+    group by e.id, e.delta_b_total, e.delta_c_total
+    having coalesce(sum(d.delta_amount) filter (where d.locus = 'deficit'), 0) <> e.delta_b_total
+      or coalesce(sum(d.delta_amount) filter (where d.locus = 'inflow'), 0) <> e.delta_c_total
+  ) then
+    raise exception 'settlement event deltas do not match postings and splits by class and locus'
+      using errcode = '23514';
+  end if;
+
+  if exists (
+    select rev.id
+    from app.stock_movements rev
+    left join app.reversal_settlement_splits split on split.reversal_movement_id = rev.id
+    where rev.accounting_run_id = p_run_id and rev.accounting_run_id is not null and rev.reverses_movement_id is not null
+    group by rev.id, rev.quantity, rev.total_cost
+    having count(*) filter (where split.split_kind = 'base') <> 1
+      or sum(split.quantity) is distinct from rev.quantity
+      or sum(split.amount) is distinct from rev.total_cost
+  ) then
+    raise exception 'reversal splits do not reconcile to the physical reversal'
+      using errcode = '23514';
+  end if;
+end;
+$$;
+
+revoke all on function app.validate_accounting_posting (bigint)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create function app.finish_accounting_posting (p_token uuid) returns void language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_context ledger_scratch.accounting_run_context;
+  v_run app.accounting_runs;
+  v_mismatch jsonb;
+begin
+  if p_token is null then
+    return;
+  end if;
+
+  perform app.confirm_accounting_posting ();
+  select ctx.* into strict v_context
+  from ledger_scratch.accounting_run_context ctx
+  where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id()
+    and ctx.run_token = p_token;
+
+  if v_context.entry_point <> 'replay_execute' then
+    select jsonb_build_array(start.item, start.balance, delta.quantity, delta.value,
+      finish.on_hand_qty, finish.on_hand_value)
+    into v_mismatch
+    from jsonb_each(v_context.starting_balances) start(item, balance)
+    left join lateral (
+      select b.on_hand_qty, b.on_hand_value
+      from app.item_balances b
+      where b.item_id = start.item::uuid
+      limit 1
+    ) finish on true
+    cross join lateral (
+      select coalesce(sum(sm.quantity), 0) as quantity, coalesce(sum(sm.total_cost), 0) as value
+      from app.stock_movements sm
+      where sm.accounting_run_id = v_context.posting_run_id and sm.accounting_run_id is not null and sm.item_id = start.item::uuid
+    ) delta
+    where ((start.balance ->> 0)::numeric + delta.quantity) is distinct from finish.on_hand_qty
+       or ((start.balance ->> 1)::numeric + delta.value) is distinct from finish.on_hand_value
+    limit 1;
+
+    if v_mismatch is not null then
+      raise exception 'accounting run does not conserve starting balance and posted movements'
+        using errcode = '23514', detail = v_mismatch::text;
+    end if;
+  end if;
+
+  select r.* into strict v_run
+  from app.accounting_runs r
+  where r.id = v_context.posting_run_id;
+
+  perform app.validate_accounting_posting(v_context.posting_run_id);
+  perform app.refresh_accounting_posting_heads(
+    v_run, array(
+    select item::uuid from jsonb_object_keys(v_context.starting_balances) k(item)
+  ));
+
+  set constraints app.accounting_piece_keys_count_line_fk immediate;
+  set constraints app.accounting_piece_keys_count_line_fk deferred;
+  update ledger_scratch.accounting_run_context ctx set phase = 'publish'
+  where ctx.backend_pid = v_context.backend_pid and ctx.xact_id = v_context.xact_id
+    and ctx.phase = 'confirm' and ctx.run_token = p_token;
+
+  if not found then
+    raise exception 'accounting posting was not confirmed' using errcode = '55000';
+  end if;
+
+  update ledger_scratch.accounting_run_context ctx
+  set active = false, posting_run_id = null, source_kind = null, source_id = null,
+    waste_reason = null, report_class = null, starting_balances = '{}'::jsonb
+  where ctx.backend_pid = v_context.backend_pid and ctx.xact_id = v_context.xact_id
+    and ctx.phase = 'publish' and ctx.run_token = p_token;
+end;
+$$;
+
+revoke all on function app.current_accounting_posting (),
+app.open_accounting_posting (text, uuid, text, text, text, text),
+app.confirm_accounting_posting (),
+app.capture_accounting_posting (),
+app.finish_accounting_posting (uuid)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create function app.settlement_slice (
+  p_available_qty numeric,
+  p_available_value numeric,
+  p_uncovered_qty numeric,
+  p_uncovered_value numeric
+) returns table (
+  quantity numeric,
+  provisional_value numeric,
+  inflow_value numeric
+) language sql immutable strict
+set
+  search_path = '' as $$
+  select
+    slice.quantity,
+    case when slice.quantity = p_uncovered_qty then p_uncovered_value
+      else pg_catalog.round(p_uncovered_value * slice.quantity / p_uncovered_qty, 2) end,
+    case when slice.quantity = p_available_qty then p_available_value
+      else pg_catalog.round(p_available_value * slice.quantity / p_available_qty, 2) end
+  from (select least(p_available_qty, p_uncovered_qty) as quantity) slice;
+$$;
+
+create function app.settlement_movement_piece (p_movement_id bigint) returns app.accounting_piece_keys language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_piece app.accounting_piece_keys;
+  v_count_id uuid;
+  v_line_no integer;
+  v_sm_item uuid;
+  v_sm_batch uuid;
+  v_sm_type app.movement_type;
+begin
+  if p_movement_id < 0 then
+    select a.count_id, a.line_no into strict v_count_id, v_line_no
+    from ledger_scratch.recompute_anchor a
+    where a.anchor_ord = -p_movement_id;
+
+    select k.* into strict v_piece
+    from app.accounting_piece_keys k
+    where k.count_id = v_count_id and k.count_line_no = v_line_no;
+    return v_piece;
+  end if;
+
+  select p.* into v_piece
+  from app.accounting_piece_keys p
+  where p.movement_id = p_movement_id;
+
+  if found then
+    return v_piece;
+  end if;
+
+  select s.count_id, s.line_no into v_count_id, v_line_no
+  from app.stock_count_postings s
+  where s.movement_id = p_movement_id;
+
+  if found then
+    select k.* into v_piece
+    from app.accounting_piece_keys k
+    where k.count_id = v_count_id and k.count_line_no = v_line_no;
+
+    if found then
+      return v_piece;
+    end if;
+  end if;
+
+  select sm.item_id, sm.batch_id, sm.movement_type
+  into v_sm_item, v_sm_batch, v_sm_type
+  from app.stock_movements sm
+  where sm.id = p_movement_id;
+
+  if v_sm_type = 'count_adjustment' and v_sm_batch is not null then
+    select k.* into v_piece
+    from app.accounting_piece_keys k
+    where k.count_id = v_sm_batch and k.item_id = v_sm_item;
+
+    if found then
+      return v_piece;
+    end if;
+  end if;
+
+  if true then
+    insert into app.accounting_piece_keys (
+      item_id, origin_kind, movement_id, occurred_at, ord_class,
+      event_position, piece_position, tie_breaker, source_kind, source_id,
+      initial_bucket, initial_waste_reason, initial_report_class
+    )
+    select
+      sm.item_id, 'movement', sm.id, sm.occurred_at, 0,
+      coalesce(sm.event_position, sm.id), coalesce(sm.piece_position, 0), sm.id,
+      coalesce(src.source_kind, ctx.source_kind, case when ord.order_id is not null then 'order'
+        when root.id is not null then 'waste' end, nullif(sm.source_type, ''), 'movement'),
+      coalesce(root_doc.request_id::text, src.source_id, ctx.source_id,
+        ord.order_id, nullif(sm.source_id, ''), sm.id::text),
+      coalesce(sm.closed_bucket, app.profit_bucket(sm.movement_type), 'inventory'),
+      coalesce(src.reason_code, ctx.waste_reason, waste.reason_code),
+      coalesce(
+        src.report_class,
+        ctx.report_class,
+        case
+          when waste.reason_code is not null then 'manual'
+          when ord.order_id is not null and sm.movement_type = 'waste' then 'prepared_waste'
+        end
+      )
+    from app.stock_movements sm
+    left join app.closed_period_sources src on src.movement_id = sm.id
+    left join lateral (
+      select link.order_id
+      from app.order_cost_movement_links link
+      where link.movement_id = sm.id
+      order by link.order_id
+      limit 1
+    ) ord on true
+    left join lateral (select app.waste_piece_root(sm.id) as id) root on true
+    left join app.waste_documents root_doc on root_doc.id = root.id
+    left join ledger_scratch.accounting_run_context ctx on ctx.posting_run_id = sm.accounting_run_id
+      and ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id_if_assigned()
+      and sm.movement_type in ('sale', 'waste')
+    left join lateral (
+      select doc.reason_code
+      from app.waste_line_movements member
+      join app.waste_documents doc on doc.id = member.document_id
+      where member.movement_id = sm.id
+      limit 1
+    ) waste on true
+    where sm.id = p_movement_id
+    returning * into strict v_piece;
+  end if;
+  return v_piece;
+end;
+$$;
+
+create function app.refresh_accounting_posting_heads (p_run app.accounting_runs, p_items uuid[]) returns void language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_movement bigint;
+  v_piece_id bigint;
+  v_members bigint[];
+  v_piece app.accounting_piece_keys;
+  v_deficit_changed bigint[] := '{}'::bigint[];
+  v_upserted_deficits bigint[] := '{}'::bigint[];
+begin
+  for v_movement in
+    select sm.id
+    from app.stock_movements sm
+    where sm.accounting_run_id = p_run.id and sm.accounting_run_id is not null
+      and sm.quantity <> 0 and sm.reverses_movement_id is null
+    union
+    select sm.adjusts_movement_id
+    from app.stock_movements sm
+    where sm.accounting_run_id = p_run.id and sm.accounting_run_id is not null
+      and sm.adjusts_movement_id is not null
+
+  loop
+    perform app.settlement_movement_piece(v_movement);
+  end loop;
+
+  -- Sync open_deficit_queue before refreshing movement_value_heads and capture
+  -- every piece entering, leaving, or changing in provisional_deficits (e.g.
+  -- same-price backdates with v_diff = 0 and no cost_adjustment/event).
+  for v_piece_id in
+    select q.piece_id
+    from app.open_deficit_queue q
+    where q.item_id = any(p_items)
+  loop
+    select k.* into v_piece
+    from app.accounting_piece_keys k
+    where k.id = v_piece_id;
+
+    if not found or (
+      not (
+        v_piece.movement_id is not null
+        and exists (
+          select 1 from app.provisional_deficits d
+          where d.movement_id = v_piece.movement_id and d.qty_uncovered > 0
+        )
+      )
+      and not (
+        v_piece.count_id is not null
+        and exists (
+          select 1 from app.stock_count_postings s
+          join lateral (
+            select 1 from app.provisional_deficits d
+            where d.movement_id = s.movement_id and d.qty_uncovered > 0
+            limit 1
+          ) d on true
+          where s.count_id = v_piece.count_id and s.line_no = v_piece.count_line_no
+        )
+      )
+    ) then
+      delete from app.open_deficit_queue q
+      where q.piece_id = v_piece_id;
+      v_deficit_changed := array_append(v_deficit_changed, v_piece_id);
+    end if;
+  end loop;
+
+  with upserted as (
+    insert into app.open_deficit_queue (
+      piece_id, item_id, occurred_at, ord_class, event_position, piece_position, tie_breaker,
+      source_kind, source_id, qty_uncovered, value_uncovered, provisional_unit_cost
+    )
+    select k.id, k.item_id, k.occurred_at, k.ord_class, k.event_position, k.piece_position, k.tie_breaker,
+      k.source_kind, k.source_id, d.qty_uncovered, d.value_uncovered, d.provisional_unit_cost
+    from app.provisional_deficits d
+    cross join lateral app.settlement_movement_piece(d.movement_id) k
+    where d.item_id = any(p_items) and d.qty_uncovered > 0
+    on conflict (piece_id) do update set qty_uncovered = excluded.qty_uncovered,
+      value_uncovered = excluded.value_uncovered, provisional_unit_cost = excluded.provisional_unit_cost
+    where row(open_deficit_queue.qty_uncovered, open_deficit_queue.value_uncovered, open_deficit_queue.provisional_unit_cost)
+      is distinct from row(excluded.qty_uncovered, excluded.value_uncovered, excluded.provisional_unit_cost)
+    returning piece_id
+  )
+  select coalesce(array_agg(u.piece_id), '{}'::bigint[])
+  into v_upserted_deficits
+  from upserted u;
+
+  v_deficit_changed := v_deficit_changed || v_upserted_deficits;
+
+  for v_piece_id in
+    with run_movements as materialized (
+      select sm.id, sm.adjusts_movement_id
+      from app.stock_movements sm
+      where sm.accounting_run_id = p_run.id and sm.accounting_run_id is not null
+    ), run_events as materialized (
+      select e.settlement_id
+      from app.deficit_settlement_events e
+      where e.run_id = p_run.id
+    )
+    select k.id
+    from run_movements sm
+    join lateral (
+      select k.id from app.accounting_piece_keys k where k.movement_id = sm.id limit 1
+    ) k on true
+    union
+    select k.id
+    from run_movements sm
+    join lateral (
+      select k.id from app.accounting_piece_keys k where k.movement_id = sm.adjusts_movement_id limit 1
+    ) k on true
+    where sm.adjusts_movement_id is not null
+    union
+    select k.id
+    from run_movements sm
+    join lateral (
+      select k.id
+      from app.stock_count_postings member
+      join lateral (
+        select k.id from app.accounting_piece_keys k
+        where k.count_id = member.count_id and k.count_line_no = member.line_no
+        limit 1
+      ) k on true
+      where member.movement_id = coalesce(sm.adjusts_movement_id, sm.id)
+      offset 0
+    ) k on true
+    union
+    select k.id
+    from app.accounting_piece_keys k
+    where k.count_id = p_run.cause_id and k.count_id is not null and p_run.entry_point = 'record_count'
+    union
+    select key.piece_id
+    from run_events e
+    join lateral (
+      select pair.deficit_piece_id, pair.inflow_piece_id
+      from app.deficit_settlements pair
+      where pair.id = e.settlement_id
+      limit 1
+    ) pair on true
+    cross join lateral (values (pair.deficit_piece_id), (pair.inflow_piece_id)) key (piece_id)
+    union
+    select u.piece_id
+    from unnest(v_deficit_changed) u (piece_id)
+  loop
+    select k.* into strict v_piece
+    from app.accounting_piece_keys k where k.id = v_piece_id;
+
+    if v_piece.movement_id is not null then
+      v_members := array[v_piece.movement_id];
+    else
+      select coalesce(array_agg(member.movement_id), '{}'::bigint[]) into v_members
+      from app.stock_count_postings member
+      where member.count_id = v_piece.count_id and member.line_no = v_piece.count_line_no;
+    end if;
+
+    insert into app.movement_value_heads (
+      piece_id, item_id, base_qty, base_total, base_unit_cost,
+      opened_deficit_qty, opened_deficit_value, base_adjustment_total,
+      settlement_adjustment_total, last_run_id, updated_at
+    )
+    select
+      v_piece_id, v_piece.item_id, physical.quantity, physical.value + adjustment.value,
+      coalesce(abs(round((physical.value + adjustment.value) / nullif(physical.quantity, 0), 6)), 0),
+      residual.quantity + covered.quantity, residual.value + covered.value,
+      adjustment.value, effects.value, p_run.id, p_run.t_change
+    from
+      lateral (
+        select coalesce(sum(m.quantity), 0) as quantity, coalesce(sum(m.total_cost), 0) as value
+        from app.stock_movements m
+        where m.id = any(v_members)
+      ) physical
+    cross join lateral (
+      select coalesce(sum(m.total_cost), 0) as value
+      from app.stock_movements m
+      where m.settlement_event_id is null
+        and m.adjusts_movement_id is not null
+        and m.adjusts_movement_id = any(v_members)
+    ) adjustment
+    cross join lateral (
+      select coalesce(sum(d.qty_uncovered), 0) as quantity, coalesce(sum(d.value_uncovered), 0) as value
+      from app.provisional_deficits d
+      where d.movement_id = any(v_members)
+    ) residual
+    cross join lateral (
+      select coalesce(sum(pair.settled_qty), 0) as quantity,
+        coalesce(sum(pair.provisional_value), 0) as value
+      from app.deficit_settlements pair
+      where pair.deficit_piece_id = v_piece_id and pair.settled_qty > 0 and pair.settlement_kind <> 'inactive'
+    ) covered
+    cross join lateral (
+      select coalesce(sum(class.value), 0) as value
+      from (
+        select e.posted_b as value
+        from (
+          select pair.id from app.deficit_settlements pair where pair.deficit_piece_id = v_piece_id offset 0
+        ) p
+        join lateral (
+          select e.posted_b from app.deficit_settlement_effects e where e.settlement_id = p.id offset 0
+        ) e on true
+        union all
+        select e.posted_c
+        from (
+          select pair.id from app.deficit_settlements pair where pair.inflow_piece_id = v_piece_id offset 0
+        ) p
+        join lateral (
+          select e.posted_c from app.deficit_settlement_effects e where e.settlement_id = p.id offset 0
+        ) e on true
+      ) class
+    ) effects
+    on conflict (piece_id) do update set
+      base_qty = excluded.base_qty, base_total = excluded.base_total,
+      base_unit_cost = excluded.base_unit_cost, opened_deficit_qty = excluded.opened_deficit_qty,
+      opened_deficit_value = excluded.opened_deficit_value,
+      base_adjustment_total = excluded.base_adjustment_total,
+      settlement_adjustment_total = excluded.settlement_adjustment_total,
+      last_run_id = excluded.last_run_id, updated_at = excluded.updated_at;
+  end loop;
+
+  insert into app.sort_group_items (item_id, batch_id, occurred_at)
+  select sm.item_id, sm.batch_id, min(sm.occurred_at)
+  from app.stock_movements sm
+  where sm.accounting_run_id = p_run.id and sm.accounting_run_id is not null and sm.movement_type in ('sort_out','sort_in','sort_loss')
+  group by sm.item_id, sm.batch_id
+  on conflict (item_id, batch_id) do nothing;
+end;
+$$;
+
+revoke all on function app.refresh_accounting_posting_heads (app.accounting_runs, uuid[])
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create function app.publish_settlement_target (
+  p_run app.accounting_runs,
+  p_deficit app.accounting_piece_keys,
+  p_inflow app.accounting_piece_keys,
+  p_kind text,
+  p_qty numeric,
+  p_provisional numeric,
+  p_inflow_value numeric,
+  p_unit_difference numeric,
+  p_reversal_id bigint default null,
+  p_posting_batch uuid default null
+) returns void language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_pair app.deficit_settlements;
+  v_batch uuid := coalesce(p_posting_batch, p_run.cause_id);
+  v_target numeric(14, 2);
+  v_bucket text;
+  v_reason text;
+  v_class text;
+  v_on_deficit boolean;
+  v_posting_at timestamptz;
+  v_shift text;
+  v_pinned boolean;
+  v_delta_b numeric(14, 2);
+  v_delta_c numeric(14, 2);
+  v_event bigint;
+  v_adjustment bigint;
+  v_deficit_posting bigint;
+  v_posted boolean := false;
+  v_delta record;
+begin
+  if not exists (
+    select 1 from ledger_scratch.accounting_run_context ctx
+    where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id_if_assigned()
+      and ctx.phase = 'confirm' and ctx.posting_run_id = p_run.id
+  ) then
+    raise exception 'settlement publication requires the active confirming accounting run'
+      using errcode = '55000';
+  end if;
+
+  v_deficit_posting := p_deficit.movement_id;
+  if v_deficit_posting is null then
+    select s.movement_id into v_deficit_posting
+    from app.stock_count_postings s
+    where s.count_id = p_deficit.count_id and s.line_no = p_deficit.count_line_no
+    order by s.movement_id
+    limit 1;
+  end if;
+
+  v_target := case when p_kind = 'fifo' then p_provisional - p_inflow_value else 0 end;
+  if p_kind <> 'inactive' then
+    v_bucket := coalesce(
+      app.cover_profit_bucket(p_deficit.movement_id, p_inflow.occurred_at, p_inflow.event_position),
+      p_deficit.initial_bucket
+    );
+    v_reason := case when v_bucket = 'waste' then p_deficit.initial_waste_reason end;
+    v_class := case when v_bucket = p_deficit.initial_bucket then p_deficit.initial_report_class end;
+  end if;
+
+  select pair.* into v_pair
+  from app.deficit_settlements pair
+  where pair.deficit_piece_id = p_deficit.id and pair.inflow_piece_id = p_inflow.id;
+
+  if not found then
+    if p_kind = 'inactive' then
+      return;
+    end if;
+    insert into app.deficit_settlements (
+      item_id, deficit_piece_id, inflow_piece_id, settlement_kind,
+      settled_qty, provisional_value, inflow_value
+    )
+    values (p_deficit.item_id, p_deficit.id, p_inflow.id, 'inactive', 0, 0, 0)
+    returning * into v_pair;
+  end if;
+
+  v_on_deficit := p_reversal_id is null and (
+    p_deficit.occurred_at >= p_run.window_start
+    or (p_run.historical_authorized and p_inflow.occurred_at < p_run.window_start)
+  );
+  v_posting_at := case when v_on_deficit then p_deficit.occurred_at else p_inflow.occurred_at end;
+
+  select case when v_on_deficit then variance else 0 end,
+    case when v_on_deficit then 0 else variance end
+  into v_delta_b, v_delta_c
+  from (
+    select v_target - coalesce(sum(e.posted_b + e.posted_c), 0) as variance
+    from app.deficit_settlement_effects e where e.settlement_id = v_pair.id
+  ) totals;
+
+  if p_reversal_id is not null then
+    select -coalesce(sum(e.posted_b), 0), -coalesce(sum(e.posted_c), 0)
+    into v_delta_b, v_delta_c
+    from app.deficit_settlement_effects e where e.settlement_id = v_pair.id;
+    if v_delta_c = 0 then
+      v_posting_at := p_deficit.occurred_at;
+    end if;
+  end if;
+
+  if row(v_pair.settlement_kind, v_pair.settled_qty, v_pair.provisional_value,
+      v_pair.inflow_value, v_pair.required_bucket, v_pair.required_waste_reason, v_pair.required_report_class)
+     is not distinct from row(p_kind, p_qty, p_provisional, p_inflow_value, v_bucket, v_reason, v_class)
+  and v_delta_b = 0 and v_delta_c = 0 then
+    return;
+  end if;
+
+  insert into app.deficit_settlement_events (
+    settlement_id, event_no, run_id, cause_id, economic_at, posting_at, operation,
+    old_kind, old_qty, old_provisional_value, old_inflow_value,
+    old_bucket, old_waste_reason, old_report_class,
+    new_kind, new_qty, new_provisional_value, new_inflow_value,
+    new_bucket, new_waste_reason, new_report_class, delta_b_total, delta_c_total
+  ) values (
+    v_pair.id, v_pair.event_no + 1, p_run.id, p_run.cause_id, p_inflow.occurred_at, v_posting_at,
+    case when v_pair.settlement_kind = 'inactive' then 'create'
+      when p_kind = 'inactive' then 'remove'
+      when row(v_pair.required_bucket, v_pair.required_waste_reason, v_pair.required_report_class)
+        is distinct from row(v_bucket, v_reason, v_class) then 'reclassify'
+      else 'update' end,
+    v_pair.settlement_kind, v_pair.settled_qty, v_pair.provisional_value, v_pair.inflow_value,
+    v_pair.required_bucket, v_pair.required_waste_reason, v_pair.required_report_class,
+    p_kind, p_qty, p_provisional, p_inflow_value, v_bucket, v_reason, v_class,
+    v_delta_b, v_delta_c
+  ) returning id into v_event;
+
+  v_pinned := v_pair.carrier_shift_resolved;
+  v_shift := v_pair.carrier_shift_id;
+
+  for v_delta in
+    select target.*, case when p_reversal_id is not null then -target.posted_c
+      else target.amount - target.posted_b - target.posted_c end as delta
+    from (
+      select
+        coalesce(existing.bucket, desired.bucket) as bucket,
+        coalesce(existing.waste_reason, desired.waste_reason) as waste_reason,
+        coalesce(existing.report_class, desired.report_class) as report_class,
+        coalesce(existing.posted_b, 0) as posted_b,
+        coalesce(existing.posted_c, 0) as posted_c,
+        coalesce(desired.amount, 0) as amount
+      from (select * from app.deficit_settlement_effects where settlement_id = v_pair.id) existing
+      full join (select v_bucket as bucket, v_reason as waste_reason, v_class as report_class, v_target as amount
+        where v_bucket is not null) desired
+        on existing.bucket = desired.bucket
+        and existing.waste_reason is not distinct from desired.waste_reason
+        and existing.report_class is not distinct from desired.report_class
+    ) target
+    where target.amount <> target.posted_b + target.posted_c
+      or (p_reversal_id is not null and (target.posted_b <> 0 or target.posted_c <> 0))
+  loop
+    if p_reversal_id is not null and v_delta.posted_b <> 0 then
+      insert into app.deficit_settlement_event_deltas (
+        event_id, bucket, waste_reason, report_class, locus, delta_amount
+      ) values (v_event, v_delta.bucket, v_delta.waste_reason, v_delta.report_class,
+        'deficit', -v_delta.posted_b);
+      insert into app.reversal_settlement_splits (
+        reversal_movement_id, line_no, split_kind, settlement_id, settlement_event_id,
+        quantity, amount, bucket, waste_reason, report_class
+      ) values (
+        p_reversal_id, (select coalesce(max(s.line_no), 1) + 1
+          from app.reversal_settlement_splits s where s.reversal_movement_id = p_reversal_id),
+        'settlement_b', v_pair.id, v_event, 0, -v_delta.posted_b,
+        v_delta.bucket, v_delta.waste_reason, v_delta.report_class
+      );
+      v_delta.posted_b := 0;
+    end if;
+
+    if v_delta.delta = 0 then
+      delete from app.deficit_settlement_effects e
+      where e.settlement_id = v_pair.id and e.bucket = v_delta.bucket
+        and e.waste_reason is not distinct from v_delta.waste_reason
+        and e.report_class is not distinct from v_delta.report_class;
+      continue;
+    end if;
+    if v_on_deficit then
+      v_shift := app.shift_for_target(v_deficit_posting);
+    elsif not v_pinned then
+      v_shift := app.closed_containing_shift(p_inflow.occurred_at);
+      v_pinned := true;
+    end if;
+
+    insert into app.stock_movements (
+      batch_id, item_id, movement_type, occurred_at, quantity, unit_cost, total_cost,
+      is_provisional, adjusts_movement_id, shift_id, source_type, source_id,
+      closed_bucket, closed_cause_id, cover_inflow_movement_id, cover_deficit_movement_id,
+      event_position, piece_position, accounting_run_id, settlement_event_id,
+      settlement_locus, posting_bucket, posting_waste_reason, posting_report_class
+    ) values (
+      v_batch, p_deficit.item_id,
+      case when v_on_deficit then 'cost_adjustment'::app.movement_type else 'closed_period'::app.movement_type end,
+      v_posting_at, 0, case when v_on_deficit then p_unit_difference else 0 end, v_delta.delta, false,
+      case when v_on_deficit then v_deficit_posting end,
+      case when v_on_deficit then v_shift end,
+      case when v_on_deficit then 'recompute' else 'closed_period' end, v_batch::text,
+      case when not v_on_deficit then v_delta.bucket end,
+      case when not v_on_deficit then v_batch end,
+      case when not v_on_deficit and p_deficit.movement_id is not null then p_inflow.movement_id end,
+      case when not v_on_deficit and p_inflow.movement_id is not null then p_deficit.movement_id end,
+      case when not v_on_deficit then p_inflow.event_position end,
+      case when not v_on_deficit then p_inflow.piece_position + 1 end,
+      p_run.id, v_event, case when v_on_deficit then 'deficit' else 'inflow' end,
+      v_delta.bucket, v_delta.waste_reason, v_delta.report_class
+    ) returning id into v_adjustment;
+
+    if not v_on_deficit then
+      insert into app.closed_period_sources (movement_id, closed_cause_id, source_kind, source_id)
+      values (
+        v_adjustment,
+        v_batch,
+        'cover',
+        coalesce(p_deficit.movement_id::text, p_deficit.count_id::text || ':' || p_deficit.count_line_no::text)
+      );
+      insert into app.movement_attributions (movement_id, shift_id)
+      values (v_adjustment, v_shift);
+    end if;
+
+    perform app.note_period_revision(v_adjustment, v_shift, v_delta.bucket,
+      v_delta.delta, p_deficit.item_id, v_batch);
+    if p_deficit.movement_id is not null then
+      perform app.note_recognized_cover(p_deficit.movement_id, -v_delta.delta);
+    end if;
+    v_posted := true;
+
+    insert into app.deficit_settlement_event_deltas (
+      event_id, bucket, waste_reason, report_class, locus, delta_amount
+    ) values (v_event, v_delta.bucket, v_delta.waste_reason, v_delta.report_class,
+      case when v_on_deficit then 'deficit' else 'inflow' end, v_delta.delta);
+
+    if (v_on_deficit and v_delta.posted_c = 0 and v_delta.posted_b + v_delta.delta = 0)
+    or (not v_on_deficit and v_delta.posted_b = 0 and v_delta.posted_c + v_delta.delta = 0) then
+      delete from app.deficit_settlement_effects e
+      where e.settlement_id = v_pair.id and e.bucket = v_delta.bucket
+        and e.waste_reason is not distinct from v_delta.waste_reason
+        and e.report_class is not distinct from v_delta.report_class;
+    else
+      insert into app.deficit_settlement_effects (
+        settlement_id, bucket, waste_reason, report_class, posted_b, posted_c
+      ) values (
+        v_pair.id, v_delta.bucket, v_delta.waste_reason, v_delta.report_class,
+        v_delta.posted_b + case when v_on_deficit then v_delta.delta else 0 end,
+        v_delta.posted_c + case when v_on_deficit then 0 else v_delta.delta end
+      )
+      on conflict on constraint deficit_settlement_effects_class_uidx do update
+      set posted_b = excluded.posted_b, posted_c = excluded.posted_c
+      where row(deficit_settlement_effects.posted_b, deficit_settlement_effects.posted_c)
+        is distinct from row(excluded.posted_b, excluded.posted_c);
+    end if;
+  end loop;
+
+  if v_posted and p_deficit.movement_id is not null then
+    perform app.reconcile_cover_transfers(v_batch, p_deficit.item_id, p_deficit.movement_id,
+      p_inflow.occurred_at, p_inflow.event_position);
+  end if;
+
+  update app.deficit_settlements pair set
+    settlement_kind = p_kind, settled_qty = p_qty,
+    provisional_value = p_provisional, inflow_value = p_inflow_value,
+    required_bucket = v_bucket, required_waste_reason = v_reason, required_report_class = v_class,
+    carrier_shift_id = case when v_pair.carrier_shift_resolved then v_pair.carrier_shift_id when v_pinned then v_shift end,
+    carrier_shift_resolved = v_pinned,
+    event_no = v_pair.event_no + 1, last_run_id = p_run.id, updated_at = p_run.t_change
+  where pair.id = v_pair.id;
+
+  perform app.invalidate_checkpoints_from(p_deficit.item_id, v_posting_at, 'cover');
+end;
+$$;
+
+revoke all on function app.settlement_slice (numeric, numeric, numeric, numeric),
+app.settlement_movement_piece (bigint),
+app.publish_settlement_target (
+  app.accounting_runs,
+  app.accounting_piece_keys,
+  app.accounting_piece_keys,
+  text,
+  numeric,
+  numeric,
+  numeric,
+  numeric,
+  bigint,
+  uuid
+)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+-- A pre-cutover cover with unlinked money still uses its legacy replay
+-- reconciliation until the installation certification assigns identities.
+create function app.settlement_replay_has_exact_identity (p_deficit bigint, p_inflow bigint) returns boolean language sql stable security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+  select not exists (
+    select 1 from app.stock_movements carrier
+    where carrier.cover_deficit_movement_id = p_deficit
+      and carrier.cover_deficit_movement_id is not null
+      and carrier.cover_inflow_movement_id = p_inflow
+      and carrier.settlement_event_id is null
+  )
+  and (
+    exists (select 1 from app.accounting_piece_keys d where d.movement_id = p_deficit)
+    or not exists (
+      select 1 from app.stock_movements adjustment
+      where adjustment.adjusts_movement_id = p_deficit
+        and adjustment.adjusts_movement_id is not null
+        and adjustment.settlement_event_id is null
+        and adjustment.posting_bucket is null
+    )
+  );
+$$;
+
+create function app.publish_replayed_settlements (p_cause uuid, p_walked_ids bigint[]) returns void language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_run_token uuid;
+  v_run app.accounting_runs;
+  v_target record;
+  v_deficit app.accounting_piece_keys;
+  v_inflow app.accounting_piece_keys;
+begin
+  -- A walked inflow can lose a settlement against a restored deficit.
+  -- Retired deficits need their staged reversal before reconciliation.
+  if coalesce(pg_catalog.cardinality(p_walked_ids), 0) > 0 then
+    insert into ledger_scratch.recompute_cover_pair (
+      deficit_movement_id, inflow_movement_id, settlement_kind, covered_qty, value_adj, provisional_value, inflow_value
+    )
+    with walked as materialized (
+      select distinct w.movement_id
+      from pg_catalog.unnest(p_walked_ids) w (movement_id)
+      where w.movement_id is not null
+    )
+    select d.movement_id, i.movement_id, 'inactive', 0, 0, 0, 0
+    from walked w
+    join lateral (
+      select k.id, k.movement_id from app.accounting_piece_keys k where k.movement_id = w.movement_id limit 1
+    ) i on true
+    join lateral (
+      select pair.deficit_piece_id
+      from app.deficit_settlements pair
+      where pair.inflow_piece_id = i.id
+        and pair.settled_qty > 0 and pair.settlement_kind <> 'inactive'
+      offset 0
+    ) pair on true
+    join lateral (
+      select d.movement_id from app.accounting_piece_keys d
+      where d.id = pair.deficit_piece_id and d.movement_id is not null
+      limit 1
+    ) d on true
+    where not exists (select 1 from app.stock_movements rev where rev.reverses_movement_id = d.movement_id and rev.reverses_movement_id is not null)
+    on conflict (inflow_movement_id, deficit_movement_id) do nothing;
+  end if;
+
+  if exists (select 1 from ledger_scratch.recompute_anchor) then
+    insert into ledger_scratch.recompute_cover_pair (
+      deficit_movement_id, inflow_movement_id, settlement_kind, covered_qty,
+      value_adj, provisional_value, inflow_value
+    )
+    with anchors as materialized (
+      select a.anchor_ord, a.count_id, a.line_no
+      from ledger_scratch.recompute_anchor a
+    )
+    select d.movement_id, -a.anchor_ord, 'inactive', 0, 0, 0, 0
+    from anchors a
+    join lateral (
+      select k.id from app.accounting_piece_keys k
+      where k.count_id = a.count_id and k.count_line_no = a.line_no
+      limit 1
+    ) i on true
+    join lateral (
+      select pair.deficit_piece_id
+      from app.deficit_settlements pair
+      where pair.inflow_piece_id = i.id
+        and pair.settled_qty > 0 and pair.settlement_kind <> 'inactive'
+      offset 0
+    ) pair on true
+    join lateral (
+      select d.movement_id from app.accounting_piece_keys d
+      where d.id = pair.deficit_piece_id and d.movement_id is not null
+      limit 1
+    ) d on true
+    where not exists (select 1 from app.stock_movements rev where rev.reverses_movement_id = d.movement_id and rev.reverses_movement_id is not null)
+    on conflict (inflow_movement_id, deficit_movement_id) do nothing;
+  end if;
+
+  if not exists (
+    select 1 from ledger_scratch.recompute_cover_pair t where t.settlement_kind is not null
+  ) then
+    return;
+  end if;
+
+  v_run_token := app.open_accounting_posting('replay_execute', p_cause);
+  v_run := app.current_accounting_posting();
+  perform app.confirm_accounting_posting ();
+
+  for v_target in
+    select t.*
+    from ledger_scratch.recompute_cover_pair t
+    where t.settlement_kind is not null
+    order by t.inflow_movement_id, t.deficit_movement_id
+  loop
+    v_deficit := app.settlement_movement_piece(v_target.deficit_movement_id);
+    v_inflow := app.settlement_movement_piece(v_target.inflow_movement_id);
+    perform app.publish_settlement_target(v_run, v_deficit, v_inflow,
+      v_target.settlement_kind, v_target.covered_qty, v_target.provisional_value, v_target.inflow_value, 0, null, p_cause);
+  end loop;
+
+  perform app.finish_accounting_posting(v_run_token);
+end;
+$$;
+
+revoke all on function app.settlement_replay_has_exact_identity (bigint, bigint),
+app.publish_replayed_settlements (uuid, bigint[])
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create function app.retire_movement_bases (
+  p_movement_ids bigint[],
+  p_cause uuid,
+  p_confirm boolean
+) returns bigint[] language plpgsql security definer
+set
+  search_path = '' as $$
+declare
+  v_id bigint;
+  v_new bigint;
+  v_ids bigint[] := '{}'::bigint[];
+  v_items uuid[];
+  v_item uuid;
+  v_type app.movement_type;
+  v_rev_type app.movement_type;
+  v_qty numeric(20, 6);
+  v_total numeric(14, 2);
+  v_unit numeric(20, 6);
+  v_adj numeric(14, 2);
+  v_adj_unit numeric(20, 6);
+  v_at timestamptz;
+  v_shift text;
+  v_prov boolean;
+  v_event bigint;
+  v_piece integer;
+  v_rev_total numeric(14, 2);
+  v_rev_unit numeric(20, 6);
+  v_resolved text;
+  v_comp record;
+  v_token uuid;
+  v_run app.accounting_runs;
+  v_deficit app.accounting_piece_keys;
+  v_inflow app.accounting_piece_keys;
+  v_inflow_piece_id bigint;
+  v_cancelled_b numeric(14,2);
+begin
+  perform app.assert_ledger_lock_held ();
+
+  if p_cause is null then
+    raise exception 'cause batch is required'
+      using errcode = '22023';
+  end if;
+
+  if p_movement_ids is null
+  or coalesce(pg_catalog.array_length(p_movement_ids, 1), 0) = 0
+  or exists (
+    select
+      1
+    from
+      pg_catalog.unnest (p_movement_ids) as listed (id)
+    where
+      listed.id is null
+  ) then
+    raise exception 'movement ids are required'
+      using errcode = '22023';
+  end if;
+
+  if (
+    select
+      count(*)
+    from
+      pg_catalog.unnest (p_movement_ids) as listed (id)
+  ) is distinct from (
+    select
+      count(distinct listed.id)
+    from
+      pg_catalog.unnest (p_movement_ids) as listed (id)
+  ) then
+    raise exception 'duplicate movement id'
+      using errcode = '22023';
+  end if;
+
+  perform app.lock_owner_sync_shares ();
+
+  if (
+    select
+      count(*)
+    from
+      app.stock_movements sm
+    where
+      sm.id = any (p_movement_ids)
+  ) is distinct from coalesce(pg_catalog.array_length(p_movement_ids, 1), 0) then
+    raise exception 'unknown movement'
+      using errcode = '22023';
+  end if;
+
+  select
+    coalesce(
+      pg_catalog.array_agg(
+        distinct sm.item_id
+        order by
+          sm.item_id
+      ),
+      '{}'::uuid[]
+    )
+  into v_items
+  from
+    app.stock_movements sm
+  where
+    sm.id = any (p_movement_ids);
+
+  perform app.prepare_balance_locks (app.recompute_item_set (v_items));
+
+  v_token := app.open_accounting_posting('retire_movements', p_cause);
+  v_run := app.current_accounting_posting();
+
+  for v_id in
+    select
+      sm.id
+    from
+      app.stock_movements sm
+    where
+      sm.id = any (p_movement_ids)
+    order by
+      sm.id
+  loop
+    select
+      sm.item_id,
+      sm.movement_type,
+      sm.quantity,
+      sm.total_cost,
+      sm.unit_cost,
+      sm.occurred_at,
+      sm.shift_id,
+      sm.is_provisional,
+      sm.event_position,
+      sm.piece_position
+    into
+      v_item,
+      v_type,
+      v_qty,
+      v_total,
+      v_unit,
+      v_at,
+      v_shift,
+      v_prov,
+      v_event,
+      v_piece
+    from
+      app.stock_movements sm
+    where
+      sm.id = v_id
+    for share;
+
+    if v_type = 'sale' then
+      v_rev_type := 'sale_reversal';
+    elsif v_type = 'waste' then
+      v_rev_type := 'waste_reversal';
+    else
+      raise exception 'only a sale or waste movement can be reversed'
+        using errcode = '22023';
+    end if;
+
+    if exists (
+      select
+        1
+      from
+        app.stock_movements rev
+      where
+        rev.reverses_movement_id = v_id
+    ) then
+      raise exception 'movement is already reversed'
+        using errcode = '22023';
+    end if;
+
+    select
+      coalesce(sum(ca.total_cost), 0),
+      coalesce(sum(ca.unit_cost), 0)
+    into
+      v_adj,
+      v_adj_unit
+    from
+      app.stock_movements ca
+    where
+      ca.adjusts_movement_id = v_id
+      and ca.movement_type = 'cost_adjustment';
+
+    v_rev_total := app.assert_recompute_range (-(v_total + v_adj), 2, true);
+    v_rev_unit := app.assert_recompute_range (v_unit + v_adj_unit, 6, true);
+
+    -- Pin the target's shift attribution before copying it, so a later
+    -- boundary change cannot give the reversal a different shift.
+    if v_shift is null
+    and not exists (
+      select
+        1
+      from
+        app.movement_attributions ma
+      where
+        ma.movement_id = v_id
+    ) then
+      perform app.shift_for_target (v_id);
+    end if;
+
+    insert into
+      app.stock_movements (
+        batch_id,
+        item_id,
+        movement_type,
+        occurred_at,
+        quantity,
+        unit_cost,
+        total_cost,
+        is_provisional,
+        shift_id,
+        source_type,
+        source_id,
+        reverses_movement_id,
+        event_position,
+        piece_position,
+        engine_valued,
+        accounting_run_id
+      )
+    values
+      (
+        p_cause,
+        v_item,
+        v_rev_type,
+        v_at,
+        -v_qty,
+        v_rev_unit,
+        v_rev_total,
+        v_prov,
+        v_shift,
+        'reversal',
+        v_id::text,
+        v_id,
+        v_event,
+        v_piece,
+        false,
+        v_run.id
+      )
+    returning
+      id into v_new;
+
+    insert into
+      app.movement_attributions (movement_id, shift_id)
+    select
+      v_new,
+      ma.shift_id
+    from
+      app.movement_attributions ma
+    where
+      ma.movement_id = v_id
+      and not exists (
+        select
+          1
+        from
+          app.movement_attributions existing
+        where
+          existing.movement_id = v_new
+      );
+
+    v_resolved := app.shift_for_target (v_new);
+
+    -- One revision for the reversal itself. Replay does not see the pair, so
+    -- the generic adjustment loop does not note it again.
+    perform app.note_period_revision (
+      v_new,
+      v_resolved,
+      app.profit_bucket (v_rev_type),
+      v_rev_total,
+      v_item,
+      p_cause
+    );
+
+    v_ids := v_ids || v_new;
+  end loop;
+
+  perform app.confirm_accounting_posting ();
+  foreach v_new in array v_ids loop
+    select k.* into v_deficit
+    from app.stock_movements rev
+    join app.accounting_piece_keys k on k.movement_id = rev.reverses_movement_id
+    where rev.id = v_new;
+
+    if v_deficit.id is not null then
+      for v_inflow_piece_id in
+        select pair.inflow_piece_id
+        from app.deficit_settlements pair
+        where pair.deficit_piece_id = v_deficit.id and pair.settlement_kind <> 'inactive'
+        order by pair.inflow_piece_id
+      loop
+        select k.* into strict v_inflow
+        from app.accounting_piece_keys k where k.id = v_inflow_piece_id;
+        perform app.publish_settlement_target(v_run, v_deficit, v_inflow,
+          'inactive', 0, 0, 0, 0, v_new, p_cause);
+      end loop;
+    end if;
+
+    select coalesce(sum(split.amount), 0) into v_cancelled_b
+    from app.reversal_settlement_splits split where split.reversal_movement_id = v_new;
+
+    insert into app.reversal_settlement_splits (
+      reversal_movement_id, line_no, split_kind, quantity, amount, bucket, waste_reason, report_class
+    )
+    select rev.id, 1, 'base', rev.quantity, rev.total_cost - v_cancelled_b,
+      coalesce(v_deficit.initial_bucket, app.profit_bucket(rev.movement_type)),
+      v_deficit.initial_waste_reason, v_deficit.initial_report_class
+    from app.stock_movements rev where rev.id = v_new;
+  end loop;
+
+  if not p_confirm then
+    perform app.finish_accounting_posting(v_token);
+    return v_ids;
+  end if;
+
+  for v_comp in
+    select
+      c.member_ids
+    from
+      app.replay_components (v_items) c
+  loop
+    perform app.replay_component (v_comp.member_ids, '[]'::jsonb, p_cause, true);
+  end loop;
+
+  perform app.finish_accounting_posting(v_token);
+  return v_ids;
+end;
+$$;
+
+revoke all on function app.retire_movement_bases (bigint[], uuid, boolean)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create or replace function app.retire_movements (p_movement_ids bigint[], p_cause uuid) returns bigint[] language sql security definer
+set
+  search_path = '' as $$
+  select app.retire_movement_bases(p_movement_ids, p_cause, true);
+$$;
+
+create function app.post_engine_outflow_bases (p_lines jsonb, p_retire_cause uuid) returns uuid language plpgsql security definer
+set
+  search_path = '' as $$
+declare
+  v_batch uuid;
+  v_elem jsonb;
+  v_item uuid;
+  v_type text;
+  v_at timestamptz;
+  v_qty numeric;
+  v_shift text;
+  v_source text;
+  v_note text;
+  v_event bigint;
+  v_n integer := 0;
+  v_items uuid[] := '{}'::uuid[];
+  v_times timestamptz[] := '{}'::timestamptz[];
+  v_types text[] := '{}'::text[];
+  v_pending jsonb := '[]'::jsonb;
+  v_line jsonb;
+  v_posted record;
+  v_comp record;
+  v_comp_pending jsonb;
+  v_run app.accounting_runs;
+  v_token uuid;
+  v_cause uuid;
+begin
+  perform app.assert_ledger_lock_held ();
+
+  perform app.lock_owner_sync_shares ();
+
+  if p_lines is null
+  or pg_catalog.jsonb_typeof(p_lines) <> 'array'
+  or pg_catalog.jsonb_array_length(p_lines) = 0 then
+    raise exception 'p_lines must be a non-empty jsonb array'
+      using errcode = '22023';
+  end if;
+
+  v_batch := pg_catalog.gen_random_uuid ();
+
+  for v_elem in
+    select
+      elem.value
+    from
+      pg_catalog.jsonb_array_elements(p_lines) as elem (value)
+  loop
+    if pg_catalog.jsonb_typeof(v_elem) <> 'object' then
+      raise exception 'each outflow line must be a jsonb object'
+        using errcode = '22023';
+    end if;
+
+    v_item := (v_elem ->> 'item_id')::uuid;
+    v_type := v_elem ->> 'movement_type';
+    v_at := (v_elem ->> 'occurred_at')::timestamptz;
+    v_qty := (v_elem ->> 'quantity')::numeric;
+    v_shift := v_elem ->> 'shift_id';
+    v_source := v_elem ->> 'source_id';
+    v_note := v_elem ->> 'note';
+
+    if v_item is null
+    or v_type is null
+    or v_at is null
+    or v_qty is null then
+      raise exception 'item_id, movement_type, occurred_at, and quantity are required'
+        using errcode = '22023';
+    end if;
+
+    if not pg_catalog.isfinite(v_at) then
+      raise exception 'occurred_at must be a finite timestamp'
+        using errcode = '22023';
+    end if;
+
+    if v_qty in ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric)
+    or v_qty <= 0 then
+      raise exception 'outflow quantity must be a finite number > 0'
+        using errcode = '22023';
+    end if;
+
+    if v_type not in ('sale', 'waste') then
+      raise exception 'engine outflow movement_type must be sale or waste'
+        using errcode = '22023';
+    end if;
+
+    if not exists (
+      select
+        1
+      from
+        app.stock_items si
+      where
+        si.id = v_item
+    ) then
+      raise exception 'unknown stock_item id: %',
+      v_item
+        using errcode = '22023';
+    end if;
+
+    v_event := null;
+
+    if v_elem ? 'event_position'
+    and v_elem ->> 'event_position' is not null then
+      v_event := (v_elem ->> 'event_position')::bigint;
+    end if;
+
+    v_n := v_n + 1;
+    v_items := v_items || v_item;
+    v_times := v_times || v_at;
+    v_types := v_types || v_type;
+    v_line := pg_catalog.jsonb_build_object(
+      'line_key',
+      v_n,
+      'batch_id',
+      v_batch,
+      'item_id',
+      v_item,
+      'movement_type',
+      v_type,
+      'occurred_at',
+      v_at,
+      'quantity',
+      -v_qty,
+      'unit_cost',
+      0,
+      'total_cost',
+      0,
+      'is_input_total',
+      false,
+      'shift_id',
+      v_shift,
+      'source_type',
+      'engine',
+      'source_id',
+      v_source,
+      'note',
+      v_note,
+      'engine_valued',
+      true,
+      'piece_position',
+      2 * (v_n - 1)
+    );
+
+    if v_event is not null then
+      v_line := v_line || pg_catalog.jsonb_build_object('event_position', v_event);
+    end if;
+
+    v_pending := v_pending || pg_catalog.jsonb_build_array(v_line);
+  end loop;
+
+  -- Same helper and error text as post_backdated_batch, before either replay.
+  -- A later opening must not cover a line dated before it.
+  perform app.assert_not_before_opening (v_items, v_times, v_types);
+
+  v_cause := coalesce(p_retire_cause, v_batch);
+  v_token := app.open_accounting_posting('post_engine_outflows', v_cause);
+  v_run := app.current_accounting_posting();
+
+  if p_retire_cause is not null then
+    v_items := v_items || array(
+      select distinct rev.item_id from app.stock_movements rev
+      where rev.batch_id = p_retire_cause and rev.reverses_movement_id is not null
+    );
+  end if;
+
+  -- The replay scratch holds one component at a time, so each component is
+  -- valued, inserted and confirmed before the next one starts.
+  for v_comp in
+    select
+      c.member_ids
+    from
+      app.replay_components (v_items) c
+  loop
+    select
+      coalesce(
+        pg_catalog.jsonb_agg(
+          pend.value
+          order by
+            (pend.value ->> 'line_key')::integer
+        ),
+        '[]'::jsonb
+      )
+    into v_comp_pending
+    from
+      pg_catalog.jsonb_array_elements(v_pending) as pend (value)
+    where
+      (pend.value ->> 'item_id')::uuid = any (v_comp.member_ids);
+
+    perform app.replay_component (v_comp.member_ids, v_comp_pending, v_cause, false);
+
+    for v_posted in
+      insert into
+        app.stock_movements (
+          batch_id,
+          item_id,
+          movement_type,
+          occurred_at,
+          quantity,
+          unit_cost,
+          total_cost,
+          is_provisional,
+          shift_id,
+          source_type,
+          source_id,
+          note,
+          engine_valued,
+          event_position,
+          piece_position,
+          accounting_run_id
+        )
+      select
+        v_batch,
+        piece.item_id,
+        piece.movement_type,
+        piece.occurred_at,
+        piece.quantity,
+        piece.unit_cost,
+        piece.total_cost,
+        piece.is_provisional,
+        piece.shift_id,
+        piece.source_type,
+        piece.source_id,
+        piece.note,
+        true,
+        pending_row.event_position,
+        pg_catalog.row_number() over (
+          partition by
+            pending_row.event_position,
+            piece.occurred_at
+          order by
+            piece.line_key,
+            piece.piece_no
+        )::integer,
+        v_run.id
+      from
+        ledger_scratch.recompute_piece piece
+        join ledger_scratch.recompute_row pending_row on pending_row.line_key = piece.line_key
+        and pending_row.is_pending
+      order by
+        piece.line_key,
+        piece.piece_no
+      returning
+        id,
+        item_id,
+        movement_type,
+        total_cost
+    loop
+      -- One revision for the posted piece. The confirming replay notes only a
+      -- later valuation adjustment, whose source id is the adjustment row.
+      perform app.note_period_revision (
+        v_posted.id,
+        app.shift_for_target (v_posted.id),
+        app.profit_bucket (v_posted.movement_type),
+        v_posted.total_cost,
+        v_posted.item_id,
+        v_batch
+      );
+    end loop;
+
+    perform app.replay_component (v_comp.member_ids, '[]'::jsonb, v_cause, true);
+  end loop;
+
+  perform app.finish_accounting_posting(v_token);
+  return v_batch;
+end;
+$$;
+
+revoke all on function app.post_engine_outflow_bases (jsonb, uuid)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create or replace function app.post_engine_outflows (p_lines jsonb) returns uuid language sql security definer
+set
+  search_path = '' as $$
+  select app.post_engine_outflow_bases(p_lines, null);
+$$;
+
 create or replace function app.apply_inflow_movement (
   p_batch_id uuid,
   p_item_id uuid,
@@ -22055,12 +24577,11 @@ declare
   v_new_avg_cost numeric(20, 6);
   v_has_deficit boolean;
   r_def record;
-  v_adj_id bigint;
-  v_target_shift text;
   v_inflow_id bigint;
-  v_window timestamptz;
-  v_closed_cover boolean := false;
-  v_bucket text;
+  v_run_token uuid;
+  v_run app.accounting_runs;
+  v_inflow app.accounting_piece_keys;
+  v_deficit app.accounting_piece_keys;
 begin
   if p_in_qty is null
   or p_in_qty in ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric)
@@ -22095,6 +24616,9 @@ begin
     v_inflow_total_cost := pg_catalog.round(p_in_qty * v_inflow_unit_cost, 2);
   end if;
 
+  v_run_token := app.open_accounting_posting('apply_inflow_movement', p_batch_id);
+  v_run := app.current_accounting_posting();
+
   insert into
     app.stock_movements (
       batch_id,
@@ -22108,7 +24632,8 @@ begin
       shift_id,
       source_type,
       source_id,
-      note
+      note,
+      accounting_run_id
     )
   values
     (
@@ -22123,12 +24648,13 @@ begin
       p_shift_id,
       p_source_type,
       p_source_id,
-      p_note
+      p_note,
+      v_run.id
     )
   returning
     id into v_inflow_id;
 
-  v_window := app.restatement_window_start ();
+  perform app.confirm_accounting_posting ();
 
   v_delta_value := v_inflow_total_cost;
   v_remaining_qty := p_in_qty;
@@ -22170,108 +24696,20 @@ begin
   loop
     exit when v_remaining_qty <= 0;
 
-    v_covered_qty := least(v_remaining_qty, r_def.qty_uncovered);
+    select slice.quantity, slice.provisional_value, slice.inflow_value
+    into strict v_covered_qty, v_covered_prov_value, v_covered_inflow_value
+    from app.settlement_slice(v_remaining_qty, v_remaining_inflow_value,
+      r_def.qty_uncovered, r_def.value_uncovered) slice;
 
-    if v_covered_qty = v_remaining_qty then
-      v_covered_inflow_value := v_remaining_inflow_value;
-    else
-      v_covered_inflow_value := pg_catalog.round(
-        v_remaining_inflow_value * v_covered_qty / v_remaining_qty,
-        2
-      );
+    if v_inflow.id is null then
+      v_inflow := app.settlement_movement_piece(v_inflow_id);
     end if;
-
-    -- Conserve the original provisional value. A cover of the whole remainder
-    -- takes value_uncovered exactly; a partial cover takes its quantity share,
-    -- rounded to the piaster. provisional_unit_cost stays for unit_cost only.
-    if v_covered_qty = r_def.qty_uncovered then
-      v_covered_prov_value := r_def.value_uncovered;
-    else
-      v_covered_prov_value := pg_catalog.round(
-        r_def.value_uncovered * v_covered_qty / r_def.qty_uncovered,
-        2
-      );
-    end if;
-
+    v_deficit := app.settlement_movement_piece(r_def.movement_id);
     v_adj_unit_cost := v_inflow_unit_cost - r_def.provisional_unit_cost;
-    v_adj_total_cost := -(v_covered_inflow_value - v_covered_prov_value);
+    v_adj_total_cost := v_covered_prov_value - v_covered_inflow_value;
 
-    if r_def.prov_at < v_window then
-      v_closed_cover := true;
-      v_bucket := app.cover_profit_bucket (r_def.movement_id);
-
-      perform app.insert_closed_movement (
-        p_batch_id,
-        p_item_id,
-        p_occurred_at,
-        0,
-        v_adj_total_cost,
-        v_bucket,
-        null,
-        app.closed_containing_shift (p_occurred_at),
-        'cover',
-        r_def.movement_id::text,
-        null,
-        null,
-        null,
-        v_inflow_id,
-        r_def.movement_id,
-        null,
-        1
-      );
-    else
-      v_target_shift := app.shift_for_target (r_def.movement_id);
-
-      insert into
-        app.stock_movements (
-          batch_id,
-          item_id,
-          movement_type,
-          occurred_at,
-          quantity,
-          unit_cost,
-          total_cost,
-          is_provisional,
-          adjusts_movement_id,
-          shift_id,
-          source_type,
-          source_id,
-          note
-        )
-      values
-        (
-          p_batch_id,
-          p_item_id,
-          'cost_adjustment',
-          r_def.prov_at,
-          0,
-          v_adj_unit_cost,
-          v_adj_total_cost,
-          false,
-          r_def.movement_id,
-          v_target_shift,
-          p_source_type,
-          p_source_id,
-          p_note
-        )
-      returning
-        id into v_adj_id;
-
-      perform app.note_period_revision (
-        v_adj_id,
-        v_target_shift,
-        app.cover_profit_bucket (r_def.movement_id),
-        v_adj_total_cost,
-        p_item_id,
-        p_batch_id
-      );
-
-      -- An open cover is dated on the deficit, so a later inflow cannot resume
-      -- from a cut that sits between the deficit and the cover.
-      perform app.invalidate_checkpoints_from (p_item_id, r_def.prov_at, 'cover');
-    end if;
-
-    perform app.note_recognized_cover (r_def.movement_id, -v_adj_total_cost);
+    perform app.publish_settlement_target(v_run, v_deficit, v_inflow, 'fifo',
+      v_covered_qty, v_covered_prov_value, v_covered_inflow_value, v_adj_unit_cost, null, p_batch_id);
 
     update app.provisional_deficits
     set
@@ -22284,10 +24722,6 @@ begin
     v_remaining_inflow_value := v_remaining_inflow_value - v_covered_inflow_value;
     v_delta_value := v_delta_value + v_adj_total_cost;
   end loop;
-
-  if v_closed_cover then
-    perform app.invalidate_checkpoints_from (p_item_id, p_occurred_at, 'cover');
-  end if;
 
   v_prior_pos_qty := greatest(v_bal.on_hand_qty, 0::numeric(20, 6));
   v_on_hand_value_after_cover := case
@@ -22332,6 +24766,8 @@ begin
     has_uncovered_deficit = v_has_deficit
   where
     item_id = p_item_id;
+
+  perform app.finish_accounting_posting(v_run_token);
 end;
 $$;
 
@@ -22369,6 +24805,7 @@ set
 set
   statement_timeout = '15s' as $$
 declare
+  v_posting_token uuid;
   c_uuid constant text := '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
   v_pred_text text;
   v_pred bigint;
@@ -22825,6 +25262,18 @@ begin
     )
   );
 
+  v_posting_token := app.open_accounting_posting(
+    'record_waste',
+    pg_catalog.gen_random_uuid(),
+    'waste',
+    coalesce(
+      (select w.request_id::text from app.waste_documents w where w.id = app.waste_document_root(v_pred)),
+      p_request_id::text
+    ),
+    v_reason,
+    'manual'
+  );
+
   -- Closed handling follows the chain's posting, not only the predecessor's
   -- date. A correction that moved the document into the window has no
   -- waste_line_movements; retiring those ids is what raises 22023.
@@ -22858,7 +25307,7 @@ begin
     v_batch := pg_catalog.gen_random_uuid ();
   elsif v_pred is not null then
     v_retire_batch := pg_catalog.gen_random_uuid ();
-    perform app.retire_movements (v_old_ids, v_retire_batch);
+    perform app.retire_movement_bases(v_old_ids, v_retire_batch, v_void);
   end if;
 
   if not v_void
@@ -22930,7 +25379,7 @@ begin
       and pr.total = req.base_quantity;
 
     begin
-      v_batch := app.post_engine_outflows (v_lines);
+      v_batch := app.post_engine_outflow_bases(v_lines, v_retire_batch);
     exception
       when sqlstate 'P0001' then
         get stacked diagnostics v_detail = pg_exception_detail;
@@ -23208,6 +25657,7 @@ begin
   values
     (p_request_id, v_hash, v_doc, v_result);
 
+  perform app.finish_accounting_posting(v_posting_token);
   return v_result;
 end;
 $$;
@@ -23223,6 +25673,30 @@ from
 
 grant
 execute on function app.record_waste (uuid, jsonb) to authenticated;
+
+do $posting_helper_grants$
+declare
+  v_helper regprocedure;
+begin
+  if exists (select 1 from pg_catalog.pg_roles r where r.rolname = 'backup_reader') then
+    for v_helper in
+      select p.oid::regprocedure
+      from pg_catalog.pg_proc p
+      join pg_catalog.pg_namespace n on n.oid = p.pronamespace and n.nspname = 'app'
+      where p.proname in (
+        'current_accounting_posting', 'open_accounting_posting', 'confirm_accounting_posting',
+        'capture_accounting_posting', 'finish_accounting_posting', 'validate_accounting_posting',
+        'refresh_accounting_posting_heads', 'settlement_slice', 'settlement_movement_piece',
+        'publish_settlement_target', 'publish_replayed_settlements', 'settlement_replay_has_exact_identity',
+        'replay_keeps_certified_piece', 'post_movements_with_batch', 'retire_movement_bases',
+        'post_engine_outflow_bases', 'reconcile_cover_transfers'
+      )
+    loop
+      execute pg_catalog.format('revoke all on function %s from backup_reader', v_helper);
+    end loop;
+  end if;
+end;
+$posting_helper_grants$;
 
 create or replace function app.accounting_scaling_ready () returns boolean language sql stable security definer
 set

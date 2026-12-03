@@ -518,6 +518,92 @@ order by
 limit
   1;
 
+-- These negative-constraint controls need unregistered legacy movements.
+-- Production opening and purchase now create keys, so use separate stock here.
+insert into
+  app.stock_items (id, name, kind, base_unit, count_frequency)
+values
+  (
+    '8a000000-0000-4000-8000-000000000011',
+    '8a constraint item one',
+    'seafood',
+    'kg',
+    'daily'
+  ),
+  (
+    '8a000000-0000-4000-8000-000000000012',
+    '8a constraint item two',
+    'seafood',
+    'kg',
+    'daily'
+  );
+
+with
+  inserted as (
+    insert into
+      app.stock_movements (
+        batch_id,
+        item_id,
+        movement_type,
+        occurred_at,
+        quantity,
+        unit_cost,
+        total_cost,
+        source_id
+      )
+    values
+      (
+        '8a000000-0000-4000-8000-0000000003a0',
+        '8a000000-0000-4000-8000-000000000011',
+        'opening',
+        '2026-11-01T08:00:00Z',
+        10,
+        10,
+        100,
+        'constraint_m1_open'
+      ),
+      (
+        '8a000000-0000-4000-8000-0000000003a0',
+        '8a000000-0000-4000-8000-000000000011',
+        'purchase',
+        '2026-11-02T08:00:00Z',
+        5,
+        10,
+        50,
+        'constraint_m1_purch'
+      ),
+      (
+        '8a000000-0000-4000-8000-0000000003a0',
+        '8a000000-0000-4000-8000-000000000012',
+        'opening',
+        '2026-11-01T09:00:00Z',
+        5,
+        20,
+        100,
+        'constraint_m2_open'
+      ),
+      (
+        '8a000000-0000-4000-8000-0000000003a0',
+        '8a000000-0000-4000-8000-000000000011',
+        'purchase',
+        '2026-11-07T08:00:00Z',
+        5,
+        10,
+        50,
+        'constraint_m1_day7'
+      )
+    returning
+      source_id,
+      id
+  )
+insert into
+  t8a_ids (label, id)
+select
+  source_id,
+  id
+from
+  inserted;
+
 select
   is (
     pg_temp.exec_sqlstate (
@@ -550,8 +636,8 @@ select
           occurred_at, ord_class, event_position, piece_position, tie_breaker,
           source_kind, source_id, initial_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000001', 'movement',
-          (select id from t8a_ids where label = 'm1_open'),
+          '8a000000-0000-4000-8000-000000000011', 'movement',
+          (select id from t8a_ids where label = 'constraint_m1_open'),
           '8a000000-0000-4000-8000-000000000301', 1,
           '2026-11-01 08:00:00+00', 0, 1, 0, 1,
           'opening', 'open-1', 'inventory'
@@ -569,7 +655,7 @@ select
           occurred_at, ord_class, event_position, piece_position, tie_breaker,
           source_kind, source_id, initial_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000001', 'count_anchor',
+          '8a000000-0000-4000-8000-000000000011', 'count_anchor',
           null, null, null,
           '2026-11-01 08:00:00+00', 1, 1, 0, 1,
           'count', 'cnt-1', 'count'
@@ -587,7 +673,7 @@ select
           occurred_at, ord_class, event_position, piece_position, tie_breaker,
           source_kind, source_id, initial_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000001', 'count_anchor',
+          '8a000000-0000-4000-8000-000000000011', 'count_anchor',
           null, '8a000000-0000-4000-8000-000000000399', 1,
           '2026-11-03 08:00:00+00', 1, 10, 0, 1,
           'count', 'cnt-deferred', 'count'
@@ -606,7 +692,7 @@ select
           occurred_at, ord_class, event_position, piece_position, tie_breaker,
           source_kind, source_id, initial_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000001', 'count_anchor',
+          '8a000000-0000-4000-8000-000000000011', 'count_anchor',
           null, '8a000000-0000-4000-8000-000000000398', 1,
           '2026-11-03 08:00:00+00', 1, 10, 0, 1,
           'count', 'cnt-deferred-ok', 'count'
@@ -623,7 +709,7 @@ select
           counted_qty, expected_qty, delta_qty, delta_value
         ) values (
           '8a000000-0000-4000-8000-000000000398', 1,
-          '8a000000-0000-4000-8000-000000000001', 'kg',
+          '8a000000-0000-4000-8000-000000000011', 'kg',
           15, 15, 0, 0
         );
         set constraints app.accounting_piece_keys_count_line_fk immediate$$
@@ -640,8 +726,8 @@ select
           item_id, origin_kind, movement_id, occurred_at, ord_class, event_position,
           piece_position, tie_breaker, source_kind, source_id, initial_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000002', 'movement',
-          (select id from t8a_ids where label = 'm1_open'),
+          '8a000000-0000-4000-8000-000000000012', 'movement',
+          (select id from t8a_ids where label = 'constraint_m1_open'),
           '2026-11-01 08:00:00+00', 0, 1, 0, 1, 'opening', 'wrong-item', 'inventory'
         )$$
     ),
@@ -656,7 +742,7 @@ select
           item_id, origin_kind, count_id, count_line_no, occurred_at, ord_class, event_position,
           piece_position, tie_breaker, source_kind, source_id, initial_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000002', 'count_anchor',
+          '8a000000-0000-4000-8000-000000000012', 'count_anchor',
           '8a000000-0000-4000-8000-000000000398', 1,
           '2026-11-03 08:00:00+00', 1, 10, 0, 1, 'count', 'wrong-item', 'count'
         );
@@ -666,7 +752,7 @@ select
         insert into app.stock_count_lines (
           count_id, line_no, item_id, expected_base_unit, counted_qty, expected_qty, delta_qty, delta_value
         ) values ('8a000000-0000-4000-8000-000000000398', 1,
-          '8a000000-0000-4000-8000-000000000001', 'kg', 15, 15, 0, 0);
+          '8a000000-0000-4000-8000-000000000011', 'kg', 15, 15, 0, 0);
         set constraints app.accounting_piece_keys_count_line_fk immediate$$
     ),
     '23503',
@@ -683,20 +769,20 @@ select
             source_kind, source_id, initial_bucket
           ) values
             (
-              '8a000000-0000-4000-8000-000000000001', 'movement',
-              (select id from t8a_ids where label = 'm1_open'),
+              '8a000000-0000-4000-8000-000000000011', 'movement',
+              (select id from t8a_ids where label = 'constraint_m1_open'),
               '2026-11-01 08:00:00+00', 0, 1, 0, 1,
               'order', 'ord-8a-1', 'cogs'
             ),
             (
-              '8a000000-0000-4000-8000-000000000001', 'movement',
-              (select id from t8a_ids where label = 'm1_purch'),
+              '8a000000-0000-4000-8000-000000000011', 'movement',
+              (select id from t8a_ids where label = 'constraint_m1_purch'),
               '2026-11-02 08:00:00+00', 0, 2, 0, 2,
               'purchase', 'purch-8a-1', 'inventory'
             ),
             (
-              '8a000000-0000-4000-8000-000000000002', 'movement',
-              (select id from t8a_ids where label = 'm2_open'),
+              '8a000000-0000-4000-8000-000000000012', 'movement',
+              (select id from t8a_ids where label = 'constraint_m2_open'),
               '2026-11-01 09:00:00+00', 0, 3, 0, 3,
               'opening', 'open-8a-2', 'inventory'
             )
@@ -724,8 +810,8 @@ select
           occurred_at, ord_class, event_position, piece_position, tie_breaker,
           source_kind, source_id, initial_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000001', 'movement',
-          (select id from t8a_ids where label = 'm1_open'),
+          '8a000000-0000-4000-8000-000000000011', 'movement',
+          (select id from t8a_ids where label = 'constraint_m1_open'),
           '2026-11-01 08:00:00+00', 0, 1, 0, 1,
           'order', 'ord-8a-dup', 'cogs'
         )$$
@@ -742,7 +828,7 @@ select
           settlement_kind, settled_qty, provisional_value, inflow_value,
           required_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000001',
+          '8a000000-0000-4000-8000-000000000011',
           (select id from t8a_ids where label = 'pk1_d'),
           (select id from t8a_ids where label = 'pk2_other'),
           'fifo', 5, 50, 50, 'cogs'
@@ -760,7 +846,7 @@ select
           settlement_kind, settled_qty, provisional_value, inflow_value,
           required_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000001',
+          '8a000000-0000-4000-8000-000000000011',
           (select id from t8a_ids where label = 'pk1_i'),
           (select id from t8a_ids where label = 'pk1_d'),
           'fifo', 5, 50, 50, 'cogs'
@@ -778,7 +864,7 @@ select
           settlement_kind, settled_qty, provisional_value, inflow_value,
           required_bucket
         ) values (
-          '8a000000-0000-4000-8000-000000000001',
+          '8a000000-0000-4000-8000-000000000011',
           (select id from t8a_ids where label = 'pk1_d'),
           (select id from t8a_ids where label = 'pk1_i'),
           'inactive', 5, 0, 0, null
@@ -796,7 +882,7 @@ select
           settlement_kind, settled_qty, provisional_value, inflow_value,
           required_bucket, carrier_shift_id, carrier_shift_resolved
         ) values (
-          '8a000000-0000-4000-8000-000000000001',
+          '8a000000-0000-4000-8000-000000000011',
           (select id from t8a_ids where label = 'pk1_d'),
           (select id from t8a_ids where label = 'pk1_i'),
           'fifo', 5, 50, 50, 'cogs', 'shift-1', false
@@ -815,7 +901,7 @@ select
             settlement_kind, settled_qty, provisional_value, inflow_value,
             required_bucket, event_no, carrier_shift_id, carrier_shift_resolved
           ) values (
-            '8a000000-0000-4000-8000-000000000001',
+            '8a000000-0000-4000-8000-000000000011',
             (select id from t8a_ids where label = 'pk1_d'),
             (select id from t8a_ids where label = 'pk1_i'),
             'fifo', 5, 50, 50, 'cogs', 1, null, true
@@ -964,7 +1050,7 @@ select
           effective_receipt_credit, original_signed_source_credit,
           certified_held_effect, cap_allocation
         ) values (
-          'return', '8a000000-0000-4000-8000-000000000001',
+          'return', '8a000000-0000-4000-8000-000000000011',
           'waste_document', 'w-1',
           '2026-11-05 08:00:00+00', 100, 0,
           6,
@@ -987,7 +1073,7 @@ select
             effective_receipt_credit, original_signed_source_credit,
             certified_held_effect, cap_allocation
           ) values (
-            'return', '8a000000-0000-4000-8000-000000000001',
+            'return', '8a000000-0000-4000-8000-000000000011',
             'waste_document', 'w-1',
             '2026-11-05 08:00:00+00', 100, 0,
             null, true,
@@ -1023,7 +1109,7 @@ select
           quantity_intent, retained_qty,
           old_bucket, new_bucket
         ) values (
-          'reclassification', '8a000000-0000-4000-8000-000000000001',
+          'reclassification', '8a000000-0000-4000-8000-000000000011',
           'order', 'ord-r-1',
           '2026-11-05 08:00:00+00', 101, 0,
           5, 5,
@@ -1040,7 +1126,7 @@ select
       $$insert into app.recognized_class_amounts (
           source_kind, source_id, item_id, bucket, waste_reason, report_class, amount
         ) values (
-          'order', 'ord-8a-1', '8a000000-0000-4000-8000-000000000001',
+          'order', 'ord-8a-1', '8a000000-0000-4000-8000-000000000011',
           'cogs', null, null, 100.00
         )$$
     ),
@@ -1054,7 +1140,7 @@ select
       $$insert into app.recognized_class_amounts (
           source_kind, source_id, item_id, bucket, waste_reason, report_class, amount
         ) values (
-          'order', 'ord-8a-1', '8a000000-0000-4000-8000-000000000001',
+          'order', 'ord-8a-1', '8a000000-0000-4000-8000-000000000011',
           'cogs', null, null, 50.00
         )$$
     ),
@@ -1074,7 +1160,7 @@ select
           posting_bucket
         ) values (
           '8a000000-0000-4000-8000-000000000401',
-          '8a000000-0000-4000-8000-000000000001',
+          '8a000000-0000-4000-8000-000000000011',
           'closed_period', '2026-11-05 08:00:00+00',
           0, 0, 111,
           'cogs', '8a000000-0000-4000-8000-000000000401',
@@ -1100,12 +1186,12 @@ select
           posting_bucket
         ) values (
           '8a000000-0000-4000-8000-000000000402',
-          '8a000000-0000-4000-8000-000000000001',
+          '8a000000-0000-4000-8000-000000000011',
           'closed_period', '2026-11-05 08:00:00+00',
           0, 0, 111,
           'cogs', '8a000000-0000-4000-8000-000000000402',
-          (select id from t8a_ids where label = 'm1_purch'),
-          (select id from t8a_ids where label = 'm1_open'),
+          (select id from t8a_ids where label = 'constraint_m1_purch'),
+          (select id from t8a_ids where label = 'constraint_m1_open'),
           (select id from app.accounting_runs order by id desc limit 1),
           (select id from t8a_ids where label = 'dep_ret'), 'cap_allocation', 'cap_offset',
           'cogs'
@@ -1127,7 +1213,7 @@ select
         ) values
         (
           '8a000000-0000-4000-8000-000000000403',
-          '8a000000-0000-4000-8000-000000000001',
+          '8a000000-0000-4000-8000-000000000011',
           'closed_period', '2026-11-05 08:00:00+00',
           0, 0, 50,
           'cogs', '8a000000-0000-4000-8000-000000000403',
@@ -1137,7 +1223,7 @@ select
         ),
         (
           '8a000000-0000-4000-8000-000000000403',
-          '8a000000-0000-4000-8000-000000000001',
+          '8a000000-0000-4000-8000-000000000011',
           'closed_period', '2026-11-05 08:00:00+00',
           0, 0, 61,
           'cogs', '8a000000-0000-4000-8000-000000000403',
@@ -1156,7 +1242,7 @@ select
       $$insert into app.reversal_settlement_splits (
           reversal_movement_id, line_no, split_kind, quantity, amount, bucket
         ) values (
-          (select id from t8a_ids where label = 'm1_open'),
+          (select id from t8a_ids where label = 'constraint_m1_open'),
           1, 'base', 10, 100, 'inventory'
         )$$
     ),
@@ -1170,7 +1256,7 @@ select
       $$insert into app.legacy_certification_groups (
           item_id, group_kind, certified_qty, certified_value
         ) values (
-          '8a000000-0000-4000-8000-000000000001', 'retired', 0, -50
+          '8a000000-0000-4000-8000-000000000011', 'retired', 0, -50
         )$$
     ),
     '23514',
@@ -1184,12 +1270,12 @@ select
           insert into app.legacy_certification_groups (
             item_id, group_kind, certified_qty, certified_value
           ) values (
-            '8a000000-0000-4000-8000-000000000001', 'live', 10, 100
+            '8a000000-0000-4000-8000-000000000011', 'live', 10, 100
           )
           returning id
         )
         insert into app.legacy_certification_members (movement_id, group_id, item_id, member_role)
-        select (select id from t8a_ids where label = 'm2_open'), g.id, '8a000000-0000-4000-8000-000000000001', 'target'
+        select (select id from t8a_ids where label = 'constraint_m2_open'), g.id, '8a000000-0000-4000-8000-000000000011', 'target'
         from g$$
     ),
     '23514',
@@ -1204,7 +1290,7 @@ select
           source_kind, source_id, qty_uncovered, value_uncovered, provisional_unit_cost
         ) values (
           (select id from t8a_ids where label = 'pk1_d'),
-          '8a000000-0000-4000-8000-000000000001',
+          '8a000000-0000-4000-8000-000000000011',
           '2026-11-01 08:00:00+00', 0, 1, 0, 1,
           'order', 'ord-8a-1', 0, 0, 10
         )$$
@@ -2544,7 +2630,7 @@ select
             piece_position, tie_breaker, source_kind, source_id, initial_bucket
           )
           select item_id, 'movement', id, occurred_at, 0, id, 0, id, 'order', 'ord-8a-1', 'cogs'
-          from app.stock_movements where id = (select id from t8a_ids where label = 'm1_day7')
+          from app.stock_movements where id = (select id from t8a_ids where label = 'constraint_m1_day7')
           returning id, item_id
         ), pair as (
           insert into app.deficit_settlements (
@@ -2644,7 +2730,7 @@ select
           piece_id, item_id, base_qty, base_total, base_unit_cost, opened_deficit_qty,
           opened_deficit_value, base_adjustment_total, settlement_adjustment_total
         ) values (
-          (select id from t8a_ids where label = 'pk1_d'), '8a000000-0000-4000-8000-000000000001',
+          (select id from t8a_ids where label = 'pk1_d'), '8a000000-0000-4000-8000-000000000011',
           -5, -50, 10, 5, 50, 50, -50
         )$$
     ),
@@ -2923,6 +3009,9 @@ select
           ) values (v_pair, 3, v_other_run, v_batch, v_at, v_at, 'remove',
             'fifo', 5, 50, 100, 'cogs', 'inactive', 0, 0, 0, null, 50)
           returning id into v_wrong_run_e2;
+          insert into app.deficit_settlement_event_deltas (event_id, bucket, locus, delta_amount)
+          values (v_e2, 'cogs', 'deficit', 50), (v_other_e2, 'cogs', 'deficit', 50),
+            (v_wrong_run_e2, 'cogs', 'deficit', 50);
           insert into t8a_ids (label, id) values ('split_rev', v_reversal), ('split_pair', v_pair),
             ('split_e1', v_e1), ('split_e2', v_e2), ('split_other_e2', v_other_e2),
             ('split_other_pair', v_other_pair), ('split_wrong_run_e2', v_wrong_run_e2);

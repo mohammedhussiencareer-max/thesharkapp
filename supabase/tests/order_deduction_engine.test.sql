@@ -4738,8 +4738,8 @@ select
     $$select count(*) filter (where items = array['a5400000-0000-4000-8000-00000000000c']::uuid[]),
              count(*) filter (where items = array['a5400000-0000-4000-8000-00000000000d']::uuid[])
       from public.p54_replay_log$$,
-    $$values (3::bigint, 3::bigint)$$,
-    'each item is replayed once to retire and twice to post'
+    $$values (2::bigint, 2::bigint)$$,
+    'each item is valued and confirmed once across coupled retirement and reposting'
   );
 
 select

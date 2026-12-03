@@ -1705,8 +1705,8 @@ select
     $$select sum(sm.quantity)::text, sum(sm.total_cost)::text, count(*)::int
       from app.stock_movements sm
       where sm.item_id = pg_temp.u(7) and sm.movement_type = 'count_compensation'$$,
-    $$values ('2.000000', '200.00', 2)$$,
-    'the counted anchor holds: one compensation per replay step, netting +2 kg for the extra waste'
+    $$values ('2.000000', '200.00', 1)$$,
+    'the counted anchor holds: the coupled replacement publishes one +2 kg/+200 compensation'
   );
 
 select

@@ -8130,8 +8130,8 @@ select
     $$select sm.movement_type::text, sm.quantity::text, sm.total_cost::text,
             sm.closed_bucket, src.source_kind,
             (sm.occurred_at = (
-              select current_setting('app.t_change')::timestamptz
-            ))::text
+              select r.t_change from app.accounting_runs r where r.id = sm.accounting_run_id
+            ) and sm.occurred_at = app.test_clock_pin())::text
       from app.stock_movements sm
       join app.closed_period_sources src on src.movement_id = sm.id
       where sm.item_id = 'f6e00000-0000-4000-8000-00000000003b'
@@ -8759,8 +8759,8 @@ select
     $$select sm.movement_type::text, sm.quantity::text, sm.total_cost::text,
             sm.closed_bucket, src.source_kind,
             (sm.occurred_at = (
-              select current_setting('app.t_change')::timestamptz
-            ))::text
+              select r.t_change from app.accounting_runs r where r.id = sm.accounting_run_id
+            ) and sm.occurred_at = app.test_clock_pin())::text
       from app.stock_movements sm
       join app.closed_period_sources src on src.movement_id = sm.id
       where sm.item_id = 'f6e00000-0000-4000-8000-000000000049'
@@ -9731,11 +9731,8 @@ from
   f6_anchor anchor;
 
 select
-  set_config('app.t_change_chosen', '1', true);
-
-select
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (
@@ -9763,11 +9760,8 @@ select
   );
 
 select
-  set_config('app.t_change_chosen', '1', true);
-
-select
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (anchor.at - interval '10 days')::text
@@ -9793,13 +9787,16 @@ select
   );
 
 select
-  set_config('app.t_change_chosen', '', true);
-
-select
-  set_config('app.t_change', '', true);
-
-select
-  set_config('app.restatement_window_start', '', true);
+  set_config(
+    'app.test_clock',
+    (
+      select
+        anchor.at::text
+      from
+        f6_anchor anchor
+    ),
+    true
+  );
 
 select
   app.post_movements (
@@ -11703,11 +11700,8 @@ from
   f6_anchor anchor;
 
 select
-  set_config('app.t_change_chosen', '1', true);
-
-select
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (
@@ -11735,11 +11729,8 @@ select
   );
 
 select
-  set_config('app.t_change_chosen', '1', true);
-
-select
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (anchor.at - interval '15 days')::text
@@ -11765,11 +11756,8 @@ select
   );
 
 select
-  set_config('app.t_change_chosen', '1', true);
-
-select
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (anchor.at - interval '10 days')::text
@@ -11795,13 +11783,16 @@ select
   );
 
 select
-  set_config('app.t_change_chosen', '', true);
-
-select
-  set_config('app.t_change', '', true);
-
-select
-  set_config('app.restatement_window_start', '', true);
+  set_config(
+    'app.test_clock',
+    (
+      select
+        anchor.at::text
+      from
+        f6_anchor anchor
+    ),
+    true
+  );
 
 select
   app.post_movements (
@@ -13092,11 +13083,8 @@ select
   app.seed_order_recognized ('p24h-order');
 
 select
-  set_config('app.t_change_chosen', '1', true);
-
-select
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (anchor.at - interval '10 days')::text
@@ -13122,13 +13110,16 @@ select
   );
 
 select
-  set_config('app.t_change_chosen', '', true);
-
-select
-  set_config('app.t_change', '', true);
-
-select
-  set_config('app.restatement_window_start', '', true);
+  set_config(
+    'app.test_clock',
+    (
+      select
+        anchor.at::text
+      from
+        f6_anchor anchor
+    ),
+    true
+  );
 
 select
   app.post_movements (
@@ -13376,11 +13367,8 @@ perform
   app.seed_order_recognized (v_order);
 
 perform
-  set_config('app.t_change_chosen', '1', true);
-
-perform
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (anchor.at - interval '10 days')::text
@@ -13405,9 +13393,11 @@ perform
     'waste'
   );
 
-  perform set_config('app.t_change_chosen', '', true);
-  perform set_config('app.t_change', '', true);
-  perform set_config('app.restatement_window_start', '', true);
+  perform set_config(
+    'app.test_clock',
+    (select anchor.at::text from f6_anchor anchor),
+    true
+  );
 end;
 $$;
 
@@ -13528,11 +13518,8 @@ select
 -- source sale is first so the covering purchase attaches to it; the
 -- unrelated row must not inflate that source's transfer.
 select
-  set_config('app.t_change_chosen', '1', true);
-
-select
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (
@@ -13560,11 +13547,8 @@ select
   );
 
 select
-  set_config('app.t_change_chosen', '1', true);
-
-select
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (
@@ -13592,11 +13576,8 @@ select
   );
 
 select
-  set_config('app.t_change_chosen', '1', true);
-
-select
   set_config(
-    'app.t_change',
+    'app.test_clock',
     (
       select
         (anchor.at - interval '10 days')::text
@@ -13622,13 +13603,16 @@ select
   );
 
 select
-  set_config('app.t_change_chosen', '', true);
-
-select
-  set_config('app.t_change', '', true);
-
-select
-  set_config('app.restatement_window_start', '', true);
+  set_config(
+    'app.test_clock',
+    (
+      select
+        anchor.at::text
+      from
+        f6_anchor anchor
+    ),
+    true
+  );
 
 select
   app.post_movements (
@@ -15058,9 +15042,8 @@ begin
 
   perform app.seed_order_recognized (v_order);
 
-  perform set_config('app.t_change_chosen', '1', true);
   perform set_config(
-    'app.t_change',
+    'app.test_clock',
     (select (anchor.at - interval '10 days')::text from f6_anchor anchor),
     true
   );
@@ -15072,9 +15055,11 @@ begin
     'waste'
   );
 
-  perform set_config('app.t_change_chosen', '', true);
-  perform set_config('app.t_change', '', true);
-  perform set_config('app.restatement_window_start', '', true);
+  perform set_config(
+    'app.test_clock',
+    (select anchor.at::text from f6_anchor anchor),
+    true
+  );
 end;
 $$;
 
@@ -15216,9 +15201,8 @@ begin
 
   perform app.seed_order_recognized (v_order);
 
-  perform set_config('app.t_change_chosen', '1', true);
   perform set_config(
-    'app.t_change',
+    'app.test_clock',
     (select (anchor.at - interval '10 days')::text from f6_anchor anchor),
     true
   );
@@ -15230,9 +15214,11 @@ begin
     'waste'
   );
 
-  perform set_config('app.t_change_chosen', '', true);
-  perform set_config('app.t_change', '', true);
-  perform set_config('app.restatement_window_start', '', true);
+  perform set_config(
+    'app.test_clock',
+    (select anchor.at::text from f6_anchor anchor),
+    true
+  );
 
   return v_deficit;
 end;

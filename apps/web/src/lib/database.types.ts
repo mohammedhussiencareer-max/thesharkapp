@@ -2935,6 +2935,9 @@ isOneToOne: true
 "commit_recipe_import":
 { Args: { "p_payload": Json,"p_request_id": string }; Returns: Json
                            },
+"confirm_accounting_posting":
+{ Args: Record<PropertyKey, never>; Returns: undefined
+                           },
 "costing_impact":
 { Args: { "p_from": string,"p_item_id"?: string,"p_to": string }; Returns: Json
                            },
@@ -2975,6 +2978,22 @@ isOneToOne: true
 "create_stock_item":
 { Args: { "p_active": boolean,"p_base_unit": string,"p_count_frequency": string,"p_kind": string,"p_loss_pct": number,"p_name": string,"p_parent_item_id": string,"p_request_id": string }; Returns: string
                            },
+"current_accounting_posting":
+{ Args: Record<PropertyKey, never>; Returns: {
+              "cause_id": string,
+"created_at": string,
+"entry_point": string,
+"historical_authorized": boolean,
+"id": number,
+"t_change": string,
+"window_start": string
+            }
+                          SetofOptions: {
+        from: "*"
+        to: "accounting_runs"
+        isOneToOne: true
+        isSetofReturn: false
+      } },
 "current_shift_start":
 { Args: Record<PropertyKey, never>; Returns: string
                            },
@@ -3033,6 +3052,9 @@ isOneToOne: true
 { Args: { "p_month": string }; Returns: {
               "balanced": boolean,"days_total": number,"entries_total": number
             }[]
+                           },
+"finish_accounting_posting":
+{ Args: { "p_token": string }; Returns: undefined
                            },
 "finish_closed_cause":
 { Args: { "p_cause": string,"p_items": (string)[] }; Returns: undefined
@@ -3155,6 +3177,9 @@ isOneToOne: true
                            },
 "note_refund_sales_revision":
 { Args: { "p_revision_id": number }; Returns: undefined
+                           },
+"open_accounting_posting":
+{ Args: { "p_cause": string,"p_entry": string,"p_report_class"?: string,"p_source_id"?: string,"p_source_kind"?: string,"p_waste_reason"?: string }; Returns: string
                            },
 "opening_activation_review":
 { Args: { "p_after_id"?: string,"p_limit"?: number }; Returns: Json
@@ -3372,6 +3397,9 @@ isOneToOne: true
 "post_closed_order_difference":
 { Args: { "p_bucket": string,"p_cause"?: string,"p_economic": string,"p_order_id": string,"p_requirements": Json }; Returns: string
                            },
+"post_engine_outflow_bases":
+{ Args: { "p_lines": Json,"p_retire_cause": string }; Returns: string
+                           },
 "post_engine_outflows":
 { Args: { "p_lines": Json }; Returns: string
                            },
@@ -3380,6 +3408,9 @@ isOneToOne: true
                            },
 "post_movements_internal":
 { Args: { "p_movements": Json }; Returns: string
+                           },
+"post_movements_with_batch":
+{ Args: { "p_batch_id": string,"p_movements": Json }; Returns: string
                            },
 "post_recognized_delta":
 { Args: { "p_bucket": string,"p_cause": string,"p_economic": string,"p_item_id": string,"p_piece": number,"p_reason": string,"p_report": string,"p_required_qty": number,"p_required_value": number,"p_return_movement": number,"p_source_id": string,"p_source_kind": string,"p_span_id": number,"p_waste_chain": string }; Returns: number
@@ -3401,6 +3432,12 @@ isOneToOne: true
                            },
 "publish_accrual_delta":
 { Args: { "p_attempt_id": string,"p_bucket": string,"p_cause": string,"p_item_id": string,"p_required": number,"p_source_id": string,"p_source_kind": string }; Returns: number
+                           },
+"publish_replayed_settlements":
+{ Args: { "p_cause": string,"p_walked_ids": (number)[] }; Returns: undefined
+                           },
+"publish_settlement_target":
+{ Args: { "p_deficit": Omit<Database["app"]['Tables']["accounting_piece_keys"]['Row'], Database["app"]['Tables']["accounting_piece_keys"]['ComputedFields']>,"p_inflow": Omit<Database["app"]['Tables']["accounting_piece_keys"]['Row'], Database["app"]['Tables']["accounting_piece_keys"]['ComputedFields']>,"p_inflow_value": number,"p_kind": string,"p_posting_batch"?: string,"p_provisional": number,"p_qty": number,"p_reversal_id"?: number,"p_run": Omit<Database["app"]['Tables']["accounting_runs"]['Row'], Database["app"]['Tables']["accounting_runs"]['ComputedFields']>,"p_unit_difference": number }; Returns: undefined
                            },
 "raise_recompute_failure":
 { Args: { "p_reason": string }; Returns: undefined
@@ -3450,6 +3487,9 @@ isOneToOne: true
 "recompute_item_set":
 { Args: { "p_item_ids": (string)[] }; Returns: (string)[]
                            },
+"reconcile_cover_transfers":
+{ Args: { "p_cause": string,"p_deficit_id": number,"p_inflow_at": string,"p_inflow_event": number,"p_item": string }; Returns: undefined
+                           },
 "record_accounting_call_failure":
 { Args: { "p_attempt_id": string,"p_order_id": string,"p_work_generation": number }; Returns: Json
                            },
@@ -3476,6 +3516,9 @@ isOneToOne: true
                            },
 "recover_accounting_attempt":
 { Args: { "p_attempt_id": string }; Returns: Json
+                           },
+"refresh_accounting_posting_heads":
+{ Args: { "p_items": (string)[],"p_run": Omit<Database["app"]['Tables']["accounting_runs"]['Row'], Database["app"]['Tables']["accounting_runs"]['ComputedFields']> }; Returns: undefined
                            },
 "refresh_accounting_queue":
 { Args: { "p_order_id": string }; Returns: undefined
@@ -3522,6 +3565,9 @@ isOneToOne: true
                            },
 "replay_inflow":
 { Args: { "p_in_qty": number,"p_is_pending": boolean,"p_item_id": string,"p_line_key": number,"p_movement_id": number,"p_note": string,"p_occurred_at": string,"p_shift_id": string,"p_source_id": string,"p_source_type": string,"p_total_cost": number,"p_type": Database["app"]['Enums']["movement_type"],"p_unit_cost": number }; Returns: undefined
+                           },
+"replay_keeps_certified_piece":
+{ Args: { "p_at": string,"p_item": string }; Returns: boolean
                            },
 "replay_note_probe_ms":
 { Args: Record<PropertyKey, never>; Returns: undefined
@@ -3617,6 +3663,9 @@ isOneToOne: true
 "restatement_window_start":
 { Args: { "p_at"?: string }; Returns: string
                            },
+"retire_movement_bases":
+{ Args: { "p_cause": string,"p_confirm": boolean,"p_movement_ids": (number)[] }; Returns: (number)[]
+                           },
 "retire_movements":
 { Args: { "p_cause": string,"p_movement_ids": (number)[] }; Returns: (number)[]
                            },
@@ -3679,6 +3728,40 @@ isOneToOne: true
 "settle_count_anchors":
 { Args: { "p_cause": string,"p_item_ids": (string)[] }; Returns: undefined
                            },
+"settlement_movement_piece":
+{ Args: { "p_movement_id": number }; Returns: {
+              "count_id": string | null,
+"count_line_no": number | null,
+"created_at": string,
+"event_position": number,
+"id": number,
+"initial_bucket": string,
+"initial_report_class": string | null,
+"initial_waste_reason": string | null,
+"item_id": string,
+"movement_id": number | null,
+"occurred_at": string,
+"ord_class": number,
+"origin_kind": string,
+"piece_position": number,
+"source_id": string,
+"source_kind": string,
+"tie_breaker": number
+            }
+                          SetofOptions: {
+        from: "*"
+        to: "accounting_piece_keys"
+        isOneToOne: true
+        isSetofReturn: false
+      } },
+"settlement_replay_has_exact_identity":
+{ Args: { "p_deficit": number,"p_inflow": number }; Returns: boolean
+                           },
+"settlement_slice":
+{ Args: { "p_available_qty": number,"p_available_value": number,"p_uncovered_qty": number,"p_uncovered_value": number }; Returns: {
+              "inflow_value": number,"provisional_value": number,"quantity": number
+            }[]
+                           },
 "shift_for_target":
 { Args: { "p_movement_id": number }; Returns: string
                            },
@@ -3714,6 +3797,9 @@ isOneToOne: true
                            },
 "update_unit_conversion":
 { Args: { "p_expected_base_unit": string,"p_expected_factor": number,"p_factor": number,"p_item_id": string,"p_unit": string }; Returns: undefined
+                           },
+"validate_accounting_posting":
+{ Args: { "p_run_id": number }; Returns: undefined
                            },
 "void_expense_entry":
 { Args: { "p_id": string,"p_reason": string,"p_request_id": string }; Returns: string
