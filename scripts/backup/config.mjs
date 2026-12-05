@@ -49,6 +49,9 @@ export const SETTLEMENT_SCRATCH_TABLES = [
   'ledger_scratch.accounting_run_context',
   'ledger_scratch.replay_probe_control',
   'ledger_scratch.replay_probe_pieces',
+  'ledger_scratch.recompute_source_diff',
+  'ledger_scratch.recompute_dep_target',
+  'ledger_scratch.recompute_dep_class_target',
 ];
 
 // Owner foreign keys to auth.users. Add a column here when a new table

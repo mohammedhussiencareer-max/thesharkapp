@@ -724,15 +724,14 @@ select
 
 select
   results_eq (
-    $$select l.event_position, l.piece_position
+    $$select count(*) filter (where m.movement_type = 'sale'),
+        min(l.piece_position) filter (where m.movement_type = 'sale'),
+        count(*) filter (where m.movement_type = 'waste')
       from app.order_cost_movement_links l
       join app.stock_movements m on m.id = l.movement_id
-      where l.order_id = 'd-c1' and m.movement_type = 'sale' order by 1, 2$$,
-    $$select l.event_position, l.piece_position
-      from app.order_cost_movement_links l
-      join app.stock_movements m on m.id = l.movement_id
-      where l.order_id = 'd-c1' and m.movement_type = 'waste' order by 1, 2$$,
-    'the waste keeps the sale''s movement-piece partition'
+      where l.order_id = 'd-c1'$$,
+    $$values (1::bigint, 1, 0::bigint)$$,
+    'the retained sale keeps its movement-piece partition and no replacement waste is posted (paired reclassification, design 272-285)'
   );
 
 select
@@ -920,8 +919,8 @@ select
             l.order_id = 'd-c1'
         )
     ),
-    2::bigint,
-    'the first waste stays retired and a second one was posted, not reactivated'
+    1::bigint,
+    'the first prepared waste was a retained-sale reclassification (no waste movement) and the made-again waste is the only posted waste, not a reactivation'
   );
 
 select
@@ -1777,8 +1776,8 @@ select
 select
   results_eq (
     $$select pg_temp.net('d-x1', '1'), pg_temp.live_waste('d-x1')$$,
-    $$values (-2::numeric, 1::bigint)$$,
-    'one waste of 2 kg, never two deductions'
+    $$values (-2::numeric, 0::bigint)$$,
+    'one 2 kg deduction retained and reclassified in place, never two deductions and no waste reposting'
   );
 
 insert into
@@ -2088,8 +2087,8 @@ select
   results_eq (
     $$select pg_temp.disp('d-q1'), pg_temp.net('d-q1', '1'), live_waste, (pg_temp.ev('d-q1')).returned -> 0 ->> 'returned'
       from (select pg_temp.live_waste('d-q1') as live_waste) x$$,
-    $$values ('prepared_waste', -1::numeric, 1::bigint, '1')$$,
-    'f1: the waste consumes Q - R = 1 kg, not the returned kilo again'
+    $$values ('prepared_waste', -1::numeric, 0::bigint, '1')$$,
+    'f1: the retained 1 kg (Q - R) is reclassified as waste in place, not the returned kilo again'
   );
 
 select
@@ -2270,13 +2269,13 @@ select
 
 select
   results_eq (
-    $$select m.quantity::numeric
+    $$select m.movement_type::text, m.quantity::numeric
       from app.order_cost_movement_links l
       join app.stock_movements m on m.id = l.movement_id
-      where l.order_id = 'd-q3' and m.movement_type = 'waste'
+      where l.order_id = 'd-q3' and m.movement_type in ('sale', 'waste')
       order by l.event_position, l.piece_position, l.movement_id$$,
-    $$values (-1::numeric), (-1::numeric)$$,
-    'f3: the waste keeps the sale''s two 1 kg pieces'
+    $$values ('sale', -1::numeric), ('sale', -1::numeric)$$,
+    'f3: the retained sale keeps its two 1 kg pieces and no waste pieces are added'
   );
 
 select
@@ -2674,13 +2673,13 @@ select
 
 select
   results_eq (
-    $$select m.quantity::numeric, m.is_provisional, l.piece_position
+    $$select m.movement_type::text, m.quantity::numeric, m.is_provisional, l.piece_position
       from app.order_cost_movement_links l
       join app.stock_movements m on m.id = l.movement_id
-      where l.order_id = 'd-s1' and m.movement_type = 'waste'
+      where l.order_id = 'd-s1' and m.movement_type in ('sale', 'waste')
       order by l.event_position, l.piece_position, l.movement_id$$,
-    $$values (-0.75::numeric, false, 1), (-0.25::numeric, true, 2), (-1::numeric, true, 3)$$,
-    'g1: the waste pieces are numbered 1 to 3 across both lines, in line order'
+    $$values ('sale', -1::numeric, false, 1), ('sale', -1::numeric, true, 2)$$,
+    'g1: the retained sale keeps its two original pieces numbered 1 and 2 and no waste pieces are added (no repartition on reclassification)'
   );
 
 select
@@ -2702,10 +2701,10 @@ select
         join app.stock_movements m on m.id = l.movement_id
       where
         l.order_id = 'd-s1'
-        and m.movement_type = 'waste'
+        and m.movement_type in ('sale', 'waste')
     ),
     -0.68::numeric,
-    'g1: the waste costs 0.68 like the sale, not 0.67'
+    'g1: the retained pieces still cost 0.68 in total, not 0.67'
   );
 
 -- Finding 2: reinstating the canceled order keeps the waste pieces as well.

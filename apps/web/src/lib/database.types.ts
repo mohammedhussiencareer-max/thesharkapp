@@ -271,20 +271,26 @@ isOneToOne: false
                   ]
                 },"closed_period_sources": {
                   Row: {
-                    "closed_cause_id": string,"movement_id": number,"reason_code": string | null,"report_class": string | null,"source_id": string,"source_kind": string,"waste_chain_id": string | null
+                    "closed_cause_id": string,"movement_id": number,"reason_code": string | null,"report_class": string | null,"source_id": string,"source_kind": string,"unwinds_movement_id": number | null,"waste_chain_id": string | null
                   }
                   ComputedFields: never
                   Insert: {
-                    "closed_cause_id": string,"movement_id": number,"reason_code"?: string | null,"report_class"?: string | null,"source_id": string,"source_kind": string,"waste_chain_id"?: string | null
+                    "closed_cause_id": string,"movement_id": number,"reason_code"?: string | null,"report_class"?: string | null,"source_id": string,"source_kind": string,"unwinds_movement_id"?: number | null,"waste_chain_id"?: string | null
                   }
                   Update: {
-                    "closed_cause_id"?: string,"movement_id"?: number,"reason_code"?: string | null,"report_class"?: string | null,"source_id"?: string,"source_kind"?: string,"waste_chain_id"?: string | null
+                    "closed_cause_id"?: string,"movement_id"?: number,"reason_code"?: string | null,"report_class"?: string | null,"source_id"?: string,"source_kind"?: string,"unwinds_movement_id"?: number | null,"waste_chain_id"?: string | null
                   }
                   Relationships: [
                     {
       foreignKeyName: "closed_period_sources_movement_id_fkey"
       columns: ["movement_id"]
 isOneToOne: true
+      referencedRelation: "stock_movements"
+      referencedColumns: ["id"]
+    },{
+      foreignKeyName: "closed_period_sources_unwinds_movement_id_fkey"
+      columns: ["unwinds_movement_id"]
+isOneToOne: false
       referencedRelation: "stock_movements"
       referencedColumns: ["id"]
     }
@@ -449,17 +455,23 @@ isOneToOne: false
                   ]
                 },"dependent_operation_heads": {
                   Row: {
-                    "basis_qty": number,"cap_allocation": number | null,"certified_held_effect": number | null,"created_at": string,"economic_at": string,"effective_receipt_credit": number | null,"event_position": number,"id": number,"item_id": string,"last_run_id": number | null,"new_bucket": string | null,"new_report_class": string | null,"new_waste_reason": string | null,"old_bucket": string | null,"old_report_class": string | null,"old_waste_reason": string | null,"operation_kind": string,"original_signed_source_credit": number | null,"piece_position": number,"pinned_shift_id": string | null,"pinned_shift_resolved": boolean,"quantity_intent": number,"reclass_value": number | null,"retained_qty": number | null,"source_id": string,"source_kind": string,"updated_at": string
+                    "basis_qty": number,"cancelled_at": string | null,"cancelled_run_id": number | null,"cap_allocation": number | null,"certified_held_effect": number | null,"created_at": string,"economic_at": string,"effective_receipt_credit": number | null,"event_position": number,"id": number,"item_id": string,"last_run_id": number | null,"new_bucket": string | null,"new_report_class": string | null,"new_waste_reason": string | null,"old_bucket": string | null,"old_report_class": string | null,"old_waste_reason": string | null,"operation_kind": string,"original_signed_source_credit": number | null,"piece_position": number,"pinned_shift_id": string | null,"pinned_shift_resolved": boolean,"quantity_intent": number,"reclass_value": number | null,"retained_qty": number | null,"source_id": string,"source_kind": string,"updated_at": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "basis_qty"?: number,"cap_allocation"?: number | null,"certified_held_effect"?: number | null,"created_at"?: string,"economic_at": string,"effective_receipt_credit"?: number | null,"event_position": number,"id"?: never,"item_id": string,"last_run_id"?: number | null,"new_bucket"?: string | null,"new_report_class"?: string | null,"new_waste_reason"?: string | null,"old_bucket"?: string | null,"old_report_class"?: string | null,"old_waste_reason"?: string | null,"operation_kind": string,"original_signed_source_credit"?: number | null,"piece_position"?: number,"pinned_shift_id"?: string | null,"pinned_shift_resolved"?: boolean,"quantity_intent": number,"reclass_value"?: number | null,"retained_qty"?: number | null,"source_id": string,"source_kind": string,"updated_at"?: string
+                    "basis_qty"?: number,"cancelled_at"?: string | null,"cancelled_run_id"?: number | null,"cap_allocation"?: number | null,"certified_held_effect"?: number | null,"created_at"?: string,"economic_at": string,"effective_receipt_credit"?: number | null,"event_position": number,"id"?: never,"item_id": string,"last_run_id"?: number | null,"new_bucket"?: string | null,"new_report_class"?: string | null,"new_waste_reason"?: string | null,"old_bucket"?: string | null,"old_report_class"?: string | null,"old_waste_reason"?: string | null,"operation_kind": string,"original_signed_source_credit"?: number | null,"piece_position"?: number,"pinned_shift_id"?: string | null,"pinned_shift_resolved"?: boolean,"quantity_intent": number,"reclass_value"?: number | null,"retained_qty"?: number | null,"source_id": string,"source_kind": string,"updated_at"?: string
                   }
                   Update: {
-                    "basis_qty"?: number,"cap_allocation"?: number | null,"certified_held_effect"?: number | null,"created_at"?: string,"economic_at"?: string,"effective_receipt_credit"?: number | null,"event_position"?: number,"id"?: never,"item_id"?: string,"last_run_id"?: number | null,"new_bucket"?: string | null,"new_report_class"?: string | null,"new_waste_reason"?: string | null,"old_bucket"?: string | null,"old_report_class"?: string | null,"old_waste_reason"?: string | null,"operation_kind"?: string,"original_signed_source_credit"?: number | null,"piece_position"?: number,"pinned_shift_id"?: string | null,"pinned_shift_resolved"?: boolean,"quantity_intent"?: number,"reclass_value"?: number | null,"retained_qty"?: number | null,"source_id"?: string,"source_kind"?: string,"updated_at"?: string
+                    "basis_qty"?: number,"cancelled_at"?: string | null,"cancelled_run_id"?: number | null,"cap_allocation"?: number | null,"certified_held_effect"?: number | null,"created_at"?: string,"economic_at"?: string,"effective_receipt_credit"?: number | null,"event_position"?: number,"id"?: never,"item_id"?: string,"last_run_id"?: number | null,"new_bucket"?: string | null,"new_report_class"?: string | null,"new_waste_reason"?: string | null,"old_bucket"?: string | null,"old_report_class"?: string | null,"old_waste_reason"?: string | null,"operation_kind"?: string,"original_signed_source_credit"?: number | null,"piece_position"?: number,"pinned_shift_id"?: string | null,"pinned_shift_resolved"?: boolean,"quantity_intent"?: number,"reclass_value"?: number | null,"retained_qty"?: number | null,"source_id"?: string,"source_kind"?: string,"updated_at"?: string
                   }
                   Relationships: [
                     {
+      foreignKeyName: "dependent_operation_heads_cancelled_run_id_fkey"
+      columns: ["cancelled_run_id"]
+isOneToOne: false
+      referencedRelation: "accounting_runs"
+      referencedColumns: ["id"]
+    },{
       foreignKeyName: "dependent_operation_heads_item_id_fkey"
       columns: ["item_id"]
 isOneToOne: false
@@ -2846,8 +2858,14 @@ isOneToOne: true
 "add_expense_entry":
 { Args: { "p_amount"?: number,"p_category_id": string,"p_driver_label"?: string,"p_expense_date"?: string,"p_hourly_rate"?: number,"p_hours"?: number,"p_is_estimate"?: boolean,"p_note"?: string,"p_paid_on"?: string,"p_period_month"?: string,"p_request_id"?: string }; Returns: string
                            },
+"add_recompute_source_diff":
+{ Args: { "p_bucket": string,"p_delta_amount": number,"p_item_id": string,"p_report_class": string,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
+                           },
 "add_unit_conversion":
 { Args: { "p_expected_base_unit": string,"p_factor": number,"p_item_id": string,"p_unit": string }; Returns: undefined
+                           },
+"adjust_recognized_class":
+{ Args: { "p_amount_delta": number,"p_at"?: string,"p_bucket": string,"p_item_id": string,"p_qty_delta": number,"p_report_class": string,"p_run_id"?: number,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
                            },
 "append_pos_cost_input":
 { Args: { "p_order_id": string,"p_origin": string,"p_run_id": number }; Returns: number
@@ -2857,6 +2875,11 @@ isOneToOne: true
                            },
 "apply_decision_work":
 { Args: { "p_order_id": string }; Returns: Json
+                           },
+"apply_dependent_source_change":
+{ Args: { "p_cause": string,"p_item_id": string,"p_piece_base": number,"p_return_movement": number,"p_source_id": string,"p_source_kind": string,"p_target_bucket": string,"p_target_economic": string,"p_target_qty": number,"p_target_reason": string,"p_target_report": string,"p_waste_chain": string }; Returns: {
+              "next_piece": number,"posted": boolean
+            }[]
                            },
 "apply_inflow_movement":
 { Args: { "p_batch_id": string,"p_in_qty": number,"p_in_total_cost"?: number,"p_in_unit_cost": number,"p_item_id": string,"p_movement_type": Database["app"]['Enums']["movement_type"],"p_note": string,"p_occurred_at": string,"p_shift_id": string,"p_source_id": string,"p_source_type": string }; Returns: undefined
@@ -2934,6 +2957,11 @@ isOneToOne: true
                            },
 "commit_recipe_import":
 { Args: { "p_payload": Json,"p_request_id": string }; Returns: Json
+                           },
+"compute_dependent_return_vector":
+{ Args: { "p_basis_qty": number,"p_classes": Json,"p_return_qty": number }; Returns: {
+              "basis_amount": number,"bucket": string,"report_class": string,"required_amount": number,"waste_reason": string
+            }[]
                            },
 "confirm_accounting_posting":
 { Args: Record<PropertyKey, never>; Returns: undefined
@@ -3031,6 +3059,9 @@ isOneToOne: true
                            },
 "ensure_provisional_seed":
 { Args: { "p_item_id": string }; Returns: number
+                           },
+"ensure_source_class_interval":
+{ Args: { "p_at": string,"p_bucket": string,"p_item_id": string,"p_operation_id"?: number,"p_pos": number,"p_report_class": string,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
                            },
 "expand_recipe":
 { Args: { "p_at": string,"p_output_qty": number,"p_output_unit": string,"p_recipe_id": string }; Returns: Json
@@ -3206,6 +3237,11 @@ isOneToOne: true
               "shift_id": string
             }[]
                            },
+"owner_reversal_settlement_splits":
+{ Args: { "p_movement_id": number }; Returns: {
+              "amount": number,"bucket": string
+            }[]
+                           },
 "packaging_apply":
 { Args: { "p_effective_from": string,"p_effective_to": string,"p_expected_token": string,"p_fn": string,"p_kind": string,"p_order_type": string,"p_order_type_key": Json,"p_policy": Json,"p_pos_item_id": string,"p_reason": string,"p_request_id": string,"p_size_key": Json }; Returns: Json
                            },
@@ -3268,6 +3304,11 @@ isOneToOne: true
                            },
 "packaging_with_subject":
 { Args: { "p_kind": string,"p_order_type_key": Json,"p_pos_item_id": string,"p_result": Json,"p_size_key": Json }; Returns: Json
+                           },
+"piece_effective_source":
+{ Args: { "p_movement_id": number,"p_source_id": string,"p_source_kind": string }; Returns: {
+              "source_id": string,"source_kind": string
+            }[]
                            },
 "pos_base_schedule":
 { Args: { "p_pos_item_id": string,"p_size_key": Json }; Returns: Json
@@ -3430,8 +3471,14 @@ isOneToOne: true
 "profit_bucket":
 { Args: { "p_type": Database["app"]['Enums']["movement_type"] }; Returns: string
                            },
+"propagate_replayed_sort_share":
+{ Args: { "p_cause": string,"p_change": string,"p_depth": number,"p_doc_at": string,"p_item_id": string,"p_run_id": number,"p_shift": string,"p_sort": number,"p_source_id": string,"p_source_kind": string,"p_visited": (string)[] }; Returns: undefined
+                           },
 "publish_accrual_delta":
 { Args: { "p_attempt_id": string,"p_bucket": string,"p_cause": string,"p_item_id": string,"p_required": number,"p_source_id": string,"p_source_kind": string }; Returns: number
+                           },
+"publish_replayed_dependents":
+{ Args: { "p_cause": string }; Returns: undefined
                            },
 "publish_replayed_settlements":
 { Args: { "p_cause": string,"p_walked_ids": (number)[] }; Returns: undefined
@@ -3529,11 +3576,23 @@ isOneToOne: true
 "replace_pos_order_lines":
 { Args: { "p_lines": Json,"p_order_id": string }; Returns: undefined
                            },
+"replay_anchor_bound_at":
+{ Args: { "p_after_at": string,"p_economic_only": boolean,"p_item_id": string }; Returns: string
+                           },
+"replay_anchor_count":
+{ Args: { "p_after_at": string,"p_before_at": string,"p_item_id": string,"p_upto_at": string }; Returns: number
+                           },
 "replay_apply_anchor":
 { Args: { "p_anchor_ord": number }; Returns: undefined
                            },
 "replay_apply_closed_period":
 { Args: { "p_is_pending": boolean,"p_item_id": string,"p_line_key": number,"p_movement_id": number,"p_note": string,"p_occurred_at": string,"p_quantity": number,"p_shift_id": string,"p_source_id": string,"p_source_type": string,"p_total_cost": number,"p_unit_cost": number }; Returns: undefined
+                           },
+"replay_apply_dependent_reclass":
+{ Args: { "p_op_id": number }; Returns: undefined
+                           },
+"replay_apply_dependent_return":
+{ Args: { "p_is_pending": boolean,"p_op_id": number,"p_receipt_movement_id": number }; Returns: undefined
                            },
 "replay_bind_resume":
 { Args: { "p_apply_probe_override"?: boolean,"p_item_ids": (string)[],"p_pending": Json }; Returns: undefined
@@ -3656,6 +3715,11 @@ isOneToOne: true
                            },
 "resolve_shift_id":
 { Args: { "p_at": string }; Returns: string
+                           },
+"resolve_source_class":
+{ Args: { "p_at": string,"p_fallback_bucket": string,"p_fallback_reason": string,"p_fallback_report": string,"p_item_id": string,"p_pos": number,"p_source_id": string,"p_source_kind": string }; Returns: {
+              "bucket": string,"report_class": string,"waste_reason": string
+            }[]
                            },
 "resolve_unit_code":
 { Args: { "p_unit": string }; Returns: string
@@ -3791,6 +3855,9 @@ isOneToOne: true
                            },
 "text_has_long_digit_run":
 { Args: { "p_text": string }; Returns: boolean
+                           },
+"unwind_source_effects":
+{ Args: { "p_item_ids": (string)[],"p_retire_batch": string,"p_source_id": string,"p_source_kind": string,"p_waste_chain"?: string }; Returns: undefined
                            },
 "update_recipe":
 { Args: { "p_active": boolean,"p_expected_active": boolean,"p_expected_name": string,"p_name": string,"p_recipe_id": string,"p_request_id": string }; Returns: Json

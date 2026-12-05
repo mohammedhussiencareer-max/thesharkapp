@@ -339,7 +339,7 @@ test('settlement-identity durable and scratch tables are registered for backup w
   assert.ok(
     SETTLEMENT_DURABLE_TABLES.includes('app.dependent_operation_class_amounts'),
   );
-  assert.equal(SETTLEMENT_SCRATCH_TABLES.length, 3);
+  assert.equal(SETTLEMENT_SCRATCH_TABLES.length, 6);
 
   for (const table of SETTLEMENT_DURABLE_TABLES) {
     assert.ok(

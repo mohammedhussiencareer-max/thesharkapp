@@ -2028,20 +2028,20 @@ select
   results_eq (
     $$select sm.quantity::text from app.waste_line_movements wm
       join app.stock_movements sm on sm.id = wm.movement_id
-      where wm.document_id = pg_temp.doc_id (301) order by sm.piece_position, sm.id$$,
+      where wm.document_id in (pg_temp.doc_id (300), pg_temp.doc_id (301)) order by sm.piece_position, sm.id$$,
     $$values ('-1.000000'), ('-1.000000')$$,
-    'the correction keeps the previous piece partition'
+    'the retained pieces keep their partition and the reason-only correction posts no replacement pieces (paired reclassification)'
   );
 
 select
   results_eq (
     $$select sum(sm.total_cost)::text from app.waste_line_movements wm
       join app.stock_movements sm on sm.id = wm.movement_id
-      where wm.document_id = pg_temp.doc_id (301)$$,
+      where wm.document_id in (pg_temp.doc_id (300), pg_temp.doc_id (301))$$,
     $$select sum(sm.total_cost)::text from app.waste_line_movements wm
       join app.stock_movements sm on sm.id = wm.movement_id
       where wm.document_id = pg_temp.doc_id (300)$$,
-    'the per-piece rounding is the same as before'
+    'the per-piece rounding is the same as before and nothing is posted twice'
   );
 
 -- A changed time is a different event: the line is posted as one piece again.
@@ -2061,16 +2061,34 @@ select
   );
 
 select
-  is (
-    (
-      select
-        count(*)
-      from
-        app.waste_line_movements wm
-      where
-        wm.document_id = pg_temp.doc_id (302)
-    ),
-    1::bigint,
+  results_eq (
+    $$select
+        sm.movement_type::text,
+        sm.item_id = pg_temp.u (8),
+        sm.occurred_at = '2030-06-01T15:30:00Z'::timestamptz,
+        sm.quantity::numeric,
+        sm.total_cost::numeric,
+        pk.initial_waste_reason,
+        sm.id not in (
+          select p.movement_id
+          from app.waste_line_movements p
+          where p.document_id = pg_temp.doc_id (300)
+        ),
+        (
+          select count(*)
+          from app.stock_movements rev
+          where rev.reverses_movement_id in (
+            select p.movement_id
+            from app.waste_line_movements p
+            where p.document_id = pg_temp.doc_id (300)
+          )
+        )
+      from app.waste_line_movements wm
+      join app.stock_movements sm on sm.id = wm.movement_id
+      join app.accounting_piece_keys pk on pk.movement_id = sm.id
+      where wm.document_id = pg_temp.doc_id (302)
+      order by sm.id$$,
+    $$values ('waste', true, true, -2::numeric, -200.01::numeric, 'staff_meal', true, 2::bigint)$$,
     'a changed time does not reuse the previous pieces'
   );
 
@@ -2186,6 +2204,26 @@ from
 where
   wm.document_id = pg_temp.doc_id (310);
 
+insert into
+  kv
+select
+  'd1-pieces-before',
+  jsonb_agg(
+    jsonb_build_array(
+      sm.quantity::text,
+      sm.is_provisional,
+      sm.piece_position
+    )
+    order by
+      sm.piece_position,
+      sm.id
+  )
+from
+  app.waste_line_movements wm
+  join app.stock_movements sm on sm.id = wm.movement_id
+where
+  wm.document_id = pg_temp.doc_id (310);
+
 select
   cmp_ok (
     (
@@ -2234,9 +2272,11 @@ select
   results_eq (
     $$select sm.quantity::text, sm.is_provisional, sm.piece_position from app.waste_line_movements wm
       join app.stock_movements sm on sm.id = wm.movement_id
-      where wm.document_id = pg_temp.doc_id (311) order by sm.piece_position, sm.id$$,
-    $$values ('-0.750000', false, 1), ('-0.250000', true, 2), ('-1.000000', true, 3)$$,
-    'd-s1: the correction numbers its pieces 1 to 3 in the order the valuation used'
+      where wm.document_id in (pg_temp.doc_id (310), pg_temp.doc_id (311)) order by sm.piece_position, sm.id$$,
+    $$select (e.value ->> 0), (e.value ->> 1)::boolean, (e.value ->> 2)::integer
+      from kv, jsonb_array_elements(kv.v) with ordinality as e (value, ord)
+      where kv.k = 'd1-pieces-before' order by e.ord$$,
+    'd-s1: the retained pieces keep their original partition and numbering and the correction adds none (no repartition on reclassification)'
   );
 
 select
@@ -2247,7 +2287,7 @@ select
       from
         app.waste_line_movements wm
       where
-        wm.document_id = pg_temp.doc_id (311)
+        wm.document_id in (pg_temp.doc_id (310), pg_temp.doc_id (311))
     ),
     (
       select

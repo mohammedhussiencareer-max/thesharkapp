@@ -3329,8 +3329,8 @@ select
         n.nspname = 'ledger_scratch'
         and c.relkind = 'r'
     ),
-    14::bigint,
-    'ledger_scratch has the fourteen replay and run-control tables'
+    17::bigint,
+    'ledger_scratch has the seventeen replay, dependent-valuation, and run-control tables'
   );
 
 select

@@ -4058,8 +4058,41 @@ select
   is_empty (
     $$select l.movement_id from app.order_cost_movement_links l
       join app.stock_movements m on m.id = l.movement_id
-      where m.source_type <> 'engine' or m.movement_type not in ('sale', 'waste')$$,
-    'links point only at engine sale and prepared-waste movements'
+      where (
+        (m.source_type = 'engine' and m.movement_type in ('sale', 'waste'))
+        or (
+          m.source_type = 'closed_period'
+          and m.movement_type = 'closed_period'
+          and m.item_id = l.item_id
+          and m.dependent_mode = 'original_key'
+          and m.dependent_role in ('reclass_out', 'reclass_in')
+          and m.quantity = 0
+          and (m.closed_bucket, m.closed_economic_kind) in (('cogs', 'sale'), ('waste', 'waste'))
+          and exists (
+            select 1
+            from app.dependent_operation_heads h
+            where h.id = m.dependent_operation_id
+              and h.operation_kind = 'reclassification'
+              and h.source_kind = 'order'
+              and h.source_id = l.order_id
+              and h.item_id = l.item_id
+          )
+          and (
+            select
+              count(*) = 2
+              and count(distinct sib.dependent_role) = 2
+              and coalesce(sum(sib.total_cost), 0) = 0
+            from app.order_cost_movement_links sl
+            join app.stock_movements sib on sib.id = sl.movement_id
+            where sl.application_id = l.application_id
+              and sl.order_id = l.order_id
+              and sl.item_id = l.item_id
+              and sib.dependent_operation_id = m.dependent_operation_id
+              and sib.dependent_role in ('reclass_out', 'reclass_in')
+          )
+        )
+      ) is not true$$,
+    'links point only at engine sale and prepared-waste movements or matched zero-net paired reclassification legs for the same order and item'
   );
 
 -- ---------------------------------------------------------------------------

@@ -1898,34 +1898,37 @@ select
       where
         pair.item_id = '8b000000-0000-4000-8000-00000000000d'
     ),
-    '[["create",-50,"2027-04-26"],["remove",50,"2027-04-26"],["create",-50,"2027-04-26"]]'::jsonb,
-    'F08a: replacing the first deficit emits no intermediate pair on the later deficit'
+    '[["create",-50,"2027-04-26"]]'::jsonb,
+    'F08a: a same-quantity reason change retains the first deficit pair (paired reclassification) and emits no pair on the later deficit'
   );
 
 select
   is (
     (
       select
-        count(distinct e.run_id)
-      from
-        app.deficit_settlement_events e
-        join app.deficit_settlements pair on pair.id = e.settlement_id
-      where
-        pair.item_id = '8b000000-0000-4000-8000-00000000000d'
-        and e.run_id = (
-          select
-            rev.accounting_run_id
-          from
-            app.stock_movements rev
-          where
-            rev.item_id = pair.item_id
-            and rev.movement_type = 'waste_reversal'
+        jsonb_build_array(
+          (
+            select
+              count(*)
+            from
+              app.stock_movements rev
+            where
+              rev.item_id = '8b000000-0000-4000-8000-00000000000d'
+              and rev.movement_type = 'waste_reversal'
+          ),
+          (
+            select
+              count(*)
+            from
+              app.deficit_settlement_events e
+              join app.deficit_settlements pair on pair.id = e.settlement_id
+            where
+              pair.item_id = '8b000000-0000-4000-8000-00000000000d'
+          )
         )
-      having
-        count(*) = 2
     ),
-    1::bigint,
-    'F08a: reversal E2 and replacement cover use the same durable run'
+    '[0,1]'::jsonb,
+    'F08a: a same-quantity reason change posts no waste_reversal and no second cover event (the retained deficit keeps its single cover)'
   );
 
 select
@@ -2720,35 +2723,37 @@ select
       where
         pair.item_id = '8b000000-0000-4000-8000-000000000013'
     ),
-    '[["create",-50,"2027-05-02"],["remove",50,"2027-05-02"],["create",-50,"2027-05-02"]]'::jsonb,
-    'F08a order re-decision: replacing covered order deficit emits no intermediate pair on ord-8b-2'
+    '[["create",-50,"2027-05-02"]]'::jsonb,
+    'F08a order re-decision: a same-quantity sale to prepared-waste reclassification retains the covered order deficit pair and emits no pair on ord-8b-2'
   );
 
 select
   is (
     (
       select
-        count(distinct e.run_id)
-      from
-        app.deficit_settlement_events e
-        join app.deficit_settlements pair on pair.id = e.settlement_id
-      where
-        pair.item_id = '8b000000-0000-4000-8000-000000000013'
-        and e.run_id = (
-          select
-            rev.accounting_run_id
-          from
-            app.stock_movements rev
-          where
-            rev.item_id = pair.item_id
-            and rev.movement_type = 'sale_reversal'
-            and rev.quantity = 5
+        jsonb_build_array(
+          (
+            select
+              count(*)
+            from
+              app.stock_movements rev
+            where
+              rev.item_id = '8b000000-0000-4000-8000-000000000013'
+              and rev.movement_type = 'sale_reversal'
+          ),
+          (
+            select
+              count(*)
+            from
+              app.deficit_settlement_events e
+              join app.deficit_settlements pair on pair.id = e.settlement_id
+            where
+              pair.item_id = '8b000000-0000-4000-8000-000000000013'
+          )
         )
-      having
-        count(*) = 2
     ),
-    1::bigint,
-    'F08a order re-decision: E2 removal and prepared-waste replacement cover share one durable run'
+    '[0,1]'::jsonb,
+    'F08a order re-decision: a same-quantity sale to prepared-waste reclassification posts no sale_reversal and no second cover event'
   );
 
 select
@@ -2779,27 +2784,15 @@ select
   is (
     (
       select
-        jsonb_agg(
-          jsonb_build_array(
-            s.line_no,
-            s.split_kind,
-            s.quantity,
-            s.amount,
-            s.bucket
-          )
-          order by
-            s.line_no
-        )
+        count(*)
       from
         app.reversal_settlement_splits s
         join app.stock_movements rev on rev.id = s.reversal_movement_id
       where
         rev.item_id = '8b000000-0000-4000-8000-000000000013'
-        and rev.movement_type = 'sale_reversal'
-        and rev.quantity = 5
     ),
-    '[[1,"base",5,50,"cogs"],[2,"settlement_b",0,50,"cogs"]]'::jsonb,
-    'F08a/F08b order re-decision: order reversal splits +50 base and +50 cogs settlement_b'
+    0::bigint,
+    'F08a/F08b order re-decision: no reversal splits exist because no reversal is posted (order reversal splits stay covered by real quantity changes in 8c F16b-5b and P1-2c)'
   );
 
 -- P3-1: forced-full replay probe assertions for F02, F04a, and F04a existing-C.

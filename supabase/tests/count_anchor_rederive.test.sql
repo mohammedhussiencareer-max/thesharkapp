@@ -1673,11 +1673,16 @@ select
 -- A 100001-event component is too slow for this suite (see
 -- backdated_recompute.test.sql), so the cap's inputs are checked in the source.
 select
-  matches (
+  ok (
     pg_catalog.pg_get_functiondef (
       'app.replay_execute(uuid[],jsonb,uuid,boolean)'::regprocedure
-    ),
-    'ledger_scratch\.recompute_row\s+\)\s+\+\s+\(\s+select\s+count\(\*\)\s+from\s+app\.stock_count_anchors',
+    ) ~ 'v_anchor_cnt\s*:=\s*v_anchor_cnt\s*\+\s*app\.replay_anchor_count\s*\('
+    and pg_catalog.pg_get_functiondef (
+      'app.replay_execute(uuid[],jsonb,uuid,boolean)'::regprocedure
+    ) ~ 'ledger_scratch\.recompute_row\s+\)\s+\+\s+v_anchor_cnt\s*>\s*100000'
+    and pg_catalog.pg_get_functiondef (
+      'app.replay_anchor_count(uuid,timestamp with time zone,timestamp with time zone,timestamp with time zone)'::regprocedure
+    ) ~ 'from\s+app\.stock_count_anchors',
     'the replay cap counts anchors together with replay rows'
   );
 
