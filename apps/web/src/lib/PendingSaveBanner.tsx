@@ -63,6 +63,16 @@ const startedFormat = new Intl.DateTimeFormat('ar-EG-u-nu-latn', {
   timeStyle: 'short',
 });
 
+function pagePath(save: PendingSave): string {
+  const count = save.args.p_count;
+  return save.operation === 'record_count' &&
+    typeof count === 'object' &&
+    count !== null &&
+    (count as { frequency?: unknown }).frequency === 'weekly'
+    ? '/counts/weekly'
+    : operations[save.operation].path;
+}
+
 function startedLabel(iso: string): string {
   const at = new Date(iso);
   return Number.isNaN(at.getTime()) ? '' : startedFormat.format(at);
@@ -237,10 +247,7 @@ export function PendingSaveBanner({ onSettled }: { onSettled: () => void }) {
             ) : (
               <>
                 {'افتح '}
-                <Link
-                  className="underline"
-                  to={operations[save.operation].path}
-                >
+                <Link className="underline" to={pagePath(save)}>
                   {`صفحة ${operations[save.operation].label}`}
                 </Link>
                 {' واتأكد إن الحفظ ده مش موجود. لو موجود متسجلهوش تاني.'}

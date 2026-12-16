@@ -7,8 +7,10 @@ import {
   listCounts,
   listDailyItems,
   listPendingCounts,
+  listWeeklyItems,
   recordCount,
   recordStoredCount,
+  recordWeeklyCount,
 } from '@/counts/api';
 import {
   genericCountError,
@@ -20,6 +22,7 @@ import {
 } from '@/counts/errors';
 import type {
   CountDraft,
+  CountFrequency,
   CountItem,
   CountRecord,
   CountWriteResult,
@@ -45,7 +48,23 @@ function requestIdOf(payload: Json): string | null {
   return typeof requestId === 'string' ? requestId : null;
 }
 
-export function CountsPage() {
+/** Each page resends only its own waiting counts. */
+function payloadFrequency(payload: Json): CountFrequency {
+  return payload !== null &&
+    typeof payload === 'object' &&
+    !Array.isArray(payload) &&
+    payload.frequency === 'weekly'
+    ? 'weekly'
+    : 'daily';
+}
+
+/** The daily and weekly pages differ only in the items and the sent frequency. */
+export function CountsPage({
+  frequency = 'daily',
+}: {
+  frequency?: CountFrequency;
+}) {
+  const weekly = frequency === 'weekly';
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -68,13 +87,13 @@ export function CountsPage() {
   const editingLocked = saving || needsReload;
   const busy = editingLocked || loads > 0;
 
-  async function readSnapshot(): Promise<ReadResult> {
+  async function readSnapshot(weeklyItems: boolean): Promise<ReadResult> {
     const seq = ++seqRef.current;
     loadsRef.current += 1;
     setLoads(loadsRef.current);
     try {
       const [items, counts, pendingCounts] = await Promise.all([
-        listDailyItems(),
+        weeklyItems ? listWeeklyItems() : listDailyItems(),
         listCounts(),
         listPendingCounts(),
       ]);
@@ -94,7 +113,7 @@ export function CountsPage() {
     let cancelled = false;
     void (async () => {
       try {
-        const next = await readSnapshot();
+        const next = await readSnapshot(weekly);
         if (cancelled || next.status === 'stale') return;
         setSnapshot(next.snapshot);
         setLoadError(null);
@@ -109,7 +128,7 @@ export function CountsPage() {
     return () => {
       cancelled = true;
     };
-  }, [loadId]);
+  }, [loadId, weekly]);
 
   function refresh() {
     if (saving || needsReload) return;
@@ -134,7 +153,7 @@ export function CountsPage() {
 
   async function refreshAfterWait(): Promise<void> {
     try {
-      const next = await readSnapshot();
+      const next = await readSnapshot(weekly);
       if (next.status === 'ready') {
         setSnapshot(next.snapshot);
         setLoadError(null);
@@ -212,7 +231,7 @@ export function CountsPage() {
       return false;
     }
     applyPosted(requestId, draft !== null);
-    const next = await readSnapshot();
+    const next = await readSnapshot(weekly);
     if (next.status === 'ready') {
       setSnapshot(next.snapshot);
       setLoadError(null);
@@ -231,7 +250,9 @@ export function CountsPage() {
     setSuccess(null);
     let saved = false;
     try {
-      const result = await recordCount(draft);
+      const result = await (weekly
+        ? recordWeeklyCount(draft)
+        : recordCount(draft));
       if (result.status === 'posted') saved = true;
       await finishWrite(result, draft, draft.requestId);
     } catch (error) {
@@ -301,7 +322,19 @@ export function CountsPage() {
           الرئيسية
         </Link>
       </p>
-      <h1 className="text-2xl font-semibold">الجرد اليومي</h1>
+      <h1 className="text-2xl font-semibold">
+        {weekly ? 'الجرد الأسبوعي' : 'الجرد اليومي'}
+      </h1>
+      <p>
+        <Link className="underline" to={weekly ? '/counts' : '/counts/weekly'}>
+          {weekly ? 'افتح جرد كل يوم' : 'افتح جرد كل أسبوع'}
+        </Link>
+      </p>
+      {weekly ? (
+        <p>
+          ضيف على الكمية اللي جوه الخلطات والعبوات المفتوحة، عشان متطلعش عجز.
+        </p>
+      ) : null}
       {waiting || waitNotice !== null ? (
         <p role="status">{waitingForSyncMessage}</p>
       ) : null}
@@ -344,7 +377,11 @@ export function CountsPage() {
       {snapshot !== null ? (
         <>
           {items.length === 0 && pending === null && waiting === null ? (
-            <p>مفيش أصناف جرد يومي نشطة</p>
+            <p>
+              {weekly
+                ? 'مفيش أصناف جرد أسبوعي نشطة'
+                : 'مفيش أصناف جرد يومي نشطة'}
+            </p>
           ) : (
             <CountForm
               key={formEpoch}
@@ -362,7 +399,9 @@ export function CountsPage() {
           {cardError ? <p role="alert">{cardError}</p> : null}
           <PendingCounts
             counts={snapshot.pendingCounts.filter(
-              (row) => row.requestId !== waiting?.requestId,
+              (row) =>
+                row.requestId !== waiting?.requestId &&
+                payloadFrequency(row.payload) === frequency,
             )}
             disabled={busy}
             onResend={(payload) => void handleStored(payload)}
