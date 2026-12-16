@@ -17,6 +17,8 @@ export type StockChoice = {
   active: boolean;
   /** True when the item already has a balance row, which the ledger creates with the first movement. */
   hasMovements: boolean;
+  /** Current balance in the base unit. Advisory: only the waste warning reads it. */
+  onHandQty?: string;
   conversions: UnitOption[];
 };
 

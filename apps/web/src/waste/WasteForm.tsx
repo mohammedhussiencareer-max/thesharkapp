@@ -2,6 +2,8 @@ import { useRef, useState } from 'react';
 import { kindLabels as stockKindLabels } from '@/items/labels';
 import { stockKinds } from '@/items/types';
 import { primaryButton, secondaryButton } from '@/lib/page-style';
+import { unusualWaste } from '@/lib/unusual';
+import { useUnusualCheck } from '@/lib/useUnusualCheck';
 import { listUnitsAt } from '@/purchases/api';
 import type { StockChoice } from '@/purchases/types';
 import { useResolvedUnits } from '@/purchases/units-at';
@@ -46,6 +48,7 @@ export function WasteForm({
   const [errors, setErrors] = useState<FormErrors | null>(null);
   const counter = useRef(start.values.lines.length);
   const locked = action.saving || action.held !== null;
+  const unusual = useUnusualCheck(locked);
 
   const used = new Set(values.lines.map((line) => line.itemId));
   const selected = choices.filter((choice) => used.has(choice.id));
@@ -87,6 +90,27 @@ export function WasteForm({
     }));
   }
 
+  /** A correction replaces waste already taken off the balance, so it is not compared. */
+  function wasteWarnings(): string[] {
+    if (predecessorId !== null) return [];
+    return unusualWaste(
+      values.lines.flatMap((line) => {
+        const item = itemOf(line.itemId);
+        const baseQuantity = previewBaseQuantity(line, item);
+        return item && baseQuantity !== null
+          ? [
+              {
+                name: item.name,
+                baseUnit: item.baseUnit,
+                baseQuantity,
+                onHandQty: item.onHandQty,
+              },
+            ]
+          : [];
+      }),
+    );
+  }
+
   function submit() {
     if (locked || !resolved.ready) return;
     const validated = validateWaste(values, resolved.items, start.original);
@@ -95,6 +119,7 @@ export function WasteForm({
       return;
     }
     setErrors(null);
+    if (!unusual.allow(wasteWarnings())) return;
     action.clearNotice();
     action.send((requestId) => ({
       requestId,
@@ -288,6 +313,7 @@ export function WasteForm({
           </button>
         </div>
       ) : null}
+      {unusual.box}
       <div className="flex flex-wrap gap-2">
         <button
           className={primaryButton}

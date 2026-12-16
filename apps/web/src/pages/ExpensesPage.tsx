@@ -4,6 +4,7 @@ import { AllocationTable } from '@/expenses/AllocationTable';
 import {
   addExpenseCategory,
   addExpenseEntry,
+  listRecentExpenseAmounts,
   loadExpenseMonth,
   renameExpenseCategory,
   setExpenseCategoryActive,
@@ -97,6 +98,9 @@ export function ExpensesPage() {
   const [readLoads, setReadLoads] = useState(0);
   const [loadId, setLoadId] = useState(0);
   const [formEpoch, setFormEpoch] = useState(0);
+  const [recentAmounts, setRecentAmounts] = useState<Record<string, string[]>>(
+    {},
+  );
   const [pendingExpense, setPendingExpense] = useState<ExpenseDraft | null>(
     null,
   );
@@ -152,6 +156,21 @@ export function ExpensesPage() {
       cancelled = true;
     };
   }, [month, loadId]);
+
+  // Read again after each saved expense. The warning is advisory, so a failed
+  // read leaves it out instead of blocking the form.
+  useEffect(() => {
+    let cancelled = false;
+    listRecentExpenseAmounts().then(
+      (next) => {
+        if (!cancelled) setRecentAmounts(next);
+      },
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [formEpoch]);
 
   function retry() {
     if (savingRef.current || readsRef.current > 0) return;
@@ -313,6 +332,7 @@ export function ExpensesPage() {
           disabled={busy || !ready}
           serverError={formError}
           pending={pendingExpense}
+          recentAmounts={recentAmounts}
           onMonthChange={changeMonth}
           onSubmit={(draft) => void submitExpense(draft)}
         />

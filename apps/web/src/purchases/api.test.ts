@@ -173,7 +173,7 @@ describe('purchases api', () => {
       },
     ]);
     expect(items.captured.select).toBe(
-      'id, name, kind, base_unit, parent_item_id, active, item_balances(item_id)',
+      'id, name, kind, base_unit, parent_item_id, active, item_balances(item_id, on_hand_qty_text:on_hand_qty::text)',
     );
     // Inactive rows are dropped after paging, never filtered on the server.
     expect(items.captured.filters).toEqual([]);

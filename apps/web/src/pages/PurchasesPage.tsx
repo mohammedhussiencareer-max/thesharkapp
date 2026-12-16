@@ -26,7 +26,17 @@ const fieldClass = 'w-full rounded border border-neutral-300 px-3 py-2';
 const secondaryButton =
   'w-fit rounded border border-neutral-300 px-3 py-2 disabled:opacity-60';
 
-type Snapshot = { choices: StockChoice[]; purchases: Purchase[] };
+type Snapshot = {
+  choices: StockChoice[];
+  purchases: Purchase[];
+  /** Last list read without a date filter. Null when this read was filtered. */
+  history: Purchase[] | null;
+};
+
+/** A filtered read keeps the history that was read before it. */
+function withHistory(current: Snapshot | null, next: Snapshot): Snapshot {
+  return { ...next, history: next.history ?? current?.history ?? null };
+}
 
 export function PurchasesPage() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -80,7 +90,8 @@ export function PurchasesPage() {
           toExclusive: toExclusive ?? undefined,
         }),
       ]);
-      return seq === seqRef.current ? { choices, purchases } : null;
+      const history = fromIso || toExclusive ? null : purchases;
+      return seq === seqRef.current ? { choices, purchases, history } : null;
     } catch (error) {
       if (seq !== seqRef.current) return null;
       throw error;
@@ -96,7 +107,7 @@ export function PurchasesPage() {
       try {
         const next = await readSnapshot();
         if (cancelled || !next) return;
-        setSnapshot(next);
+        setSnapshot((current) => withHistory(current, next));
         setLoadError(null);
         setNeedsReload(false);
       } catch (error) {
@@ -164,7 +175,7 @@ export function PurchasesPage() {
       setSuccess('اتسجلت المشتريات');
       const next = await readSnapshot();
       if (next) {
-        setSnapshot(next);
+        setSnapshot((current) => withHistory(current, next));
         setLoadError(null);
         setNeedsReload(false);
       }
@@ -272,6 +283,7 @@ export function PurchasesPage() {
               onSubmit={(next) => void handleSubmit(next)}
               resolveUnits={listUnitsAt}
               reloadKey={unitsNonce}
+              history={snapshot.history ?? []}
             />
           )}
           <PurchaseList purchases={snapshot.purchases} />

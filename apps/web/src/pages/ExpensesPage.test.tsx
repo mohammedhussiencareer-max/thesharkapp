@@ -34,6 +34,7 @@ import { formatEgpText } from '@/lib/money';
 import { ExpensesPage } from '@/pages/ExpensesPage';
 
 vi.mock('@/expenses/api', () => ({
+  listRecentExpenseAmounts: vi.fn(() => Promise.resolve({})),
   loadExpenseMonth: vi.fn(),
   addExpenseEntry: vi.fn(),
   voidExpenseEntry: vi.fn(),
