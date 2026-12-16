@@ -6,7 +6,7 @@
   "build": {
     "frontendDist": "../../web/dist",
     "devUrl": "http://127.0.0.1:5173",
-    "beforeDevCommand": "pnpm --filter desktop prepare:dev && pnpm --filter web dev",
+    "beforeDevCommand": "pnpm --filter web dev",
     "beforeBuildCommand": "pnpm --filter web build && pnpm --filter desktop prepare:release"
   },
   "app": {

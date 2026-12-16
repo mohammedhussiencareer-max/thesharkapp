@@ -271,6 +271,51 @@ describe('leaving the page and coming back', () => {
     expect(h.fake.starts).toEqual([]);
   });
 
+  it('a click before the shell has answered follows the program that runs', async () => {
+    const h = harness();
+    h.fake.setStatus({
+      running: true,
+      last: progressEvent({ step: 'sending' }),
+    });
+    const attaching = h.store.attach();
+    const clicked = h.store.start();
+    await Promise.all([attaching, clicked]);
+    expect(h.fake.starts).toEqual([]);
+    expect(h.store.getState().phase).toBe('running');
+    h.fake.emit(resultEvent(true));
+    await settle();
+    expect(h.store.getState().phase).toBe('finished');
+  });
+
+  it('a click before the shell has answered starts an update after an old result', async () => {
+    const h = harness();
+    h.fake.setStatus({ running: false, last: resultEvent(true) });
+    const attaching = h.store.attach();
+    await Promise.all([attaching, h.store.start()]);
+    expect(h.fake.starts).toHaveLength(1);
+    expect(h.store.getState()).toMatchObject({
+      phase: 'running',
+      result: null,
+    });
+  });
+
+  it('an event during the wait for the session is not overwritten', async () => {
+    let answer: (value: null) => void = () => undefined;
+    const h = harness({
+      getSession: () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    });
+    const started = h.store.start();
+    await settle();
+    h.fake.emit(progressEvent());
+    answer(null);
+    await started;
+    expect(h.store.getState().phase).toBe('running');
+    expect(h.fake.starts).toEqual([]);
+  });
+
   it('after a window reload it shows how the last run ended, without new work', async () => {
     const h = harness();
     h.fake.setStatus({

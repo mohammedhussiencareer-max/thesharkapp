@@ -45,7 +45,7 @@ export const errorTexts: Record<SyncErrorCode, string> = {
   gcloud_missing:
     'برنامج gcloud مش متسطّب على الجهاز ده. سطّبه وسجّل دخول بحساب يقدر يقرا الكاشير، وبعدين جرّب تاني.',
   gcloud_login:
-    'gcloud مفيهوش تسجيل دخول شغّال. سجّل دخول بحساب يقدر يقرا الكاشير (gcloud auth login)، وبعدين جرّب تاني.',
+    'gcloud مفيهوش تسجيل دخول شغّال. سجّل دخول بحساب يقدر يقرا الكاشير (gcloud auth login --configuration=theshark)، وبعدين جرّب تاني.',
   pos_refused:
     'الكاشير رفض القراية. اتأكد إن حساب gcloud ليه صلاحية القراية، وبعدين جرّب تاني.',
   session_invalid:

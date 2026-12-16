@@ -53,7 +53,7 @@ How it works:
 3. The program reads the POS Firestore read-only with the `gcloud` login of this PC, and writes to Supabase as the signed-in owner. It does not run accounting; the web page starts accounting after a good result.
 4. The program prints one JSON object per line: `progress`, `result` or `error` (a code from a fixed list). Rust forwards only these known events to the page as the `pos-sync-event` event. stderr is ignored. Only one program runs at a time. A program that ends with no result or error shows as an error.
 
-What the PC needs: `gcloud` on the PATH, signed in with an account that can read the POS Firestore. The installer does not include `gcloud`.
+What the PC needs: `gcloud` on the PATH, signed in with an account that can read the POS Firestore. The program uses only the `gcloud` configuration named `theshark`, so that it never takes another Google account of the PC. On a new PC: `gcloud config configurations create theshark --no-activate`, then `gcloud auth login --configuration=theshark`. The installer does not include `gcloud`.
 
 Permissions: `capabilities/default.json` gives the window only `allow-start-sync`, `allow-sync-status`, event listen and unlisten. The CSP is unchanged: Tauri's IPC needs no `connect-src` entry.
 

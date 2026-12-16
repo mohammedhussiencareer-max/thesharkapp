@@ -18,6 +18,22 @@ function findGcloud(platform: NodeJS.Platform): Promise<boolean> {
   });
 }
 
+// gcloud has its own limit of 30 seconds. On Windows that limit ends only the
+// shell around gcloud, and the wait for its output can go on for ever.
+export const TOKEN_WAIT_MS = 40_000;
+
+function withLimit(work: Promise<string>, ms: number): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new PosSyncError('googleTokenUnavailable'));
+    }, ms);
+  });
+  return Promise.race([work, limit]).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
 // The Google access token of the PC. Says apart "gcloud is not installed"
 // (`gcloudMissing`) from "gcloud has no usable login" (`googleTokenUnavailable`).
 // A token in the environment of the program is never used here.
@@ -27,6 +43,7 @@ export async function loadDesktopToken(
     platform?: NodeJS.Platform;
     find?: FindGcloud;
     load?: typeof loadAccessToken;
+    waitMs?: number;
   } = {},
 ): Promise<string> {
   const platform = input.platform ?? process.platform;
@@ -36,5 +53,8 @@ export async function loadDesktopToken(
   if (!(await find(platform))) {
     throw new PosSyncError('gcloudMissing');
   }
-  return (input.load ?? loadAccessToken)(env, undefined, platform);
+  return withLimit(
+    (input.load ?? loadAccessToken)(env, undefined, platform),
+    input.waitMs ?? TOKEN_WAIT_MS,
+  );
 }

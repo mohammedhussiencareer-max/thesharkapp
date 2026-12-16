@@ -114,12 +114,17 @@ export function createSyncStore(deps: SyncStoreDeps): SyncStore {
       try {
         stopListening = await deps.bridge.listen(onEvent);
         const status = await deps.bridge.status();
-        if (phaseNow() !== 'idle') return;
+        // A click can come first: then the phase is 'starting', and the program
+        // that already runs is followed instead of starting another.
+        if (phaseNow() !== 'idle' && phaseNow() !== 'starting') return;
         if (status.running) {
           set({
             phase: 'running',
             progress: status.last?.type === 'progress' ? status.last : null,
           });
+        } else if (phaseNow() === 'starting') {
+          // Nothing runs, and the owner asked for a new update.
+          return;
         } else if (status.last?.type === 'error') {
           fail(status.last.code);
         } else if (status.last?.type === 'result') {
@@ -130,7 +135,7 @@ export function createSyncStore(deps: SyncStoreDeps): SyncStore {
       } catch {
         // Without the shell the button cannot run; it says so when pressed.
         // The next try listens again, so this one must not stay.
-        stopListening?.();
+        void Promise.resolve(stopListening?.()).catch(() => undefined);
         attached = null;
       }
     })();
@@ -156,15 +161,19 @@ export function createSyncStore(deps: SyncStoreDeps): SyncStore {
         fail('other');
         return;
       }
+      if (phaseNow() !== 'starting') return;
       let session: SyncSession | null;
       try {
         session = await currentSession();
       } catch (error) {
+        if (phaseNow() !== 'starting') return;
         fail(
           error instanceof RefreshNetworkError ? 'network' : 'session_invalid',
         );
         return;
       }
+      // An event that came during the wait has the last word.
+      if (phaseNow() !== 'starting') return;
       if (session === null) {
         fail('session_invalid');
         return;
@@ -218,7 +227,11 @@ function defaultDeps(): SyncStoreDeps {
     bridge: tauriBridge,
     async getSession() {
       if (!supabase) return null;
-      const { data } = await supabase.auth.getSession();
+      const { data, error } = await supabase.auth.getSession();
+      // An expired token is refreshed inside this call, which needs the network.
+      if (error?.name === 'AuthRetryableFetchError') {
+        throw new RefreshNetworkError();
+      }
       return data.session ? toSession(data.session) : null;
     },
     async refreshSession() {

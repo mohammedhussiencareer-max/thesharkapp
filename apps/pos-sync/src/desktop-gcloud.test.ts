@@ -30,6 +30,18 @@ describe('loadDesktopToken', () => {
     );
   });
 
+  it('gives up when gcloud never answers', async () => {
+    await expect(
+      loadDesktopToken({
+        find: () => Promise.resolve(true),
+        load: () => new Promise<string>(() => undefined),
+        waitMs: 20,
+      }),
+    ).rejects.toSatisfy((error: unknown) =>
+      PosSyncError.hasCode(error, 'googleTokenUnavailable'),
+    );
+  });
+
   it('never uses a token from the environment of the program', async () => {
     let seenEnv: NodeJS.ProcessEnv | undefined;
     const token = await loadDesktopToken({

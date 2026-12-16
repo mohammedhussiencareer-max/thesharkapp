@@ -17,7 +17,7 @@ Output: one JSON object per line on stdout.
 
 No ids, names, descriptions, tokens, urls or raw error texts are printed. If stdin closes before the end, the program stops. It does not run accounting.
 
-The POS access token comes from `gcloud` on the same PC, as in the command line program. The PC needs `gcloud` with a login that can read the POS.
+The POS access token comes from `gcloud` on the same PC, as in the command line program. The PC needs `gcloud` with a login that can read the POS in the configuration named `theshark` (see `apps/desktop/README.md`).
 
 ## Build
 

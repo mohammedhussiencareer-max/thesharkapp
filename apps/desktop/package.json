@@ -2,7 +2,7 @@
   "name": "desktop",
   "private": true,
   "scripts": {
-    "dev": "tauri dev",
+    "dev": "pnpm run prepare:dev && tauri dev",
     "installer": "tauri build",
     "prepare:dev": "node scripts/prepare-sidecar.mjs dev",
     "prepare:release": "node scripts/prepare-sidecar.mjs release",

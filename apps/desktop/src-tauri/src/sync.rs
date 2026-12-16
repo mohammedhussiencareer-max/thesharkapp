@@ -417,8 +417,10 @@ fn read_events(inner: &Inner, stdout: Box<dyn Read + Send>, killer: &SharedKille
         state.stdin = None;
         state.killer = None;
         state.last = Some(event.clone());
+        // Sent under the lock: nobody may see "not running" and start the next
+        // program before the page was told how this one ended.
+        inner.sink.emit(&event);
     }
-    inner.sink.emit(&event);
 }
 
 /// The real process: started directly (no shell, no console window), stderr
@@ -891,6 +893,42 @@ mod tests {
         assert!(wire.as_ref().expect("wire").killed.load(Ordering::SeqCst));
     }
 
+    /// Takes its time with the last event, like a busy window.
+    struct SlowSink(Mutex<Vec<SyncEvent>>);
+
+    impl Sink for SlowSink {
+        fn emit(&self, event: &SyncEvent) {
+            if event.is_terminal() {
+                thread::sleep(Duration::from_millis(150));
+            }
+            locked(&self.0).push(event.clone());
+        }
+    }
+
+    #[test]
+    fn the_page_hears_the_end_before_anybody_can_start_again() {
+        let launcher = Arc::new(FakeLauncher {
+            launches: AtomicUsize::new(0),
+            fail: false,
+            wire: Mutex::new(None),
+        });
+        let sink = Arc::new(SlowSink(Mutex::new(Vec::new())));
+        let controller = SyncController::new(
+            Box::new(Arc::clone(&launcher)),
+            Arc::clone(&sink) as Arc<dyn Sink>,
+        );
+        controller
+            .start(&spec(), SyncMode::Period, KEY, TOKEN)
+            .expect("starts");
+        locked(&launcher.wire)
+            .as_ref()
+            .expect("started")
+            .program_out
+            .send(format!("{}\n", result_line(true)).into_bytes())
+            .expect("send");
+        until(|| !controller.status().running);
+        assert_eq!(locked(&sink.0).len(), 1);
+    }
     #[test]
     fn the_program_may_not_end_without_a_result_or_an_error() {
         let rig = rig(false);
