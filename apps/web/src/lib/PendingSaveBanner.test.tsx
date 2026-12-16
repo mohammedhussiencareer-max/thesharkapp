@@ -1,0 +1,136 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { PendingSaveBanner } from '@/lib/PendingSaveBanner';
+import {
+  guardSave,
+  readSaveGuard,
+  resetSaveGuard,
+  saveGuardKey,
+} from '@/lib/save-guard';
+
+const rpc = vi.hoisted(() => vi.fn());
+
+vi.mock('@/lib/supabase', () => ({
+  supabase: { schema: () => ({ rpc }) },
+}));
+
+const args = { p_purchase: { request_id: 'a', amount: '150.00' } };
+const retryName = 'إعادة المحاولة';
+const discardName = 'شيل الحفظ المعلّق';
+
+async function loseSave(): Promise<void> {
+  await guardSave('record_purchase', 'a', args, () =>
+    Promise.reject(new TypeError('Failed to fetch')),
+  ).catch(() => undefined);
+}
+
+async function loseSaveBeforeRestart(): Promise<void> {
+  await loseSave();
+  const raw = window.localStorage.getItem(saveGuardKey) ?? '';
+  resetSaveGuard();
+  window.localStorage.setItem(saveGuardKey, raw);
+}
+
+function show() {
+  const onSettled = vi.fn();
+  render(
+    <MemoryRouter>
+      <PendingSaveBanner onSettled={onSettled} />
+    </MemoryRouter>,
+  );
+  return onSettled;
+}
+
+async function press(name: string): Promise<void> {
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name }));
+    await Promise.resolve();
+  });
+}
+
+beforeEach(() => {
+  rpc.mockReset();
+});
+
+describe('PendingSaveBanner', () => {
+  it('shows nothing when no save is waiting', () => {
+    show();
+    expect(screen.queryByRole('region')).not.toBeInTheDocument();
+  });
+
+  it('after a restart, sends the same save again and reports it once', async () => {
+    await loseSaveBeforeRestart();
+    rpc.mockResolvedValue({ data: 'id', error: null });
+    const onSettled = show();
+    expect(screen.getByText(/آخر حفظ مش متأكد/)).toHaveTextContent('مشتريات');
+    await press(retryName);
+    expect(rpc.mock.calls).toEqual([['record_purchase', args]]);
+    expect(screen.getByRole('status')).toHaveTextContent('اتسجل مرة واحدة');
+    expect(readSaveGuard()).toEqual({ kind: 'empty' });
+    expect(onSettled).not.toHaveBeenCalled();
+  });
+
+  it('remounts the page when the save came from this page load', async () => {
+    await loseSave();
+    rpc.mockResolvedValue({ data: 'id', error: null });
+    const onSettled = show();
+    await press(retryName);
+    expect(onSettled).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers to drop the save only after a retry stays unproved, and asks first', async () => {
+    await loseSaveBeforeRestart();
+    rpc.mockRejectedValue(new TypeError('Failed to fetch'));
+    show();
+    expect(
+      screen.queryByRole('button', { name: discardName }),
+    ).not.toBeInTheDocument();
+    await press(retryName);
+    expect(screen.getByRole('alert')).toHaveTextContent('لسه مش متأكدين');
+    await press(discardName);
+    expect(readSaveGuard().kind).toBe('pending');
+    expect(screen.getByRole('link', { name: 'صفحة مشتريات' })).toHaveAttribute(
+      'href',
+      '/purchases',
+    );
+    await press('راجعت، شيله');
+    expect(readSaveGuard()).toEqual({ kind: 'empty' });
+  });
+
+  it('says the save was not stored when the server proves it', async () => {
+    await loseSaveBeforeRestart();
+    rpc.mockResolvedValue({
+      data: null,
+      error: { code: '22023', message: 'purchased_at is required' },
+    });
+    show();
+    await press(retryName);
+    expect(screen.getByRole('status')).toHaveTextContent('ما اتسجلش');
+    expect(readSaveGuard()).toEqual({ kind: 'empty' });
+  });
+
+  it('points a waiting count to the counts page', async () => {
+    await guardSave('record_count', 'c', { p_count: {} }, () =>
+      Promise.reject(new TypeError('Failed to fetch')),
+    ).catch(() => undefined);
+    rpc.mockResolvedValue({
+      data: { status: 'waiting_for_sync' },
+      error: null,
+    });
+    show();
+    await press(retryName);
+    expect(screen.getByRole('status')).toHaveTextContent('مستني مزامنة');
+  });
+
+  it('explains a damaged save and drops it after confirmation', async () => {
+    window.localStorage.setItem(saveGuardKey, '{');
+    show();
+    expect(
+      screen.queryByRole('button', { name: retryName }),
+    ).not.toBeInTheDocument();
+    await press(discardName);
+    await press('راجعت، شيله');
+    expect(readSaveGuard()).toEqual({ kind: 'empty' });
+  });
+});

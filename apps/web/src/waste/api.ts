@@ -1,6 +1,7 @@
 import { ConfirmedRefusalError, genericCatalogError } from '@/items/errors';
 import type { Json } from '@/lib/database.types';
 import { exactDecimal } from '@/lib/decimal';
+import { guardSave } from '@/lib/save-guard';
 import { supabase } from '@/lib/supabase';
 import { isDefiniteRefusal, isPayloadRefusal } from '@/lib/write-outcome';
 import {
@@ -243,10 +244,16 @@ export function documentJson(document: WasteDocumentInput): Json {
 }
 
 export async function recordWaste(write: WasteWrite): Promise<WasteResult> {
-  const { data, error } = await appDb().rpc('record_waste', {
+  const args = {
     p_request_id: write.requestId,
     p_document: documentJson(write.document),
-  });
+  };
+  const { data, error } = await guardSave(
+    'record_waste',
+    write.requestId,
+    args,
+    () => appDb().rpc('record_waste', args),
+  );
   throwIfError(error);
   return resultOf(data);
 }

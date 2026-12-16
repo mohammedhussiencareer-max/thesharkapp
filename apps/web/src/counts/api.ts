@@ -1,6 +1,7 @@
 import type { Json } from '@/lib/database.types';
 import { isBaseUnit } from '@/items/types';
 import { fetchAllPages, maxPages, pageSize, PageCapError } from '@/lib/paged';
+import { guardSave, SaveGuardError } from '@/lib/save-guard';
 import { supabase } from '@/lib/supabase';
 import {
   genericCountError,
@@ -58,6 +59,7 @@ async function writeRpc(
   try {
     result = await call();
   } catch (error) {
+    if (error instanceof SaveGuardError) throw error;
     throw new Error(retrySafeMessage, { cause: error });
   }
   if (!result.error) return result.data;
@@ -265,23 +267,37 @@ function parseCountWrite(data: unknown): CountWriteResult {
   throw new Error(retrySafeMessage);
 }
 
+function countRequestId(payload: Json): string {
+  const id =
+    payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      ? payload.request_id
+      : null;
+  if (typeof id !== 'string' || id === '') throw new Error(genericCountError);
+  return id;
+}
+
+async function sendCount(payload: Json): Promise<CountWriteResult> {
+  const requestId = countRequestId(payload);
+  const args = { p_count: payload };
+  const data = await writeRpc(() =>
+    guardSave('record_count', requestId, args, () =>
+      appDb().rpc('record_count', args),
+    ),
+  );
+  return parseCountWrite(data);
+}
+
 export async function recordCount(
   draft: CountDraft,
 ): Promise<CountWriteResult> {
-  const data = await writeRpc(() =>
-    appDb().rpc('record_count', { p_count: countPayload(draft) }),
-  );
-  return parseCountWrite(data);
+  return sendCount(countPayload(draft));
 }
 
 /** Resend the stored payload unchanged, including exact counted_qty strings and the pinned unit. */
 export async function recordStoredCount(
   payload: Json,
 ): Promise<CountWriteResult> {
-  const data = await writeRpc(() =>
-    appDb().rpc('record_count', { p_count: payload }),
-  );
-  return parseCountWrite(data);
+  return sendCount(payload);
 }
 
 type PendingRow = {

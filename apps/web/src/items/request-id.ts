@@ -185,6 +185,20 @@ export function beginAction<T>(
 }
 
 /**
+ * The pending-save banner proved or discarded this request, so the section
+ * that held it in memory is released too.
+ */
+export function releaseRequest(requestId: string): void {
+  for (const [subject, current] of held) {
+    if (current.requestId === requestId) {
+      held.delete(subject);
+      emitHeldWrites();
+      return;
+    }
+  }
+}
+
+/**
  * Success, a payload refusal, a confirmed refusal, a known stale write, or a
  * confirmed `configuration changed` retires the action. 42501, a generic 40001, and a
  * lost response keep it and mark the outcome unknown.

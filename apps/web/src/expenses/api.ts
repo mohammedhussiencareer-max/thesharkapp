@@ -17,6 +17,7 @@ import { monthEndIso } from '@/lib/cairo';
 import type { Database } from '@/lib/database.types';
 import { exactDecimal, exactDecimalOrNull } from '@/lib/decimal';
 import { fetchAllPages, PageCapError } from '@/lib/paged';
+import { guardSave, SaveGuardError } from '@/lib/save-guard';
 import { supabase } from '@/lib/supabase';
 
 const categoryColumns = 'id, name, kind, active';
@@ -77,6 +78,7 @@ async function writeEntry(
   try {
     result = await call();
   } catch (error) {
+    if (error instanceof SaveGuardError) throw error;
     throw new Error(retrySafeMessage, { cause: error });
   }
   if (!result.error) return;
@@ -301,7 +303,11 @@ export async function addExpenseEntry(draft: ExpenseDraft): Promise<void> {
     args.p_hourly_rate = numericParam(draft.hourlyRate);
   }
   if (draft.driverLabel !== null) args.p_driver_label = draft.driverLabel;
-  await writeEntry(() => appDb().rpc('add_expense_entry', args));
+  await writeEntry(() =>
+    guardSave('add_expense_entry', draft.requestId, args, () =>
+      appDb().rpc('add_expense_entry', args),
+    ),
+  );
 }
 
 export async function voidExpenseEntry(
@@ -309,12 +315,11 @@ export async function voidExpenseEntry(
   reason: string,
   requestId: string,
 ): Promise<void> {
+  const args = { p_id: id, p_reason: reason, p_request_id: requestId };
   await writeEntry(() =>
-    appDb().rpc('void_expense_entry', {
-      p_id: id,
-      p_reason: reason,
-      p_request_id: requestId,
-    }),
+    guardSave('void_expense_entry', requestId, args, () =>
+      appDb().rpc('void_expense_entry', args),
+    ),
   );
 }
 

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetSaveGuard } from '@/lib/save-guard';
 import {
   listPurchases,
   listStockChoices,
@@ -508,6 +509,8 @@ describe('purchases api', () => {
     await expect(recordPurchase(purchaseDraft)).rejects.toThrow(
       retrySafeMessage,
     );
+    // The lost purchase now blocks other saves. The opening is a separate case.
+    resetSaveGuard();
 
     mocks.schema.mockReturnValue({
       rpc: () =>
