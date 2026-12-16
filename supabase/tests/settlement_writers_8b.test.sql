@@ -147,9 +147,13 @@ select
     'F05b FIFO: zero-money cover records cogs bucket and zero monetary event deltas'
   );
 
-create function pg_temp.pin_time (p_instant timestamptz) returns void language sql as $$
-  select set_config('app.test_clock', p_instant::text, true);
-  select set_config('app.t_change_chosen', '', true);
+create function pg_temp.pin_time (p_instant timestamptz) returns void language plpgsql as $$
+begin
+  perform set_config('app.test_clock', p_instant::text, true);
+  perform set_config('app.t_change_chosen', '', true);
+  delete from app.accounting_window_watermark
+  where window_start > app.restatement_window_start (p_instant);
+end;
 $$;
 
 create function pg_temp.buy (

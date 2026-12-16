@@ -1107,6 +1107,33 @@ values
     repeat('b', 32)
   );
 
+-- E1: activation trigger no longer freezes inputs; insert the frozen fixture row directly.
+delete from app.activation_history_loaded;
+
+insert into
+  app.activation_history_input (order_id, bound_at, cost_input_id, ordered_at)
+select
+  ci.order_id,
+  (
+    select
+      b.bound_at
+    from
+      app.activation_history_bound b
+    where
+      b.id = 1
+  ),
+  ci.id,
+  o.ordered_at
+from
+  app.pos_cost_inputs ci
+  join app.pos_orders o on o.id = ci.order_id
+where
+  ci.order_id = 'c55-frozen'
+order by
+  ci.input_revision desc
+limit
+  1;
+
 insert into
   app.pos_orders (
     id,

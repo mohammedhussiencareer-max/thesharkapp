@@ -7,14 +7,14 @@ export type Database = {
           Tables: {
             "accounting_accrual_versions": {
                   Row: {
-                    "change_id": number | null,"cost_input_id": number | null,"disposition_event_id": number | null,"id": number,"item_id": string,"recognized_qty": number,"recognized_value": number,"source_id": string,"source_kind": string,"span_id": number | null,"voided_at": string | null,"window_start": string
+                    "change_id": number | null,"committed_at": string | null,"cost_input_id": number | null,"disposition_event_id": number | null,"id": number,"item_id": string,"owner_application_id": number | null,"recognized_qty": number,"recognized_value": number,"recognized_vector": NonNullable<Json>,"source_id": string,"source_kind": string,"span_id": number | null,"voided_at": string | null,"window_start": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "change_id"?: number | null,"cost_input_id"?: number | null,"disposition_event_id"?: number | null,"id"?: never,"item_id": string,"recognized_qty": number,"recognized_value": number,"source_id": string,"source_kind": string,"span_id"?: number | null,"voided_at"?: string | null,"window_start": string
+                    "change_id"?: number | null,"committed_at"?: string | null,"cost_input_id"?: number | null,"disposition_event_id"?: number | null,"id"?: never,"item_id": string,"owner_application_id"?: number | null,"recognized_qty": number,"recognized_value": number,"recognized_vector"?: NonNullable<Json>,"source_id": string,"source_kind": string,"span_id"?: number | null,"voided_at"?: string | null,"window_start": string
                   }
                   Update: {
-                    "change_id"?: number | null,"cost_input_id"?: number | null,"disposition_event_id"?: number | null,"id"?: never,"item_id"?: string,"recognized_qty"?: number,"recognized_value"?: number,"source_id"?: string,"source_kind"?: string,"span_id"?: number | null,"voided_at"?: string | null,"window_start"?: string
+                    "change_id"?: number | null,"committed_at"?: string | null,"cost_input_id"?: number | null,"disposition_event_id"?: number | null,"id"?: never,"item_id"?: string,"owner_application_id"?: number | null,"recognized_qty"?: number,"recognized_value"?: number,"recognized_vector"?: NonNullable<Json>,"source_id"?: string,"source_kind"?: string,"span_id"?: number | null,"voided_at"?: string | null,"window_start"?: string
                   }
                   Relationships: [
                     
@@ -115,6 +115,20 @@ isOneToOne: false
                   }
                   Update: {
                     "cause_id"?: string,"created_at"?: string,"entry_point"?: string,"historical_authorized"?: boolean,"id"?: never,"t_change"?: string,"window_start"?: string
+                  }
+                  Relationships: [
+                    
+                  ]
+                },"accounting_window_watermark": {
+                  Row: {
+                    "id": number,"updated_at": string,"window_start": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "id"?: number,"updated_at"?: string,"window_start": string
+                  }
+                  Update: {
+                    "id"?: number,"updated_at"?: string,"window_start"?: string
                   }
                   Relationships: [
                     
@@ -2839,7 +2853,10 @@ isOneToOne: true
                 }
           }
           Functions: {
-            "accounting_next_work":
+            "accounting_clock_now":
+{ Args: Record<PropertyKey, never>; Returns: string
+                           },
+"accounting_next_work":
 { Args: Record<PropertyKey, never>; Returns: Json
                            },
 "accounting_order_pending":
@@ -2909,6 +2926,9 @@ isOneToOne: true
 "adjust_recognized_class":
 { Args: { "p_amount_delta": number,"p_at"?: string,"p_bucket": string,"p_item_id": string,"p_qty_delta": number,"p_report_class": string,"p_run_id"?: number,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
                            },
+"advance_accounting_window_watermark":
+{ Args: { "p_window_start": string }; Returns: string
+                           },
 "append_pos_cost_input":
 { Args: { "p_order_id": string,"p_origin": string,"p_run_id": number }; Returns: number
                            },
@@ -2931,6 +2951,9 @@ isOneToOne: true
                            },
 "apply_pos_sync_scope":
 { Args: { "p_confirmed_missing": (string)[],"p_missing_shifts"?: (string)[],"p_run_id": number }; Returns: Json
+                           },
+"assert_accounting_window_watermark":
+{ Args: { "p_window_start": string }; Returns: string
                            },
 "assert_count_barrier":
 { Args: { "p_item_ids": (string)[],"p_occurred_at": (string)[],"p_set": (string)[] }; Returns: undefined
@@ -3459,6 +3482,9 @@ isOneToOne: true
 "pos_shift_is_abandoned":
 { Args: { "p_at"?: string,"p_shift_id": string }; Returns: boolean
                            },
+"pos_shift_state":
+{ Args: { "p_at"?: string,"p_shift_id": string }; Returns: string
+                           },
 "pos_size_key":
 { Args: { "p_size_name": string }; Returns: Json
                            },
@@ -3616,9 +3642,6 @@ isOneToOne: true
 "propagate_replayed_sort_share":
 { Args: { "p_cause": string,"p_change": string,"p_depth": number,"p_doc_at": string,"p_item_id": string,"p_run_id": number,"p_shift": string,"p_sort": number,"p_source_id": string,"p_source_kind": string,"p_visited": (string)[] }; Returns: undefined
                            },
-"publish_accrual_delta":
-{ Args: { "p_attempt_id": string,"p_bucket": string,"p_cause": string,"p_item_id": string,"p_required": number,"p_source_id": string,"p_source_kind": string }; Returns: number
-                           },
 "publish_replayed_dependents":
 { Args: { "p_cause": string }; Returns: undefined
                            },
@@ -3686,7 +3709,7 @@ isOneToOne: true
 { Args: { "p_attempt_id": string,"p_order_id": string,"p_work_generation": number }; Returns: Json
                            },
 "record_accrual_version":
-{ Args: { "p_change_id": number,"p_cost_input_id": number,"p_disposition_event_id": number,"p_item_id": string,"p_qty": number,"p_source_id": string,"p_source_kind": string,"p_span_id": number,"p_value": number,"p_window_start": string }; Returns: number
+{ Args: { "p_change_id": number,"p_cost_input_id": number,"p_disposition_event_id": number,"p_item_id": string,"p_owner_application_id"?: number,"p_qty": number,"p_recognized_vector"?: Json,"p_source_id": string,"p_source_kind": string,"p_span_id": number,"p_value": number,"p_window_start": string }; Returns: number
                            },
 "record_count":
 { Args: { "p_count": Json }; Returns: Json
@@ -3982,6 +4005,9 @@ isOneToOne: true
                            },
 "sort_family_ids":
 { Args: { "p_item_id": string }; Returns: (string)[]
+                           },
+"source_recognized_vector":
+{ Args: { "p_source_id": string,"p_source_kind": string }; Returns: Json
                            },
 "split_money":
 { Args: { "p_total": number,"p_weights": (number)[] }; Returns: (number)[]

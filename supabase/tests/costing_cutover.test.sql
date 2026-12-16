@@ -584,6 +584,10 @@ select
     'بداية التحويل'
   );
 
+-- E2: pin the test clock to the June 2020 fixture timeline before purchases and opening stock.
+select
+  set_config('app.test_clock', '2020-06-01 12:00:00+00', true);
+
 select
   app.record_purchase (
     jsonb_build_object(

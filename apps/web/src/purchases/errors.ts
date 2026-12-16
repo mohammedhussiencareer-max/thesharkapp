@@ -63,6 +63,10 @@ const exactReasons: ReadonlyArray<readonly [string, string]> = [
   ['purchased_at must be a finite timestamp', 'وقت الشراء مش مظبوط'],
   ['occurred_at is required', 'اكتب وقت الرصيد'],
   ['occurred_at must be a finite timestamp', 'وقت الرصيد مش مظبوط'],
+  [
+    'opening stock date is before the restatement window',
+    'تاريخ الرصيد الافتتاحي أقدم من فترة الـ 35 يوم المسموحة',
+  ],
   ['supplier must be at most 120 characters', 'اسم المورد أطول من 120 حرف'],
   ['invoice_no must be at most 60 characters', 'رقم الفاتورة أطول من 60 حرف'],
   ['note must be at most 500 characters', 'الملاحظة أطول من 500 حرف'],

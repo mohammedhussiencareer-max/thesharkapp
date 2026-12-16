@@ -83,6 +83,29 @@ select
     true
   );
 
+create function pg_temp.post_opening_at_clock (p_movements jsonb) returns uuid language plpgsql as $f$
+declare
+  v_prev text := coalesce(pg_catalog.current_setting('app.test_clock', true), '');
+  v_at timestamptz;
+  v_batch uuid;
+begin
+  select min((elem ->> 'occurred_at')::timestamptz)
+  into v_at
+  from jsonb_array_elements(p_movements) as elem;
+
+  perform set_config('app.t_change_chosen', '', true);
+  perform set_config('app.test_clock', v_at::text, true);
+  delete from app.accounting_window_watermark
+  where window_start > app.restatement_window_start (v_at);
+
+  v_batch := app.post_movements (p_movements);
+
+  perform set_config('app.t_change_chosen', '', true);
+  perform set_config('app.test_clock', v_prev, true);
+  return v_batch;
+end;
+$f$;
+
 insert into
   auth.users (
     instance_id,
@@ -2565,6 +2588,10 @@ select
     true
   );
 
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
 select
   app.post_engine_outflows (
     jsonb_build_array(
@@ -3347,6 +3374,10 @@ select
     true
   );
 
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
 -- A checkpointed item keeps its cut when the call also names a new item.
 insert into
   app.stock_items (id, name, kind, base_unit, count_frequency)
@@ -3815,6 +3846,10 @@ select
     ),
     true
   );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
 
 select
   app.record_waste (
@@ -4640,6 +4675,10 @@ select
     ),
     true
   );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
 
 select
   app.record_waste (
@@ -5505,6 +5544,10 @@ select
     true
   );
 
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
 select
   app.post_engine_outflows (
     jsonb_build_array(
@@ -5741,6 +5784,10 @@ select
     ),
     true
   );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
 
 -- Settled prefix rows are replaced by primary key, not by an item scan.
 insert into
@@ -6006,6 +6053,10 @@ select
     true
   );
 
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
 select
   app.post_movements (
     jsonb_build_array(
@@ -6190,6 +6241,10 @@ select
     ),
     true
   );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
 
 select
   app.post_movements (
@@ -6424,6 +6479,10 @@ select
     ),
     true
   );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
 
 select
   app.post_movements (
@@ -6911,6 +6970,10 @@ select
     true
   );
 
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
 -- A closed correction moved onto today can be voided.
 insert into
   app.stock_items (id, name, kind, base_unit, count_frequency)
@@ -7078,6 +7141,10 @@ select
     ),
     true
   );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
 
 select
   app.post_closed_order_difference (
@@ -7867,43 +7934,26 @@ values
     'daily'
   );
 
+-- E2: record_opening_stock before restatement_window_start() is refused (replaces pre-8e exemption).
 select
-  app.record_opening_stock (
-    (
-      select
-        anchor.at - interval '60 days'
-      from
-        f6_anchor anchor
-    ),
-    pg_catalog.jsonb_build_array (
-      pg_catalog.jsonb_build_object (
-        'item_id',
-        'f6e00000-0000-4000-8000-000000000038',
-        'quantity',
-        '10',
-        'unit',
-        'kg',
-        'unit_cost',
-        '10',
-        'expected_base_unit',
-        'kg',
-        'expected_factor',
-        '1'
-      )
-    ),
-    'f6e00000-0000-4000-8000-000000000520'
-  );
-
-select
-  results_eq (
-    $$select sm.movement_type::text, sm.quantity::text, sm.total_cost::text,
-            (sm.occurred_at = (
-              select anchor.at - interval '60 days' from f6_anchor anchor
-            ))::text
-      from app.stock_movements sm
-      where sm.item_id = 'f6e00000-0000-4000-8000-000000000038'$$,
-    $$values ('opening', '10.000000', '100.00', 'true')$$,
-    'an opening before the window stays the opening floor'
+  throws_ok (
+    $$select app.record_opening_stock (
+      (select anchor.at - interval '60 days' from f6_anchor anchor),
+      pg_catalog.jsonb_build_array (
+        pg_catalog.jsonb_build_object (
+          'item_id', 'f6e00000-0000-4000-8000-000000000038',
+          'quantity', '10',
+          'unit', 'kg',
+          'unit_cost', '10',
+          'expected_base_unit', 'kg',
+          'expected_factor', '1'
+        )
+      ),
+      'f6e00000-0000-4000-8000-000000000520'
+    )$$,
+    '22023',
+    'opening stock date is before the restatement window',
+    'an opening before the window is refused'
   );
 
 -- ITEM 12. A new owner count whose counted_at is before window_start.
@@ -7934,6 +7984,22 @@ values
     'kg',
     'daily'
   );
+
+select
+  set_config(
+    'app.test_clock',
+    (
+      select
+        (anchor.at - interval '60 days')::text
+      from
+        f6_anchor anchor
+    ),
+    true
+  );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
 
 select
   app.record_opening_stock (
@@ -7974,6 +8040,21 @@ select
       )
     ),
     'f6e00000-0000-4000-8000-000000000530'
+  );
+
+select
+  set_config('app.t_change_chosen', '', true);
+
+select
+  set_config(
+    'app.test_clock',
+    (
+      select
+        anchor.at::text
+      from
+        f6_anchor anchor
+    ),
+    true
   );
 
 select
@@ -8643,6 +8724,22 @@ values
   );
 
 select
+  set_config(
+    'app.test_clock',
+    (
+      select
+        (anchor.at - interval '60 days')::text
+      from
+        f6_anchor anchor
+    ),
+    true
+  );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
+select
   app.record_opening_stock (
     (
       select
@@ -8667,6 +8764,21 @@ select
       )
     ),
     'f6e00000-0000-4000-8000-000000000560'
+  );
+
+select
+  set_config('app.t_change_chosen', '', true);
+
+select
+  set_config(
+    'app.test_clock',
+    (
+      select
+        anchor.at::text
+      from
+        f6_anchor anchor
+    ),
+    true
   );
 
 select
@@ -9312,7 +9424,7 @@ values
   );
 
 select
-  app.post_movements (
+  pg_temp.post_opening_at_clock (
     jsonb_build_array(
       jsonb_build_object(
         'item_id',
@@ -9527,7 +9639,7 @@ values
   );
 
 select
-  app.post_movements (
+  pg_temp.post_opening_at_clock (
     jsonb_build_array(
       jsonb_build_object(
         'item_id',
@@ -9744,6 +9856,10 @@ select
     true
   );
 
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
 select
   app.post_closed_order_difference (
     'f7d-order',
@@ -9884,7 +10000,7 @@ values
   );
 
 select
-  app.post_movements (
+  pg_temp.post_opening_at_clock (
     jsonb_build_array(
       jsonb_build_object(
         'item_id',
@@ -10111,6 +10227,10 @@ select
     ),
     true
   );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
 
 create function pg_temp.legacy_replace_movement_ids (p_item_ids uuid[]) returns bigint[] language sql stable security definer
 set
@@ -11221,7 +11341,7 @@ values
   );
 
 select
-  app.post_movements (
+  pg_temp.post_opening_at_clock (
     jsonb_build_array(
       jsonb_build_object(
         'item_id',
@@ -11753,6 +11873,10 @@ select
     true
   );
 
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
 select
   app.post_closed_order_difference (
     'p24-order',
@@ -11930,7 +12054,7 @@ values
   );
 
 select
-  app.post_movements (
+  pg_temp.post_opening_at_clock (
     jsonb_build_array(
       jsonb_build_object(
         'item_id',
@@ -12591,7 +12715,7 @@ values
   );
 
 select
-  app.post_movements (
+  pg_temp.post_opening_at_clock (
     jsonb_build_array(
       jsonb_build_object(
         'item_id',
@@ -12713,7 +12837,7 @@ values
   );
 
 select
-  app.post_movements (
+  pg_temp.post_opening_at_clock (
     jsonb_build_array(
       jsonb_build_object(
         'item_id',
@@ -13134,6 +13258,10 @@ select
     true
   );
 
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
 select
   app.post_closed_order_difference (
     'p24h-order',
@@ -13261,7 +13389,7 @@ begin
   );
 
   if p_stock > 0 then
-    perform app.post_movements (jsonb_build_array(jsonb_build_object(
+    perform pg_temp.post_opening_at_clock (jsonb_build_array(jsonb_build_object(
       'item_id', p_item,
       'movement_type', 'opening',
       'occurred_at', (select at - interval '60 days' from f6_anchor),
@@ -13418,6 +13546,10 @@ perform
     true
   );
 
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
+
 perform
   app.post_closed_order_difference (
     v_order,
@@ -13570,6 +13702,10 @@ select
     ),
     true
   );
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ();
 
 select
   app.post_closed_order_difference (
@@ -14290,7 +14426,7 @@ values
   );
 
 select
-  app.post_movements (
+  pg_temp.post_opening_at_clock (
     jsonb_build_array(
       jsonb_build_object(
         'item_id',
@@ -14388,7 +14524,7 @@ values
   );
 
 select
-  app.post_movements (
+  pg_temp.post_opening_at_clock (
     jsonb_build_array(
       jsonb_build_object(
         'item_id',
@@ -15199,6 +15335,10 @@ begin
     true
   );
 
+  delete from app.accounting_window_watermark
+  where
+    window_start > app.restatement_window_start ();
+
   perform app.post_closed_order_difference (
     v_order,
     jsonb_build_array(jsonb_build_object('stock_item_id', v_item, 'quantity', 5)),
@@ -15357,6 +15497,10 @@ begin
     (select (anchor.at - interval '10 days')::text from f6_anchor anchor),
     true
   );
+
+  delete from app.accounting_window_watermark
+  where
+    window_start > app.restatement_window_start ();
 
   perform app.post_closed_order_difference (
     v_order,

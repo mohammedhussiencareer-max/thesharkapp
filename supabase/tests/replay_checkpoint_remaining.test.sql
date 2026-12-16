@@ -2918,6 +2918,40 @@ where
       app.inventory_activation
   );
 
+-- E1: activation trigger no longer freezes inputs; insert the frozen fixture rows directly.
+delete from app.activation_history_loaded;
+
+insert into
+  app.activation_history_input (order_id, bound_at, cost_input_id, ordered_at)
+select
+  latest.order_id,
+  (
+    select
+      b.bound_at
+    from
+      app.activation_history_bound b
+    where
+      b.id = 1
+  ),
+  latest.id,
+  latest.ordered_at
+from
+  (
+    select distinct
+      on (ci.order_id) ci.order_id,
+      ci.id,
+      o.ordered_at
+    from
+      app.pos_cost_inputs ci
+      join app.pos_orders o on o.id = ci.order_id
+    where
+      ci.order_id in ('c54-old-a', 'c54-old-b')
+    order by
+      ci.order_id,
+      ci.input_revision desc
+  ) latest
+on conflict (order_id) do nothing;
+
 update app.accounting_rederive_spans
 set
   completed_at = pg_catalog.clock_timestamp ()

@@ -500,6 +500,18 @@ select
 select
   pg_temp.shift ('p77-open', '2026-06-03 12:00+00', true);
 
+-- E7: give the open shift one non-refund transaction so later shifts do not classify it as abandoned.
+insert into
+  app.pos_shift_transactions (shift_id, tx_id, tx_type, amount, occurred_at)
+values
+  (
+    'p77-open',
+    'p77-open-tx',
+    0,
+    1,
+    '2026-06-03 12:30+00'
+  );
+
 select
   pg_temp.shift ('p77-orders', '2026-06-04 12:00+00', false);
 
@@ -6073,6 +6085,10 @@ select
 
 select
   set_config('app.test_clock', '2026-09-25 12:00:00+00', true);
+
+delete from app.accounting_window_watermark
+where
+  window_start > app.restatement_window_start ('2026-09-25 12:00:00+00');
 
 select
   app.post_movements (

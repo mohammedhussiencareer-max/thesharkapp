@@ -91,6 +91,12 @@ describe('mapPurchaseError', () => {
         message: 'unit_cost must have at most 6 decimal places',
       }),
     ).toBe('تكلفة الوحدة مينفعش تبقى أدق من 6 خانات');
+    expect(
+      mapPurchaseError({
+        code: '22023',
+        message: 'opening stock date is before the restatement window',
+      }),
+    ).toBe('تاريخ الرصيد الافتتاحي أقدم من فترة الـ 35 يوم المسموحة');
     expect(mapPurchaseError({ code: '22023', message: 'something new' })).toBe(
       'البيانات مش مظبوطة',
     );

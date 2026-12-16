@@ -630,15 +630,18 @@ create table app.accounting_accrual_versions (
   window_start timestamptz not null,
   cost_input_id bigint null,
   disposition_event_id bigint null,
+  owner_application_id bigint null,
   source_kind text not null,
   source_id text not null,
   item_id uuid not null,
   recognized_qty numeric(20, 6) not null,
   recognized_value numeric(14, 2) not null,
+  recognized_vector jsonb not null default '[]'::jsonb,
+  committed_at timestamptz null,
   voided_at timestamptz null
 );
 
-comment on table app.accounting_accrual_versions is 'One stored accrual for a closed span. A later publish posts the delta from the recognized contribution. A mismatch voids the row instead of posting a second copy.';
+comment on table app.accounting_accrual_versions is 'One stored accrual snapshot for a closed span (span/change, window, input, disposition, owner, and complete recognized vector). Publish revalidates under locks, voids stale rows, and commits validated slices with progress.';
 
 -- ============================================================================
 -- Scratch used by one replay. Truncated with the other replay tables.
@@ -899,6 +902,23 @@ execute function app.prevent_append_only_mutation ();
 create trigger trg_accounting_runs_no_truncate
 before truncate on app.accounting_runs for each statement
 execute function app.prevent_append_only_mutation ();
+
+create table app.accounting_window_watermark (
+  id smallint primary key default 1 check (id = 1),
+  window_start timestamptz not null check (pg_catalog.isfinite (window_start)),
+  updated_at timestamptz not null default pg_catalog.clock_timestamp () check (pg_catalog.isfinite (updated_at))
+);
+
+comment on table app.accounting_window_watermark is 'Singleton durable row holding the highest restatement window boundary used by a committed accounting posting run. Compared under the ledger lock before any financial write and advanced in the same transaction so a regressed clock cannot reopen closed history.';
+
+alter table app.accounting_window_watermark enable row level security;
+
+revoke all on table app.accounting_window_watermark
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
 
 alter table app.stock_count_lines
 add unique (count_id, line_no, item_id);
@@ -2392,6 +2412,21 @@ from
   authenticated,
   service_role;
 
+create function app.accounting_clock_now () returns timestamptz language sql volatile security definer
+set
+  search_path = '' as $$
+  select coalesce(app.test_clock_pin (), pg_catalog.clock_timestamp ());
+$$;
+
+comment on function app.accounting_clock_now () is 'Private. Single source of truth for the accounting clock that decides restatement window boundaries: privileged app.test_clock_pin() when set by the database owner or superuser, otherwise clock_timestamp().';
+
+revoke all on function app.accounting_clock_now ()
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 create function app.restatement_window_start (p_at timestamptz default null) returns timestamptz language plpgsql stable security definer
 set
   search_path = ''
@@ -2425,7 +2460,7 @@ begin
     end if;
 
     if v_at is null then
-      v_at := coalesce(app.test_clock_pin (), pg_catalog.statement_timestamp());
+      v_at := app.accounting_clock_now ();
     end if;
   end if;
 
@@ -2433,9 +2468,117 @@ begin
 end;
 $$;
 
-comment on function app.restatement_window_start (timestamptz) is 'Cairo midnight 34 days before the Cairo date of p_at (or the active accounting run window_start when p_at is null). Caller-settable GUCs are ignored; app.test_clock_pin is the only privileged override.';
+comment on function app.restatement_window_start (timestamptz) is 'Cairo midnight 34 days before the Cairo date of p_at (or the active accounting run window_start when p_at is null). Reads app.accounting_clock_now() as the single time source.';
 
 revoke all on function app.restatement_window_start (timestamptz)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create function app.assert_accounting_window_watermark (p_window_start timestamptz) returns timestamptz language plpgsql security definer
+set
+  search_path = '' as $$
+declare
+  v_current timestamptz;
+begin
+  perform app.assert_ledger_lock_held ();
+
+  if p_window_start is null
+  or not pg_catalog.isfinite (p_window_start) then
+    raise exception 'window_start must be a finite timestamp'
+      using errcode = '22023';
+  end if;
+
+  select
+    w.window_start
+  into v_current
+  from
+    app.accounting_window_watermark w
+  where
+    w.id = 1
+  for share;
+
+  if found
+  and p_window_start < v_current then
+    raise exception 'restatement window boundary % is earlier than committed watermark %',
+      app.costing_timestamptz_text (p_window_start),
+      app.costing_timestamptz_text (v_current)
+      using errcode = '55000',
+      detail = 'window_watermark_regression';
+  end if;
+
+  return v_current;
+end;
+$$;
+
+comment on function app.assert_accounting_window_watermark (timestamptz) is 'Private. Verifies under the ledger lock that p_window_start is not earlier than the committed accounting_window_watermark row, refusing with 55000 (detail window_watermark_regression) before any write.';
+
+revoke all on function app.assert_accounting_window_watermark (timestamptz)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create function app.advance_accounting_window_watermark (p_window_start timestamptz) returns timestamptz language plpgsql security definer
+set
+  search_path = '' as $$
+declare
+  v_current timestamptz;
+begin
+  perform app.assert_ledger_lock_held ();
+
+  if p_window_start is null
+  or not pg_catalog.isfinite (p_window_start) then
+    raise exception 'window_start must be a finite timestamp'
+      using errcode = '22023';
+  end if;
+
+  select
+    w.window_start
+  into v_current
+  from
+    app.accounting_window_watermark w
+  where
+    w.id = 1
+  for update;
+
+  if found
+  and p_window_start < v_current then
+    raise exception 'restatement window boundary % is earlier than committed watermark %',
+      app.costing_timestamptz_text (p_window_start),
+      app.costing_timestamptz_text (v_current)
+      using errcode = '55000',
+      detail = 'window_watermark_regression';
+  end if;
+
+  if not found then
+    insert into
+      app.accounting_window_watermark (id, window_start, updated_at)
+    values
+      (1, p_window_start, pg_catalog.clock_timestamp ());
+    return p_window_start;
+  end if;
+
+  if p_window_start > v_current then
+    update app.accounting_window_watermark w
+    set
+      window_start = p_window_start,
+      updated_at = pg_catalog.clock_timestamp ()
+    where
+      w.id = 1;
+    return p_window_start;
+  end if;
+
+  return v_current;
+end;
+$$;
+
+comment on function app.advance_accounting_window_watermark (timestamptz) is 'Private. Compares p_window_start against app.accounting_window_watermark under the ledger lock before any financial write, refuses regression with 55000, and advances the singleton row in the same transaction.';
+
+revoke all on function app.advance_accounting_window_watermark (timestamptz)
 from
   public,
   anon,
@@ -2470,9 +2613,7 @@ begin
     return v_at;
   end if;
 
-  -- Only the database owner (the test session) can pin the clock via app.test_clock.
-  -- Outside an active run, match restatement_window_start(null) on statement_timestamp().
-  return coalesce(app.test_clock_pin (), pg_catalog.statement_timestamp());
+  return app.accounting_clock_now ();
 end;
 $$;
 
@@ -2667,7 +2808,7 @@ begin
     ctx.backend_pid = v_pid
     and ctx.xact_id = v_xid;
 
-  v_t_change := coalesce(v_work_t_change, app.test_clock_pin (), pg_catalog.clock_timestamp());
+  v_t_change := coalesce(v_work_t_change, app.accounting_clock_now ());
   v_window_start := app.restatement_window_start (v_t_change);
   v_token := pg_catalog.gen_random_uuid();
 
@@ -3132,6 +3273,225 @@ begin
 end;
 $$;
 
+create function app.pos_shift_state (
+  p_shift_id text,
+  p_at timestamptz default 'infinity'::timestamptz
+) returns text language sql stable security definer
+set
+  search_path = '' as $$
+  select
+    case
+      when not (shift.is_active or shift.closed_at is null) then 'closed'
+      when app.pos_shift_is_abandoned (shift.id, p_at) then 'abandoned'
+      else 'open'
+    end
+  from
+    app.pos_shifts shift
+  where
+    shift.id = p_shift_id;
+$$;
+
+comment on function app.pos_shift_state (text, timestamptz) is 'Private. Single accounting rule for POS shift state: closed when not is_active and closed_at is not null; abandoned when open and app.pos_shift_is_abandoned(shift_id, p_at) is true; otherwise open. An abandoned shift blocks no count and contains no instant.';
+
+revoke all on function app.pos_shift_state (text, timestamptz)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create or replace function app.resolve_shift_id (p_at timestamptz) returns text language plpgsql stable security definer
+set
+  search_path = '' as $$
+declare
+  v_id text;
+begin
+  select
+    s.id
+  into v_id
+  from
+    app.pos_shifts s
+  where
+    s.opened_at <= p_at
+    and case app.pos_shift_state (s.id, p_at)
+      when 'closed' then p_at < s.closed_at
+      when 'open' then true
+      else false
+    end
+  order by
+    s.opened_at desc,
+    s.id desc
+  limit
+    1;
+
+  if found then
+    return v_id;
+  end if;
+
+  select
+    s.id
+  into v_id
+  from
+    app.pos_shifts s
+  where
+    s.closed_at <= p_at
+    and app.pos_shift_state (s.id, p_at) = 'closed'
+  order by
+    s.closed_at desc,
+    s.opened_at desc,
+    s.id desc
+  limit
+    1;
+
+  return v_id;
+end;
+$$;
+
+create or replace function app.current_shift_start () returns timestamptz language plpgsql stable security definer
+set
+  search_path = '' as $$
+begin
+  if coalesce(app.is_owner (), false) is not true then
+    raise exception 'insufficient_privilege'
+      using errcode = '42501';
+  end if;
+
+  return (
+    select
+      max(ps.opened_at)
+    from
+      app.pos_shifts ps
+    where
+      app.pos_shift_state (ps.id) = 'open'
+  );
+end;
+$$;
+
+comment on function app.current_shift_start () is 'opened_at of the latest open POS shift (is_active or closed_at is null) that is not abandoned, or null when there is none. Owner only.';
+
+create or replace function app.pos_sync_scope_covers_count (
+  p_applied boolean,
+  p_kind text,
+  p_from timestamptz,
+  p_shift_ids text[],
+  p_counted_at timestamptz
+) returns boolean language sql stable security definer
+set
+  search_path = '' as $$
+  select
+    p_applied is true
+    and (
+      p_kind = 'all'
+      or (
+        p_kind = 'shift_ids'
+        and not exists (
+          select
+            1
+          from
+            app.pos_shifts shift
+          where
+            shift.opened_at <= p_counted_at
+            and app.pos_shift_state (shift.id) <> 'abandoned'
+            and shift.id <> all (coalesce(p_shift_ids, '{}'::text[]))
+        )
+      )
+      or (
+        p_kind = 'from'
+        and p_from is not null
+        and p_from <= coalesce(
+          (
+            select
+              min(shift.opened_at)
+            from
+              app.pos_shifts shift
+            where
+              shift.opened_at <= p_counted_at
+              and app.pos_shift_state (shift.id) <> 'abandoned'
+          ),
+          p_from
+        )
+      )
+    );
+$$;
+
+comment on function app.pos_sync_scope_covers_count (boolean, text, timestamptz, text[], timestamptz) is 'True when an applied order scope covers every non-abandoned shift opened at or before the count. Abandoned shifts do not block counts. Internal.';
+
+create or replace function app.count_sync_scope_covered (p_counted_at timestamptz) returns boolean language sql stable security definer
+set
+  search_path = '' as $$
+  -- Shifts that had already opened are the common case. Prove those first
+  -- and only then look for an order that sits on a shift opened later, so a
+  -- year of orders is not read once per count on the page. The state is read
+  -- only for a shift that no sync covered.
+  with
+    uncovered as materialized (
+      select
+        shift.id
+      from
+        app.pos_shifts shift
+      where
+        shift.opened_at <= p_counted_at
+        and not exists (
+          select
+            1
+          from
+            app.pos_sync_coverage cov
+          where
+            app.sync_coverage_covers_shift (
+              cov.orders_scope_applied,
+              cov.scope_kind,
+              cov.scope_from,
+              cov.scope_shift_ids,
+              cov.presented_shift_ids,
+              cov.legacy_direct,
+              shift.id,
+              shift.opened_at
+            )
+        )
+    )
+  select
+    case
+      when exists (
+        select
+          1
+        from
+          uncovered
+        where
+          app.pos_shift_state (uncovered.id) <> 'abandoned'
+      ) then false
+      when exists (
+        select
+          1
+        from
+          app.pos_orders o
+          join app.pos_shifts shift on shift.id = o.shift_id
+        where
+          o.ordered_at <= p_counted_at
+          and shift.opened_at > p_counted_at
+          and not exists (
+            select
+              1
+            from
+              app.pos_sync_coverage cov
+            where
+              app.sync_coverage_covers_shift (
+                cov.orders_scope_applied,
+                cov.scope_kind,
+                cov.scope_from,
+                cov.scope_shift_ids,
+                cov.presented_shift_ids,
+                cov.legacy_direct,
+                shift.id,
+                shift.opened_at
+              )
+          )
+      ) then false
+      else true
+    end;
+$$;
+
+comment on function app.count_sync_scope_covered (timestamptz) is 'True when every shift opened at or before p_counted_at that is not abandoned, and every shift of an order at or before p_counted_at, is covered by some non-legacy pos_sync_coverage row. A shift that opened later is required only when one of its orders is at or before the count. Does not change whether record_count accepts a count.';
+
 create function app.closed_containing_shift (p_at timestamptz) returns text language sql stable security definer
 set
   search_path = '' as $$
@@ -3141,17 +3501,18 @@ set
     app.pos_shifts shift
   where
     shift.opened_at <= p_at
-    and (
-      shift.closed_at is null
-      or p_at < shift.closed_at
-    )
+    and case app.pos_shift_state (shift.id, p_at)
+      when 'closed' then p_at < shift.closed_at
+      when 'open' then true
+      else false
+    end
   order by
     shift.opened_at desc
   limit
     1;
 $$;
 
-comment on function app.closed_containing_shift (timestamptz) is 'The shift whose span contains the instant, or null. Does not fall back to the last closed shift.';
+comment on function app.closed_containing_shift (timestamptz) is 'The non-abandoned shift whose span contains the instant, or null. Does not fall back to the last closed shift. Uses app.pos_shift_state.';
 
 revoke all on function app.closed_containing_shift (timestamptz)
 from
@@ -9338,40 +9699,16 @@ begin
     (v_bound, new.stock_started_at);
 
   insert into
-    app.activation_history_input (order_id, bound_at, cost_input_id, ordered_at)
-  select distinct
-    on (event.order_id) event.order_id,
-    v_bound,
-    input.id,
-    snap.ordered_at
-  from
-    app.accounting_work_events event
-    join app.pos_cost_inputs input on input.id = event.cost_input_id
-    join app.pos_order_snapshots snap on snap.id = input.snapshot_id
-  where
-    event.created_at <= v_bound
-    and event.cause = 'pos_input'
-  order by
-    event.order_id,
-    input.input_revision desc;
-
-  if not exists (
-    select
-      1
-    from
-      app.activation_history_input
-  ) then
-    insert into
-      app.activation_history_loaded (loaded_at)
-    values
-      (pg_catalog.clock_timestamp ());
-  end if;
+    app.activation_history_loaded (loaded_at)
+  values
+    (pg_catalog.clock_timestamp ())
+  on conflict (id) do nothing;
 
   return null;
 end;
 $$;
 
-comment on function app.trg_activation_history_bound () is 'On activation insert, freeze the latest cost input of every order whose event already existed. An empty copy completes the bound. Later orders are not part of it.';
+comment on function app.trg_activation_history_bound () is 'On activation insert, write the activation bound and seal activation_history_loaded immediately without freezing any inputs into activation_history_input.';
 
 revoke all on function app.trg_activation_history_bound ()
 from
@@ -9684,6 +10021,44 @@ from
   authenticated,
   service_role;
 
+create function app.source_recognized_vector (p_source_kind text, p_source_id text) returns jsonb language sql stable security definer
+set
+  search_path = '' as $$
+  select
+    coalesce(
+      pg_catalog.jsonb_agg(
+        pg_catalog.jsonb_build_object(
+          'item_id', c.item_id,
+          'bucket', c.bucket,
+          'quantity', c.quantity,
+          'amount', c.amount
+        )
+        order by
+          c.item_id,
+          c.bucket
+      ),
+      '[]'::jsonb
+    )
+  from
+    app.recognized_contribution c
+  where
+    c.source_kind = p_source_kind
+    and c.source_id = p_source_id
+    and (
+      c.quantity <> 0
+      or c.amount <> 0
+    );
+$$;
+
+comment on function app.source_recognized_vector (text, text) is 'Private. Canonical sorted recognized quantity/value vector for one source across all active items and buckets, so removed keys and quantity-only changes invalidate cached span slices.';
+
+revoke all on function app.source_recognized_vector (text, text)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 create function app.record_accrual_version (
   p_span_id bigint,
   p_change_id bigint,
@@ -9694,13 +10069,32 @@ create function app.record_accrual_version (
   p_source_id text,
   p_item_id uuid,
   p_qty numeric,
-  p_value numeric
+  p_value numeric,
+  p_owner_application_id bigint default null,
+  p_recognized_vector jsonb default null
 ) returns bigint language plpgsql security definer
 set
   search_path = '' as $$
 declare
   v_id bigint;
+  v_owner bigint := p_owner_application_id;
+  v_vec jsonb := p_recognized_vector;
 begin
+  if v_owner is null
+  and p_source_kind = 'order' then
+    select
+      h.owner_application_id
+    into v_owner
+    from
+      app.order_cost_state h
+    where
+      h.order_id = p_source_id;
+  end if;
+
+  if v_vec is null then
+    v_vec := app.source_recognized_vector (p_source_kind, p_source_id);
+  end if;
+
   insert into
     app.accounting_accrual_versions (
       span_id,
@@ -9708,11 +10102,13 @@ begin
       window_start,
       cost_input_id,
       disposition_event_id,
+      owner_application_id,
       source_kind,
       source_id,
       item_id,
       recognized_qty,
-      recognized_value
+      recognized_value,
+      recognized_vector
     )
   values
     (
@@ -9721,11 +10117,13 @@ begin
       p_window_start,
       p_cost_input_id,
       p_disposition_event_id,
+      v_owner,
       p_source_kind,
       p_source_id,
       p_item_id,
       p_qty,
-      p_value
+      p_value,
+      v_vec
     )
   returning
     id into v_id;
@@ -9744,8 +10142,10 @@ comment on function app.record_accrual_version (
   text,
   uuid,
   numeric,
-  numeric
-) is 'Store one accrual slice. Publish compares it with the recognized contribution and posts only the delta.';
+  numeric,
+  bigint,
+  jsonb
+) is 'Store one accrual slice with span/change, window, input, disposition, owner version, and complete recognized vector. Publish revalidates every field under locks before staging.';
 
 revoke all on function app.record_accrual_version (
   bigint,
@@ -9757,125 +10157,10 @@ revoke all on function app.record_accrual_version (
   text,
   uuid,
   numeric,
-  numeric
+  numeric,
+  bigint,
+  jsonb
 )
-from
-  public,
-  anon,
-  authenticated,
-  service_role;
-
-create function app.publish_accrual_delta (
-  p_attempt_id uuid,
-  p_source_kind text,
-  p_source_id text,
-  p_item_id uuid,
-  p_bucket text,
-  p_required numeric,
-  p_cause uuid
-) returns numeric language plpgsql security definer
-set
-  search_path = '' as $$
-declare
-  v_recognized numeric(14, 2);
-  v_delta numeric(14, 2);
-  v_change timestamptz;
-  v_version record;
-begin
-  perform app.assert_ledger_lock_held ();
-
-  v_change := app.note_change_instant ();
-
-  select
-    contribution.amount
-  into v_recognized
-  from
-    app.recognized_contribution contribution
-  where
-    contribution.source_kind = p_source_kind
-    and contribution.source_id = p_source_id
-    and contribution.item_id = p_item_id
-    and contribution.bucket = p_bucket
-  for update;
-
-  v_recognized := coalesce(v_recognized, 0);
-  v_delta := pg_catalog.round(p_required - v_recognized, 2);
-
-  select
-    version.*
-  into v_version
-  from
-    app.accounting_accrual_versions version
-  where
-    version.source_kind = p_source_kind
-    and version.source_id = p_source_id
-    and version.item_id = p_item_id
-    and version.voided_at is null
-  order by
-    version.id desc
-  limit
-    1;
-
-  if v_version.id is not null
-  and v_version.recognized_value is distinct from v_recognized then
-    update app.accounting_accrual_versions version
-    set
-      voided_at = v_change
-    where
-      version.id = v_version.id;
-
-    v_version := null;
-  end if;
-
-  if v_delta <> 0 then
-    perform app.insert_closed_movement (
-      coalesce(p_cause, pg_catalog.gen_random_uuid ()),
-      p_item_id,
-      v_change,
-      0,
-      -v_delta,
-      p_bucket,
-      null,
-      app.closed_containing_shift (v_change),
-      p_source_kind,
-      p_source_id,
-      null,
-      null,
-      null,
-      null,
-      null,
-      null,
-      0
-    );
-
-    insert into
-      app.recognized_contribution (source_kind, source_id, item_id, bucket, amount)
-    values
-      (
-        p_source_kind,
-        p_source_id,
-        p_item_id,
-        p_bucket,
-        v_recognized + v_delta
-      )
-    on conflict (source_kind, source_id, item_id, bucket) do update
-    set
-      amount = excluded.amount;
-  end if;
-
-  insert into
-    app.accounting_attempt_progress (attempt_id, status)
-  values
-    (p_attempt_id, 'processed')
-  on conflict (attempt_id) do nothing;
-
-  return v_delta;
-end;
-$$;
-
-comment on function app.publish_accrual_delta (uuid, text, text, uuid, text, numeric, uuid) is 'Post required minus recognized for one source. A stored accrual that no longer matches the recognized value is voided. The attempt progress row marks the slice committed.';
-
-revoke all on function app.publish_accrual_delta (uuid, text, text, uuid, text, numeric, uuid)
 from
   public,
   anon,
@@ -17413,6 +17698,19 @@ set
 declare
   v_posting_token uuid;
   v_order record;
+  v_span_change_id bigint;
+  v_change timestamptz;
+  v_window timestamptz;
+  v_live_input bigint;
+  v_live_disp bigint;
+  v_live_owner bigint;
+  v_live_vec jsonb;
+  v_ver record;
+  v_ver_ids bigint[];
+  v_item_rec record;
+  v_item_qty numeric(20, 6);
+  v_item_val numeric(14, 2);
+  v_ver_id bigint;
   v_res jsonb;
   v_batch uuid;
   v_detail text;
@@ -17436,7 +17734,29 @@ begin
     return;
   end if;
 
+  if (app.current_accounting_posting ()).id is null then
+    perform app.lock_owner_sync_shares ();
+  end if;
+
+  -- Approved lock order (Design §7): ledger lock -> sync & shift shares -> stats before queue/order rows.
+  perform 1
+  from
+    app.accounting_queue_stats stats
+  where
+    stats.id = 1
+  for update;
+
+  select
+    sp.change_id
+  into v_span_change_id
+  from
+    app.accounting_rederive_spans sp
+  where
+    sp.id = p_span_id;
+
   v_posting_token := app.open_accounting_posting('post_accumulated_closed_span', v_cause);
+  v_change := app.note_change_instant ();
+  v_window := app.restatement_window_start (v_change);
 
   for v_order in
     select
@@ -17454,6 +17774,132 @@ begin
       accumulated.ordered_at,
       accumulated.order_id
   loop
+    -- Lock order state and revalidate any cached accrual versions under locks before staging.
+    select
+      h.owner_application_id
+    into v_live_owner
+    from
+      app.order_cost_state h
+    where
+      h.order_id = v_order.order_id
+    for update;
+
+    v_live_input := app.order_processing_input_id (v_order.order_id);
+
+    select
+      ds.event_id
+    into v_live_disp
+    from
+      app.order_disposition_state ds
+    where
+      ds.order_id = v_order.order_id
+      and ds.is_open;
+
+    v_live_vec := app.source_recognized_vector ('order', v_order.order_id);
+
+    v_ver_ids := '{}'::bigint[];
+
+    for v_ver in
+      select
+        v.*
+      from
+        app.accounting_accrual_versions v
+      where
+        v.span_id = p_span_id
+        and v.source_kind = 'order'
+        and v.source_id = v_order.order_id
+        and v.voided_at is null
+        and v.committed_at is null
+      for update
+    loop
+      select
+        coalesce(sum(c.quantity), 0),
+        coalesce(sum(c.amount), 0)
+      into
+        v_item_qty,
+        v_item_val
+      from
+        app.recognized_contribution c
+      where
+        c.source_kind = 'order'
+        and c.source_id = v_order.order_id
+        and c.item_id = v_ver.item_id;
+
+      if v_ver.change_id is distinct from v_span_change_id
+      or v_ver.window_start is distinct from v_window
+      or v_ver.cost_input_id is distinct from v_live_input
+      or v_ver.disposition_event_id is distinct from v_live_disp
+      or v_ver.owner_application_id is distinct from v_live_owner
+      or v_ver.recognized_qty is distinct from v_item_qty
+      or v_ver.recognized_value is distinct from v_item_val
+      or v_ver.recognized_vector is distinct from v_live_vec then
+        update app.accounting_accrual_versions v
+        set
+          voided_at = v_change
+        where
+          v.id = v_ver.id;
+      else
+        v_ver_ids := v_ver_ids || v_ver.id;
+      end if;
+    end loop;
+
+    -- Capture validated version snapshot(s) from current live state if none remained valid.
+    if coalesce(pg_catalog.cardinality (v_ver_ids), 0) = 0 then
+      for v_item_rec in
+        select
+          c.item_id,
+          sum(c.quantity) as qty,
+          sum(c.amount) as amt
+        from
+          app.recognized_contribution c
+        where
+          c.source_kind = 'order'
+          and c.source_id = v_order.order_id
+          and (
+            c.quantity <> 0
+            or c.amount <> 0
+          )
+        group by
+          c.item_id
+        order by
+          c.item_id
+      loop
+        v_ver_id := app.record_accrual_version (
+          p_span_id,
+          v_span_change_id,
+          v_window,
+          v_live_input,
+          v_live_disp,
+          'order',
+          v_order.order_id,
+          v_item_rec.item_id,
+          v_item_rec.qty,
+          v_item_rec.amt,
+          v_live_owner,
+          v_live_vec
+        );
+        v_ver_ids := v_ver_ids || v_ver_id;
+      end loop;
+
+      if coalesce(pg_catalog.cardinality (v_ver_ids), 0) = 0 then
+        v_ver_id := app.record_accrual_version (
+          p_span_id,
+          v_span_change_id,
+          v_window,
+          v_live_input,
+          v_live_disp,
+          'order',
+          v_order.order_id,
+          '00000000-0000-0000-0000-000000000000'::uuid,
+          0,
+          0,
+          v_live_owner,
+          v_live_vec
+        );
+        v_ver_ids := v_ver_ids || v_ver_id;
+      end if;
+    end if;
+
     -- The order poster already nets confirmed returns, picks the bucket,
     -- and returns a removed item. A missing basis rolls that order back.
     begin
@@ -17494,6 +17940,12 @@ begin
           posted.id = (v_res ->> 'application_id')::bigint;
       end if;
 
+      update app.accounting_accrual_versions v
+      set
+        committed_at = v_change
+      where
+        v.id = any (v_ver_ids);
+
       update app.closed_span_orders accumulated
       set
         cause_id = coalesce(v_batch, pg_catalog.gen_random_uuid ())
@@ -17501,6 +17953,12 @@ begin
         accumulated.span_id = p_span_id
         and accumulated.order_id = v_order.order_id;
     else
+      update app.accounting_accrual_versions v
+      set
+        voided_at = v_change
+      where
+        v.id = any (v_ver_ids);
+
       perform app.enqueue_accounting_event (
         v_order.order_id,
         'config_span',
@@ -17698,8 +18156,10 @@ begin
   -- (both span slice classification/publication and queued order posting).
   v_pid := pg_catalog.pg_backend_pid ();
   v_xid := pg_catalog.pg_current_xact_id ();
-  v_work_at := coalesce(app.test_clock_pin (), pg_catalog.clock_timestamp ());
+  v_work_at := app.accounting_clock_now ();
   v_work_window := app.restatement_window_start (v_work_at);
+
+  perform app.assert_accounting_window_watermark (v_work_window);
 
   delete from ledger_scratch.accounting_run_context ctx
   where
@@ -18052,6 +18512,11 @@ begin
         get stacked diagnostics v_sqlstate = returned_sqlstate,
         v_msg = message_text,
         v_detail = pg_exception_detail;
+
+        if v_sqlstate = '55000'
+        and v_detail = 'window_watermark_regression' then
+          raise;
+        end if;
 
         v_reason := case
           when v_sqlstate = '22023'
@@ -22117,11 +22582,23 @@ begin
 
   v_posting_token := app.open_accounting_posting('post_movements_with_batch', v_batch_id);
 
+  if exists (
+    select
+      1
+    from
+      pg_catalog.generate_subscripts(v_times, 1) as opening_line (idx)
+    where
+      v_types[opening_line.idx] = 'opening'
+      and v_times[opening_line.idx] < app.restatement_window_start (app.note_change_instant ())
+  ) then
+    raise exception 'opening stock date is before the restatement window'
+      using errcode = '22023';
+  end if;
+
   -- A newest purchase that covers an open deficit still replays. The forward
   -- applicator would hide the checkpoint restore the cover has to walk.
-  -- A line dated before the window takes the closed path, except an opening
-  -- of an item that has no movements yet: that row is the floor, and the
-  -- activation check requires it on its own day.
+  -- A line dated before the window takes the closed path (pre-window opening
+  -- was refused above).
   if app.batch_is_forward (v_item_ids, v_times)
   and not exists (
     select
@@ -22130,17 +22607,6 @@ begin
       pg_catalog.generate_subscripts(v_times, 1) as aged (idx)
     where
       v_times[aged.idx] < app.restatement_window_start (app.note_change_instant ())
-      and (
-        v_types[aged.idx] is distinct from 'opening'
-        or exists (
-          select
-            1
-          from
-            app.stock_movements sm
-          where
-            sm.item_id = v_item_ids[aged.idx]
-        )
-      )
   )
   and not exists (
     select
@@ -22519,6 +22985,11 @@ begin
     return v_existing_id;
   end if;
 
+  if p_occurred_at < app.restatement_window_start () then
+    raise exception 'opening stock date is before the restatement window'
+      using errcode = '22023';
+  end if;
+
   for v_i in 1..v_count loop
     v_item_id := v_item_ids[v_i];
     v_qty := v_qtys[v_i];
@@ -22668,6 +23139,460 @@ begin
   return v_batch_id;
 end;
 $$;
+
+create or replace function app.activate_inventory (
+  p_request_id uuid,
+  p_manifest_hash text,
+  p_explicit_zero_item_ids uuid[]
+) returns jsonb language plpgsql security definer
+set
+  search_path = ''
+set
+  lock_timeout = '2s'
+set
+  statement_timeout = '15s' as $$
+declare
+  v_hash text;
+  v_token text;
+  v_req app.inventory_activation_requests;
+  v_start timestamptz;
+  v_result jsonb;
+  v_zeros text;
+begin
+  if not app.is_owner () then
+    raise exception 'insufficient_privilege'
+      using errcode = '42501';
+  end if;
+
+  if p_request_id is null then
+    raise exception 'request_id is required'
+      using errcode = '22023';
+  end if;
+
+  if p_manifest_hash is null
+  or p_manifest_hash !~ '^[0-9a-f]{32}$' then
+    raise exception 'opening manifest hash is required'
+      using errcode = '22023';
+  end if;
+
+  if p_explicit_zero_item_ids is null then
+    raise exception 'explicit zeros are required'
+      using errcode = '22023';
+  end if;
+
+  if exists (
+    select
+      1
+    from
+      pg_catalog.unnest (p_explicit_zero_item_ids) z (item_id)
+    group by
+      z.item_id
+    having
+      count(*) > 1
+  ) then
+    raise exception 'explicit zero is repeated'
+      using errcode = '22023';
+  end if;
+
+  select
+    pg_catalog.string_agg(z.item_id::text, ',' order by z.item_id)
+  into v_zeros
+  from
+    pg_catalog.unnest (p_explicit_zero_item_ids) z (item_id);
+
+  v_hash := pg_catalog.md5(p_manifest_hash || '|' || coalesce(v_zeros, ''));
+
+  select
+    r.*
+  into v_req
+  from
+    app.inventory_activation_requests r
+  where
+    r.request_id = p_request_id;
+
+  if found then
+    if v_req.payload_hash <> v_hash then
+      raise exception 'request id was used for a different activation'
+        using errcode = '22023';
+    end if;
+
+    return v_req.result;
+  end if;
+
+  perform pg_catalog.pg_advisory_xact_lock (7342750000000000001::bigint);
+
+  select
+    r.*
+  into v_req
+  from
+    app.inventory_activation_requests r
+  where
+    r.request_id = p_request_id;
+
+  if found then
+    if v_req.payload_hash <> v_hash then
+      raise exception 'request id was used for a different activation'
+        using errcode = '22023';
+    end if;
+
+    return v_req.result;
+  end if;
+
+  lock table app.pos_sync_runs in share mode;
+
+  if exists (
+    select
+      1
+    from
+      app.pos_sync_runs r
+    where
+      r.status = 'running'
+  ) then
+    raise exception 'a POS sync is running'
+      using errcode = '55P03';
+  end if;
+
+  lock table app.pos_shifts in share mode;
+
+  v_token := app.opening_manifest_token ();
+
+  if v_token is distinct from p_manifest_hash then
+    raise exception 'opening manifest changed'
+      using errcode = '40001';
+  end if;
+
+  if exists (
+    select
+      1
+    from
+      app.inventory_activation
+  ) then
+    raise exception 'inventory is already activated'
+      using errcode = '22023';
+  end if;
+
+  if exists (
+    select
+      1
+    from
+      app.stock_movements sm
+    where
+      sm.movement_type in (
+        'sale',
+        'sale_reversal',
+        'waste',
+        'waste_reversal'
+      )
+      and not exists (
+        select
+          1
+        from
+          app.order_cost_movement_links link
+        where
+          link.movement_id = sm.id
+      )
+      and not exists (
+        select
+          1
+        from
+          app.order_cost_applications application
+        where
+          sm.id = any (application.reversal_movement_ids)
+      )
+  ) then
+    raise exception 'unreceipted outflows'
+      using errcode = '22023';
+  end if;
+
+  if not exists (
+    select
+      1
+    from
+      app.stock_items
+  ) then
+    raise exception 'empty roster'
+      using errcode = '22023';
+  end if;
+
+  if exists (
+    select
+      z.item_id
+    from
+      pg_catalog.unnest (p_explicit_zero_item_ids) z (item_id)
+    except
+    select
+      si.id
+    from
+      app.stock_items si
+    where
+      not exists (
+        select
+          1
+        from
+          app.opening_stock_lines line
+        where
+          line.item_id = si.id
+      )
+  )
+  or exists (
+    select
+      si.id
+    from
+      app.stock_items si
+    where
+      not exists (
+        select
+          1
+        from
+          app.opening_stock_lines line
+        where
+          line.item_id = si.id
+      )
+    except
+    select
+      z.item_id
+    from
+      pg_catalog.unnest (p_explicit_zero_item_ids) z (item_id)
+  ) then
+    raise exception 'explicit zeros do not match the roster'
+      using errcode = '22023';
+  end if;
+
+  if not exists (
+    select
+      1
+    from
+      app.opening_stock_lines
+  ) then
+    raise exception 'a positive opening is required'
+      using errcode = '22023';
+  end if;
+
+  if exists (
+    select
+      1
+    from
+      app.opening_stock_lines line
+    group by
+      line.item_id
+    having
+      count(*) > 1
+  ) then
+    raise exception 'repeated opening'
+      using errcode = '22023';
+  end if;
+
+  if exists (
+    select
+      1
+    from
+      pg_catalog.unnest (p_explicit_zero_item_ids) z (item_id)
+      join app.stock_movements sm on sm.item_id = z.item_id
+  ) then
+    raise exception 'explicit zero item has movements'
+      using errcode = '22023';
+  end if;
+
+  if exists (
+    select
+      1
+    from
+      app.stock_items si
+      join lateral (
+        select
+          line.opening_id,
+          os.occurred_at
+        from
+          app.opening_stock_lines line
+          join app.opening_stocks os on os.id = line.opening_id
+        where
+          line.item_id = si.id
+        order by
+          os.occurred_at,
+          line.opening_id,
+          line.line_no
+        limit
+          1
+      ) earliest on true
+    where
+      not exists (
+        select
+          1
+        from
+          app.stock_movements sm
+        where
+          sm.batch_id = earliest.opening_id
+          and sm.item_id = si.id
+          and sm.movement_type = 'opening'
+          and sm.occurred_at = earliest.occurred_at
+      )
+  ) then
+    raise exception 'opening floor does not match'
+      using errcode = '22023';
+  end if;
+
+  if exists (
+    select
+      1
+    from
+      app.stock_items si
+      join lateral (
+        select
+          line.opening_id,
+          line.quantity,
+          line.unit,
+          os.occurred_at
+        from
+          app.opening_stock_lines line
+          join app.opening_stocks os on os.id = line.opening_id
+        where
+          line.item_id = si.id
+        order by
+          os.occurred_at,
+          line.opening_id,
+          line.line_no
+        limit
+          1
+      ) earliest on true
+      join lateral (
+        select
+          sm.quantity
+        from
+          app.stock_movements sm
+        where
+          sm.batch_id = earliest.opening_id
+          and sm.item_id = si.id
+          and sm.movement_type = 'opening'
+          and sm.occurred_at = earliest.occurred_at
+        order by
+          sm.id
+        limit
+          1
+      ) move on true
+    where
+      earliest.unit = si.base_unit
+      and move.quantity is distinct from earliest.quantity
+  ) then
+    raise exception 'item base unit changed'
+      using errcode = '22023';
+  end if;
+
+  -- After both request replays, still holding the ledger lock, and before
+  -- any insert. A stored request already returned above.
+  if not app.accounting_scaling_ready () then
+    raise exception 'scaling is not ready'
+      using errcode = '55000';
+  end if;
+
+  select
+    min(os.occurred_at)
+  into v_start
+  from
+    app.opening_stocks os
+    join app.opening_stock_lines line on line.opening_id = os.id;
+
+  if v_start < app.restatement_window_start () then
+    raise exception 'stock start is before the restatement window'
+      using errcode = '22023';
+  end if;
+
+  v_result := pg_catalog.jsonb_build_object(
+    'activated',
+    true,
+    'stock_started_at',
+    app.costing_timestamptz_text (v_start),
+    'opening_manifest_hash',
+    app.opening_manifest_digest (true)
+  );
+
+  insert into
+    app.inventory_activation (
+      id,
+      stock_started_at,
+      approved_by,
+      approved_at,
+      request_id,
+      opening_manifest_hash
+    )
+  values
+    (
+      1,
+      v_start,
+      auth.uid (),
+      pg_catalog.clock_timestamp (),
+      p_request_id,
+      v_result ->> 'opening_manifest_hash'
+    );
+
+  insert into
+    app.inventory_opening_observations (
+      item_id,
+      base_unit,
+      quantity,
+      explicit_zero,
+      opening_id,
+      line_no,
+      observed_at
+    )
+  select
+    si.id,
+    si.base_unit,
+    case
+      when earliest.opening_id is null then 0
+      else move.quantity
+    end,
+    earliest.opening_id is null,
+    earliest.opening_id,
+    earliest.line_no,
+    case
+      when earliest.opening_id is null then v_start
+      else earliest.occurred_at
+    end
+  from
+    app.stock_items si
+    left join lateral (
+      select
+        line.opening_id,
+        line.line_no,
+        os.occurred_at
+      from
+        app.opening_stock_lines line
+        join app.opening_stocks os on os.id = line.opening_id
+      where
+        line.item_id = si.id
+      order by
+        os.occurred_at,
+        line.opening_id,
+        line.line_no
+      limit
+        1
+    ) earliest on true
+    left join lateral (
+      select
+        sm.quantity
+      from
+        app.stock_movements sm
+      where
+        sm.batch_id = earliest.opening_id
+        and sm.item_id = si.id
+        and sm.movement_type = 'opening'
+        and sm.occurred_at = earliest.occurred_at
+      order by
+        sm.id
+      limit
+        1
+    ) move on true;
+
+  insert into
+    app.inventory_activation_requests (request_id, payload_hash, result)
+  values
+    (p_request_id, v_hash, v_result);
+
+  return v_result;
+end;
+$$;
+
+comment on function app.activate_inventory (uuid, text, uuid[]) is 'Owner only. Confirms the catalog token and the explicit-zero set, then stores inventory_activation and one observation per current item. stock_started_at is the earliest referenced positive opening. Refuses stock_started_at before restatement_window_start() after both request replays. A stored request still returns its stored result even after the window passes stock_started_at. service_role is not granted.';
 
 create or replace function app.post_sort (
   p_mixed_item uuid,
@@ -23879,7 +24804,7 @@ begin
       from
         app.pos_shifts shift
       where
-        shift.closed_at is not null
+        app.pos_shift_state (shift.id) = 'closed'
         and shift.opened_at <= v_counted_at
         and v_counted_at < shift.closed_at
     ) then
@@ -23893,7 +24818,7 @@ begin
       from
         app.pos_shifts shift
       where
-        shift.closed_at is null
+        app.pos_shift_state (shift.id) = 'open'
         and shift.opened_at <= v_counted_at
     ) then
       raise exception 'a shift is still open'
@@ -23970,7 +24895,8 @@ begin
   from
     app.pos_shifts shift
   where
-    shift.opened_at <= v_counted_at;
+    shift.opened_at <= v_counted_at
+    and app.pos_shift_state (shift.id) <> 'abandoned';
 
   select
     run.id,
@@ -24051,6 +24977,7 @@ begin
             app.pos_shifts shift
           where
             shift.opened_at <= v_counted_at
+            and app.pos_shift_state (shift.id) <> 'abandoned'
           union
           select
             o.shift_id
@@ -24073,7 +25000,7 @@ begin
     from
       app.pos_shifts shift
     where
-      shift.closed_at is not null
+      app.pos_shift_state (shift.id) = 'closed'
       and shift.opened_at <= v_counted_at
       and v_counted_at < shift.closed_at
   ) then
@@ -24087,7 +25014,7 @@ begin
     from
       app.pos_shifts shift
     where
-      shift.closed_at is null
+      app.pos_shift_state (shift.id) = 'open'
       and shift.opened_at <= v_counted_at
   ) then
     raise exception 'a shift is still open'
@@ -25469,6 +26396,7 @@ set
 declare
   v_limit integer;
   v_opening timestamptz;
+  v_stock_started_at timestamptz;
   v_shift record;
   v_daily_required integer;
   v_daily_covered integer;
@@ -25565,6 +26493,14 @@ begin
   end if;
 
   v_opening := app.coverage_stock_start ();
+
+  select
+    activation.stock_started_at
+  into v_stock_started_at
+  from
+    app.inventory_activation activation
+  where
+    activation.id = 1;
 
   select
     coalesce(
@@ -26278,6 +27214,10 @@ begin
         o.shift_id = any (v_page_ids)
         and o.status = 'active'
         and not o.missing_from_pos
+        and (
+          v_stock_started_at is null
+          or o.ordered_at >= v_stock_started_at
+        )
       group by
         o.shift_id
     ) counted;
@@ -26509,7 +27449,8 @@ begin
                 revision.present,
                 revision.tx_type,
                 revision.order_id,
-                revision.amount
+                revision.amount,
+                revision.occurred_at
               from
                 app.pos_refund_revisions revision
               where
@@ -26519,12 +27460,27 @@ begin
                 revision.tx_id,
                 revision.id desc
             ) latest
+            left join app.pos_orders ref_order on ref_order.id = latest.order_id
           where
             latest.present
             and latest.tx_type = 3
             and (
               latest.order_id is null
               or latest.amount < 0
+            )
+            and (
+              v_stock_started_at is null
+              or (
+                latest.order_id is not null
+                and (
+                  ref_order.ordered_at is null
+                  or ref_order.ordered_at >= v_stock_started_at
+                )
+              )
+              or (
+                latest.order_id is null
+                and latest.occurred_at >= v_stock_started_at
+              )
             )
           union all
           select
@@ -26693,8 +27649,7 @@ begin
 
     v_causes := '{}'::text[];
 
-    if v_shift.closed_at is null
-    or v_shift.is_active then
+    if app.pos_shift_state (v_shift.id) = 'open' then
       v_causes := v_causes || array['shift_open']::text[];
     end if;
 
@@ -26854,8 +27809,7 @@ begin
       'causes',
       to_jsonb(v_causes),
       'shift_open',
-      v_shift.closed_at is null
-      or v_shift.is_active,
+      app.pos_shift_state (v_shift.id) = 'open',
       'open_order_count',
       v_open_orders,
       'completed_orders_covered',
@@ -27003,6 +27957,7 @@ set
 declare
   v_token uuid;
   v_run_id bigint;
+  v_window_start timestamptz;
 begin
   if (app.current_accounting_posting()).id is not null then
     return null;
@@ -27014,6 +27969,19 @@ begin
   end if;
 
   v_token := app.accounting_run_enter(p_entry);
+
+  select
+    ctx.window_start
+  into strict v_window_start
+  from
+    ledger_scratch.accounting_run_context ctx
+  where
+    ctx.backend_pid = pg_backend_pid()
+    and ctx.xact_id = pg_current_xact_id()
+    and ctx.run_token = v_token;
+
+  perform app.advance_accounting_window_watermark (v_window_start);
+
   update ledger_scratch.accounting_run_context ctx set phase = 'stage'
   where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id()
     and ctx.phase = 'authorize' and ctx.run_token = v_token;
@@ -32791,11 +33759,15 @@ begin
         'propagate_replayed_sort_share', 'owner_reversal_settlement_splits',
         'register_waste_line_movement_key', 'unwind_source_effects',
         'replay_anchor_count', 'replay_anchor_bound_at', 'cover_transfer_value',
-        'replay_checkpoint_digest', 'replay_certify_cut_before', 'trg_stock_movements_sort_group_items'
+        'replay_checkpoint_digest', 'replay_certify_cut_before', 'trg_stock_movements_sort_group_items',
+        'accounting_clock_now', 'assert_accounting_window_watermark', 'advance_accounting_window_watermark',
+        'source_recognized_vector', 'pos_shift_state'
       )
     loop
       execute pg_catalog.format('revoke all on function %s from backup_reader', v_helper);
     end loop;
+
+    grant select on table app.accounting_window_watermark to backup_reader;
   end if;
 end;
 $posting_helper_grants$;

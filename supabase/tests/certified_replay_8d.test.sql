@@ -166,9 +166,13 @@ select
 -- ============================================================================
 -- Shared production helpers & complete-state snapshot comparator
 -- ============================================================================
-create function pg_temp.pin_time (p_at timestamptz) returns void language sql as $$
-  select set_config('app.test_clock', p_at::text, true);
-  select set_config('app.t_change_chosen', '', true);
+create function pg_temp.pin_time (p_at timestamptz) returns void language plpgsql as $$
+begin
+  perform set_config('app.test_clock', p_at::text, true);
+  perform set_config('app.t_change_chosen', '', true);
+  delete from app.accounting_window_watermark
+  where window_start > app.restatement_window_start (p_at);
+end;
 $$;
 
 create function pg_temp.mk_item (

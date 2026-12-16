@@ -139,9 +139,13 @@ select
   );
 
 -- Helpers (strictly using production entry points and 8a+ schema).
-create function pg_temp.pin_time (p_at timestamptz) returns void language sql as $$
-  select set_config('app.test_clock', p_at::text, true);
-  select set_config('app.t_change_chosen', '', true);
+create function pg_temp.pin_time (p_at timestamptz) returns void language plpgsql as $$
+begin
+  perform set_config('app.test_clock', p_at::text, true);
+  perform set_config('app.t_change_chosen', '', true);
+  delete from app.accounting_window_watermark
+  where window_start > app.restatement_window_start (p_at);
+end;
 $$;
 
 create function pg_temp.mk_item (
@@ -561,6 +565,40 @@ values
     gen_random_uuid(),
     repeat('c', 32)
   );
+
+-- E1: activation trigger no longer freezes inputs; insert the frozen fixture rows directly.
+delete from app.activation_history_loaded;
+
+insert into
+  app.activation_history_input (order_id, bound_at, cost_input_id, ordered_at)
+select
+  latest.order_id,
+  (
+    select
+      b.bound_at
+    from
+      app.activation_history_bound b
+    where
+      b.id = 1
+  ),
+  latest.id,
+  latest.ordered_at
+from
+  (
+    select distinct
+      on (ci.order_id) ci.order_id,
+      ci.id,
+      o.ordered_at
+    from
+      app.pos_cost_inputs ci
+      join app.pos_orders o on o.id = ci.order_id
+    where
+      ci.order_id in ('ord-8c-f10-pre', 'ord-8c-p14-seal')
+    order by
+      ci.order_id,
+      ci.input_revision desc
+  ) latest
+on conflict (order_id) do nothing;
 
 -- ============================================================================
 -- [P1-4] Frozen return t_change correction propagates sort_transfer share

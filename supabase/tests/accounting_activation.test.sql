@@ -523,6 +523,10 @@ select
 
 rollback to savepoint unreceipted_sale;
 
+-- E2: activate within 35 days of stock_started_at (2026-03-01 08:00+00).
+select
+  set_config('app.test_clock', '2026-04-01 12:00:00+00', true);
+
 savepoint scaling_not_ready;
 
 -- The shipped function returns true. Install the old false body so this
@@ -738,6 +742,12 @@ select
     'inventory is already activated',
     'a second activation is refused'
   );
+
+select
+  set_config('app.t_change_chosen', '', true);
+
+select
+  set_config('app.test_clock', '2026-05-15 12:00:00+00', true);
 
 select
   throws_ok (
