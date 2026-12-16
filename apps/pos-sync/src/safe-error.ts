@@ -75,6 +75,9 @@ function httpStatusDetail(status: unknown): string {
 const DIAGNOSTICS = {
   syncFailed: 'sync failed',
   syncAlreadyRunning: 'another POS sync is running',
+  syncLeaseLost: 'POS sync run is no longer running',
+  disappearedRoundLimit: 'disappeared order loop limit exceeded',
+  posRequestTimeout: 'POS request timed out',
   unknownArgument: 'Unknown argument',
   unknownMode: 'Unknown mode',
   googleTokenUnavailable: 'Could not obtain a Google access token',
@@ -212,6 +215,10 @@ export class PosSyncError extends Error {
 
   static is(error: unknown): error is PosSyncError {
     return isObject(error) && #diagnostic in error;
+  }
+
+  static hasCode(error: unknown, code: StaticCode): boolean {
+    return PosSyncError.is(error) && error.#diagnostic[0] === code;
   }
 
   static hasHttpStatus(error: unknown, status: number): boolean {

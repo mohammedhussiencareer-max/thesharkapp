@@ -152,7 +152,7 @@ export async function runPosSync(input: {
 
 // The sync run is already finished as ok. Nothing here may change its result,
 // mark it failed, or throw.
-async function drainAfterSync(
+export async function drainAfterSync(
   accountingDb: AccountingDb,
   logger: SyncLogger | undefined,
   options: Partial<DrainOptions> | undefined,

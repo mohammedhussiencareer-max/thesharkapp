@@ -682,13 +682,20 @@ describe('accounting RPCs', () => {
       () => new Response('{}', { status: 200 }),
     );
     expect(Object.keys(db).sort()).toEqual([
+      'applyScope',
+      'disappearedOrders',
+      'finishPeriod',
       'finishRun',
       'getNextWork',
+      'heartbeat',
       'ingest',
+      'ingestPage',
       'recordAccountingCallFailure',
       'recordAccountingRecomputeTimeout',
       'runAccountingWork',
+      'startPeriod',
       'startRun',
+      'unknownOrders',
     ]);
     expect(calls).toEqual([]);
   });

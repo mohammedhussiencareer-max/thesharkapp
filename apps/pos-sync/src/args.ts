@@ -1,8 +1,8 @@
 import { PosSyncError } from './safe-error.ts';
-import type { SyncMode } from './types.ts';
+import type { RunMode } from './types.ts';
 
-export function parseMode(argv: readonly string[]): SyncMode {
-  let mode: SyncMode | undefined;
+export function parseMode(argv: readonly string[]): RunMode {
+  let mode: RunMode | undefined;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === undefined) {
@@ -31,8 +31,14 @@ export function parseMode(argv: readonly string[]): SyncMode {
   return mode ?? 'recent';
 }
 
-function parseModeValue(value: string | undefined): SyncMode {
-  if (value === 'recent' || value === 'window35' || value === 'full') {
+function parseModeValue(value: string | undefined): RunMode {
+  if (
+    value === 'recent' ||
+    value === 'window35' ||
+    value === 'full' ||
+    value === 'period' ||
+    value === 'period-full'
+  ) {
     return value;
   }
   throw new PosSyncError('unknownMode');
