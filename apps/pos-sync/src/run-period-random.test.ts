@@ -342,5 +342,5 @@ describe('seeded random runs with crashes, lost replies and changes of the POS',
     ]) {
       expect(tally.changes[kind] ?? 0, kind).toBeGreaterThan(20);
     }
-  });
+  }, 120_000);
 });

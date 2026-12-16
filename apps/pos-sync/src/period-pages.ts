@@ -117,9 +117,10 @@ export function planPeriodPages(
     }
     const count = item.shift.transactions.length;
     if (
-      current.shifts.length > 0 &&
-      (current.shifts.length >= limits.shifts ||
-        transactions + count > limits.transactions)
+      count > limits.transactions ||
+      (current.shifts.length > 0 &&
+        (current.shifts.length >= limits.shifts ||
+          transactions + count > limits.transactions))
     ) {
       flush();
     }

@@ -194,6 +194,8 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
     timer = setTimeout(() => {
       reject(new PosSyncError('posRequestTimeout'));
     }, ms);
+    // A run that has ended must not keep the process open.
+    timer.unref();
   });
   try {
     return await Promise.race([promise, expired]);
@@ -245,7 +247,7 @@ function startHeartbeat(
       );
     } catch (error) {
       // An unknown outcome is not a refusal: the next beat tries again.
-      if (!stopped && !isUnknownOutcome(error)) {
+      if (!isUnknownOutcome(error)) {
         state.fail(error);
       }
     }
@@ -387,6 +389,7 @@ export async function runPeriodSync(
     for (const order of snapshot.orders) {
       readOrderIds.add(order.id);
     }
+    counts.read = readOrderIds.size;
     log(
       `pos period read shifts=${snapshot.shifts.length} orders=${snapshot.orders.length} transactions=${snapshot.shifts.reduce((sum, shift) => sum + shift.transactions.length, 0)} missing_shifts=${snapshot.missingShiftIds.length}`,
     );
@@ -426,6 +429,7 @@ export async function runPeriodSync(
       for (const order of resolved.orders) {
         readOrderIds.add(order.id);
       }
+      counts.read = readOrderIds.size;
       log(
         `pos period resolved candidates=${todo.length} orders=${resolved.orders.length} shifts=${resolved.shifts.length} confirmed_missing=${resolved.confirmedMissing.length}`,
       );
@@ -442,7 +446,6 @@ export async function runPeriodSync(
       db.applyScope(runId, finalList, missingShifts),
     );
     addCounts(counts, scope);
-    counts.read = readOrderIds.size;
     log(
       `pos period scope confirmed_missing=${finalList.length} missing_shifts=${missingShifts.length}`,
     );
@@ -467,13 +470,13 @@ export async function runPeriodSync(
     complete = finished.complete;
   } catch (error) {
     await heartbeat.stop();
-    if (
-      PosSyncError.hasCode(error, 'syncLeaseLost') ||
-      PosSyncError.hasCode(state.failure, 'syncLeaseLost')
-    ) {
-      throw error;
+    // A refused heartbeat is the reason, also when the main flow was waiting to
+    // repeat a call and still holds that older error.
+    const cause = state.failed ? state.failure : error;
+    if (PosSyncError.hasCode(cause, 'syncLeaseLost')) {
+      throw cause;
     }
-    const failure = classifySyncError(error);
+    const failure = classifySyncError(cause);
     try {
       await repeatUnknown(
         () =>

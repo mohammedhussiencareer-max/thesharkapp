@@ -576,9 +576,13 @@ describe('runPeriodSync, changes in the POS', () => {
       );
     }
     addShift(h.world, 's-far', T0 - 60 * DAY_MS, T0 - 60 * DAY_MS + HOUR_MS);
+    // The mirror does not know this one, so the page order of the second read
+    // matters, too.
+    addOrder(h.world, 'o-far', 's-far', T0 - 60 * DAY_MS + HOUR_MS / 2);
     const first = await run(h);
     expect(first.complete).toBe(true);
     expect(h.server.orders.get('o-d2')?.missing).toBe(false);
+    expect(h.server.orders.has('o-far')).toBe(false);
 
     // o-d2 is in an open shift; it moves to the far shift and to a time
     // before from.
@@ -598,6 +602,7 @@ describe('runPeriodSync, changes in the POS', () => {
     expect(stored?.data.shift_id).toBe('s-far');
     expect(Date.parse(stored?.data.ordered_at ?? '')).toBe(T0 - 59 * DAY_MS);
     expect(h.server.shifts.has('s-far')).toBe(true);
+    expect(h.server.orders.has('o-far')).toBe(true);
     expect(second.confirmedMissing).toBe(0);
     expect(mirrorFrom(h, second)).toBeNull();
     expect(h.violations).toEqual([]);

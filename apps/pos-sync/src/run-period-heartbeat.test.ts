@@ -123,6 +123,67 @@ describe('heartbeat of runPeriodSync', () => {
     expect(s.heartbeats).toHaveLength(4);
   });
 
+  it('reports the refused beat, not the older error of a call that waits to be repeated', async () => {
+    const s = setup();
+    const real = s.server.db();
+    const finish = vi.fn<PeriodDb['finishPeriod']>((...args) =>
+      real.finishPeriod(...args),
+    );
+    const running = runPeriodSync({
+      full: false,
+      firestore: createFakePos(world()).firestore,
+      db: wrapped(s, {
+        heartbeat: async () => {
+          throw new PosSyncError('syncLeaseLost');
+        },
+        ingestPage: async () => {
+          throw new SupabaseRpcError('network');
+        },
+        finishPeriod: finish,
+      }),
+      sleep: later,
+      retryWaitsMs: [2 * HEARTBEAT_INTERVAL_MS],
+    });
+    const outcome = running.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(3 * HEARTBEAT_INTERVAL_MS);
+    expect(PosSyncError.hasCode(await outcome, 'syncLeaseLost')).toBe(true);
+    expect(finish).not.toHaveBeenCalled();
+  });
+
+  it('does not finish a run when the last beat is refused', async () => {
+    const s = setup();
+    const inner = s.server.db();
+    const finish = vi.fn<PeriodDb['finishPeriod']>((...args) =>
+      inner.finishPeriod(...args),
+    );
+    let refuse: () => void = () => undefined;
+    let release: () => void = () => undefined;
+    const running = s.start(
+      wrapped(s, {
+        heartbeat: () =>
+          new Promise((_, reject) => {
+            refuse = () => {
+              reject(new PosSyncError('syncLeaseLost'));
+            };
+          }),
+        applyScope: (runId, confirmed, shifts) =>
+          new Promise((resolve, reject) => {
+            release = () => {
+              inner.applyScope(runId, confirmed, shifts).then(resolve, reject);
+            };
+          }),
+        finishPeriod: finish,
+      }),
+    );
+    const outcome = running.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    refuse();
+    expect(PosSyncError.hasCode(await outcome, 'syncLeaseLost')).toBe(true);
+    expect(finish).not.toHaveBeenCalled();
+  });
+
   it('does not start a beat while the last one is still waiting', async () => {
     const s = setup();
     let answer: () => void = () => undefined;

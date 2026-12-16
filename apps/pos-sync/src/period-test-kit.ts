@@ -879,6 +879,9 @@ export function differenceFromPos(
     }
   }
   for (const stored of server.orders.values()) {
+    if (stored.missing && world.orders.has(stored.data.id)) {
+      return 'an order that the POS still has is marked as missing';
+    }
     if (stored.missing || Date.parse(stored.data.ordered_at) < fromMs) {
       continue;
     }
