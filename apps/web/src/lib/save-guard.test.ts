@@ -119,6 +119,13 @@ describe('save guard', () => {
     expect(readSaveGuard()).toEqual({ kind: 'empty' });
   });
 
+  it('still remembers a lost first send after a later payload refusal', async () => {
+    await send(lost).catch(() => undefined);
+    await send(refused('22023'));
+    await send(refused('42501'));
+    expect(readSaveGuard().kind).toBe('pending');
+  });
+
   it('keeps an unproved id unknown when its record is gone and cannot be stored again', async () => {
     await send(lost).catch(() => undefined);
     window.localStorage.removeItem(saveGuardKey);

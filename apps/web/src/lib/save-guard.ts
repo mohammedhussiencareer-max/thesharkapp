@@ -251,8 +251,8 @@ export async function guardSave<R extends { error: unknown }>(
     if (result.error === null || result.error === undefined) {
       clear(requestId);
     } else if (provesNothingStored(result.error, sentBefore)) {
-      // No send of this id stored anything, so the next one is a first send.
-      sentThisLoad.delete(requestId);
+      // Its only send stored nothing, so the next one is a first send.
+      if (!sentBefore) sentThisLoad.delete(requestId);
       clear(requestId);
     }
     return result;
