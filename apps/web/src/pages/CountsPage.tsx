@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { CountForm } from '@/counts/CountForm';
+import { SaveGuardError } from '@/lib/save-guard';
 import { CountList } from '@/counts/CountList';
 import { PendingCounts } from '@/counts/PendingCounts';
 import {
@@ -184,6 +185,14 @@ export function CountsPage({
 
   function holdUnknown(draft: CountDraft, error: unknown): void {
     setServerError(reportedCountError(error));
+    // The guard stopped this send, so nothing changed for a held count.
+    if (
+      error instanceof SaveGuardError &&
+      (pending?.requestId === draft.requestId ||
+        waiting?.requestId === draft.requestId)
+    ) {
+      return;
+    }
     // A pin stays until this exact payload succeeds or the same replay
     // is refused by a rule the payload itself breaks. A permission or
     // contention error can fire before the server's request_id replay,
@@ -284,6 +293,8 @@ export function CountsPage({
         // The form is hidden when nothing is active, so a card refusal
         // has to render beside the pending list.
         setCardError(reportedCountError(error));
+        // The guard stopped this send, so the card and the form stay as they are.
+        if (error instanceof SaveGuardError) return;
         // A definite refusal of this card ends its wait, even with no local
         // draft for it (after a reload). An unknown outcome keeps the notice.
         if (requestId && !isUnknownOutcome(error)) {

@@ -3,7 +3,14 @@ import { formatStoredFactor } from '@/items/format';
 import { kindLabels, unitLabels } from '@/items/labels';
 import type { StockKind } from '@/items/types';
 import { formatMoneyText } from '@/purchases/decimal';
-import type { PurchaseDraft, StockChoice, UnitOption } from '@/purchases/types';
+import { unusualPurchase } from '@/lib/unusual';
+import { useUnusualCheck } from '@/lib/useUnusualCheck';
+import type {
+  Purchase,
+  PurchaseDraft,
+  StockChoice,
+  UnitOption,
+} from '@/purchases/types';
 import { useResolvedUnits } from '@/purchases/units-at';
 
 type ReviewedPurchase = Omit<PurchaseDraft, 'requestId'>;
@@ -49,6 +56,7 @@ export function PurchaseForm({
   onSubmit,
   resolveUnits,
   reloadKey = 0,
+  history = [],
 }: {
   items: readonly StockChoice[];
   locked: boolean;
@@ -63,6 +71,8 @@ export function PurchaseForm({
   ) => Promise<Record<string, UnitOption[]>>;
   /** Bumped after a rejected factor so the same instant is fetched again. */
   reloadKey?: number;
+  /** Earlier purchases, newest first, for the unusual price and quantity warning. */
+  history?: readonly Purchase[];
 }) {
   const keyRef = useRef(1);
   // One id for this draft. A failed save retries it; a new form gets a new one.
@@ -90,6 +100,7 @@ export function PurchaseForm({
     retry: retryUnits,
   } = useResolvedUnits(items, values.purchasedAt, resolveUnits, reloadKey);
   const disabled = locked || submitting;
+  const unusual = useUnusualCheck(disabled);
   const unavailableUnit = (line: PurchaseLineValues): boolean => {
     if (!unitsReady || !line.itemId || !line.unit) return false;
     const item = resolvedItems.find(
@@ -139,6 +150,13 @@ export function PurchaseForm({
     edit({ lines: values.lines.filter((line) => line.key !== key) });
   }
 
+  function allowDraft(lines: PurchaseDraft['lines']): boolean {
+    return unusual.allow(
+      unusualPurchase(lines, history),
+      JSON.stringify(lines),
+    );
+  }
+
   function onSubmitForm(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (disabled || !unitsReady) return;
@@ -159,8 +177,11 @@ export function PurchaseForm({
         return;
       }
       setDraft(result.draft);
+      // Shows the warning beside the numbers being reviewed.
+      allowDraft(result.draft.lines);
       return;
     }
+    if (!allowDraft(draft.lines)) return;
     onSubmit({ ...draft, requestId });
   }
 
@@ -209,6 +230,7 @@ export function PurchaseForm({
               </li>
             ))}
           </ul>
+          {unusual.box}
           <div className="flex flex-wrap gap-2">
             <button
               className={secondaryButton}

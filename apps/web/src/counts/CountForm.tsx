@@ -10,6 +10,8 @@ import type { CountDraft, CountItem, CountValues } from '@/counts/types';
 import { unitLabels } from '@/items/labels';
 import type { BaseUnit } from '@/items/types';
 import { primaryButton } from '@/lib/page-style';
+import { unusualCount } from '@/lib/unusual';
+import { useUnusualCheck } from '@/lib/useUnusualCheck';
 import { formatMoneyText } from '@/purchases/decimal';
 import { formatCairoDateTime, nowCairoDateTimeLocal } from '@/purchases/time';
 
@@ -116,6 +118,7 @@ export function CountForm({
   const [showErrors, setShowErrors] = useState(false);
   const disabled = locked || submitting;
   const pinned = pending ?? waiting;
+  const unusual = useUnusualCheck(disabled);
   const assessment = pinned ? null : assessCount(values, items);
   const preview = assessment?.preview ?? null;
   const submitted = showErrors && assessment ? assessment.errors : null;
@@ -190,6 +193,8 @@ export function CountForm({
       setShowErrors(true);
       return;
     }
+    if (!unusual.allow(unusualCount(result.preview?.lines ?? [], items)))
+      return;
     onSubmit({ ...result.draft, requestId });
   }
 
@@ -284,6 +289,7 @@ export function CountForm({
           <p>{`زيادة ${formatMoneyText(preview.surplusValue)}`}</p>
         </section>
       ) : null}
+      {pinned ? null : unusual.box}
       <button className={primaryButton} type="submit" disabled={disabled}>
         {waiting && !pending ? 'سجّل الجرد' : 'حفظ'}
       </button>

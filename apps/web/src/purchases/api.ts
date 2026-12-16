@@ -125,7 +125,7 @@ export async function listStockChoices(): Promise<StockChoice[]> {
       appDb()
         .from('stock_items')
         .select(
-          'id, name, kind, base_unit, parent_item_id, active, item_balances(item_id)',
+          'id, name, kind, base_unit, parent_item_id, active, item_balances(item_id, on_hand_qty_text:on_hand_qty::text)',
         )
         .order('id', { ascending: true })
         .range(from, to),
@@ -142,6 +142,7 @@ export async function listStockChoices(): Promise<StockChoice[]> {
     if (!isStockKind(row.kind) || !isBaseUnit(row.base_unit)) {
       throw new Error(genericPurchaseError);
     }
+    const balance = record(row.item_balances);
     return {
       id: row.id,
       name: row.name,
@@ -149,7 +150,11 @@ export async function listStockChoices(): Promise<StockChoice[]> {
       baseUnit: row.base_unit,
       parentItemId: row.parent_item_id,
       active: row.active,
-      hasMovements: record(row.item_balances) !== null,
+      hasMovements: balance !== null,
+      onHandQty:
+        typeof balance?.on_hand_qty_text === 'string'
+          ? balance.on_hand_qty_text
+          : undefined,
       conversions: [],
     };
   });

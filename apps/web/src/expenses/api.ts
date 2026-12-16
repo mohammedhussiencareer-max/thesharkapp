@@ -285,6 +285,31 @@ export async function loadExpenseMonth(
   };
 }
 
+/**
+ * Recent amounts per category, newest first. Only the warning reads them. The
+ * limit spans several months, so a monthly category such as rent is included.
+ */
+export async function listRecentExpenseAmounts(): Promise<
+  Record<string, string[]>
+> {
+  const { data, error } = await appDb()
+    .from('expense_lines')
+    .select('category_id, amount_text:amount::text')
+    .is('void_id', null)
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(1000);
+  throwIfError(error);
+  const amounts: Record<string, string[]> = {};
+  for (const value of data ?? []) {
+    const row = asRecord(value);
+    (amounts[requiredString(row.category_id)] ??= []).push(
+      exactDecimal(row.amount_text, genericCatalogError),
+    );
+  }
+  return amounts;
+}
+
 export async function addExpenseEntry(draft: ExpenseDraft): Promise<void> {
   const args: EntryArgs = {
     p_category_id: draft.categoryId,
