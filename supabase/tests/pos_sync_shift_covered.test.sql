@@ -233,8 +233,8 @@ select
 select
   is (
     pg_temp.covered ('day'),
-    'false -',
-    'a shift that a stopped run wrote again waits for the next complete run'
+    'true 10 12:00:10',
+    'a closed shift that was read once stays covered when a stopped run writes it again'
   );
 
 select
@@ -429,13 +429,107 @@ select
     'a missing shift whose only order is missing too is let go'
   );
 
--- 40 days later the shifts of day 10 are outside the period. A run touches one
--- of them and stops. The next run must read that one again. "gone" is still
--- open in the mirror, so every run reports it as missing.
+-- An open shift. A stopped run brings its close, maybe without its orders. The
+-- next run must read it again, also 40 days later when it is outside the
+-- period. "gone" is still open in the mirror, so every run reports it.
 select
   ok (
     pg_temp.run (
-      '2040-07-20T12:00:00Z',
+      '2040-06-10T20:00:00Z',
+      (
+        select
+          shifts
+        from
+          t_all
+      ) || jsonb_build_array(
+        pg_temp.sh ('night', '2040-06-10T19:30:00Z', null, true)
+      ),
+      (
+        select
+          orders
+        from
+          t_all
+      ),
+      p_missing_shifts => array['gone']
+    ),
+    'a run reads an open shift'
+  );
+
+select
+  is (
+    pg_temp.covered ('night') || ', ' || pg_temp.covered ('gone'),
+    'true 10 20:00:10, true 10 20:00:10',
+    'an open shift that was read, and a deleted one without money, are covered'
+  );
+
+select
+  ok (
+    not pg_temp.run (
+      '2040-06-10T23:00:00Z',
+      jsonb_build_array(
+        pg_temp.sh (
+          'night',
+          '2040-06-10T19:30:00Z',
+          '2040-06-10T22:00:00Z',
+          false
+        ),
+        pg_temp.sh (
+          'empty',
+          '2040-06-10T22:30:00Z',
+          '2040-06-10T22:31:00Z',
+          false
+        ),
+        pg_temp.sh (
+          'day',
+          '2040-06-10T08:00:00Z',
+          '2040-06-10T09:00:00Z',
+          false
+        )
+      ),
+      '[]'::jsonb,
+      false
+    ),
+    'a run brings the close of it and stops'
+  );
+
+select
+  is (
+    pg_temp.covered ('night'),
+    'false -',
+    'the shift is not covered before a complete run read its close'
+  );
+
+select
+  pg_temp.pin ('2040-07-20T14:00:00Z');
+
+select
+  is (
+    app.start_pos_sync_period ('5c000000-0000-4000-8000-000000000001') -> 'open_shift_ids',
+    '["empty", "gone", "night"]'::jsonb,
+    'the next run is told to read both again, and not the shift that was settled'
+  );
+
+-- All shifts of day 10 are in the period of the first run after the pause.
+create temp table t_night as
+select
+  (
+    select
+      shifts
+    from
+      t_all
+  ) || jsonb_build_array(
+    pg_temp.sh (
+      'night',
+      '2040-06-10T19:30:00Z',
+      '2040-06-10T22:00:00Z',
+      false
+    )
+  ) as shifts;
+
+select
+  ok (
+    not pg_temp.run (
+      '2040-07-20T15:00:00Z',
       (
         select
           shifts
@@ -448,73 +542,115 @@ select
         from
           t_all
       ),
-      p_missing_shifts => array['gone']
+      p_missing_shifts => array['gone', 'empty']
     ),
-    'a run after a long pause is complete'
-  );
-
-select
-  ok (
-    not pg_temp.run (
-      '2040-07-20T13:00:00Z',
-      jsonb_build_array(
-        pg_temp.sh (
-          'day',
-          '2040-06-10T08:00:00Z',
-          '2040-06-10T09:00:00Z',
-          false
-        )
-      ),
-      '[]'::jsonb,
-      false
-    ),
-    'a run touches an old shift and stops'
-  );
-
-select
-  pg_temp.pin ('2040-07-20T14:00:00Z');
-
-select
-  is (
-    app.start_pos_sync_period ('5c000000-0000-4000-8000-000000000001') -> 'open_shift_ids',
-    '["day", "gone"]'::jsonb,
-    'the next run is told to read that shift again'
-  );
-
-select
-  ok (
-    not pg_temp.run (
-      '2040-07-20T15:00:00Z',
-      '[]'::jsonb,
-      '[]'::jsonb,
-      p_missing_shifts => array['gone']
-    ),
-    'without it there is no mark'
+    'without the shift there is no mark'
   );
 
 select
   ok (
     pg_temp.run (
       '2040-07-20T16:00:00Z',
-      jsonb_build_array(
-        pg_temp.sh (
-          'day',
-          '2040-06-10T08:00:00Z',
-          '2040-06-10T09:00:00Z',
-          false
-        )
+      (
+        select
+          shifts
+        from
+          t_night
       ),
-      '[]'::jsonb,
-      p_missing_shifts => array['gone']
+      (
+        select
+          orders
+        from
+          t_all
+      ),
+      p_missing_shifts => array['gone', 'empty']
     ),
     'with it the run is complete'
   );
 
 select
   is (
-    pg_temp.covered ('day') || ', ' || pg_temp.covered ('late'),
-    'true 20 16:00:10, true 20 16:00:10',
-    'old shifts stay covered and fresh'
+    (
+      select
+        string_agg(
+          id || ' ' || pg_temp.covered (id),
+          ', '
+          order by
+            id
+        )
+      from
+        unnest(array['day', 'empty', 'late', 'night']) as t (id)
+    ),
+    'day true 20 16:00:10, empty true 20 16:00:10, late true 20 16:00:10, night true 20 16:00:10',
+    'every shift is covered, the deleted empty one too, and the old ones stay fresh'
+  );
+
+select
+  pg_temp.pin ('2040-07-20T17:00:00Z');
+
+select
+  is (
+    app.start_pos_sync_period ('5c000000-0000-4000-8000-000000000002') -> 'open_shift_ids',
+    '["gone"]'::jsonb,
+    'nothing but the open shift is left to read by id'
+  );
+
+-- A full check that stops takes nothing away.
+select
+  ok (
+    not pg_temp.run (
+      '2040-07-20T18:00:00Z',
+      (
+        select
+          shifts
+        from
+          t_night
+      ),
+      '[]'::jsonb,
+      false
+    ),
+    'a run writes every shift again and stops'
+  );
+
+select
+  is (
+    (
+      select
+        string_agg(distinct pg_temp.covered (id), ', ')
+      from
+        unnest(array['day', 'late', 'night', 'ahead']) as t (id)
+    ),
+    'true 20 16:00:10',
+    'the settled shifts stay covered'
+  );
+
+-- A shift that was deleted comes back with money: it counts as deleted no more.
+select
+  ok (
+    not pg_temp.run (
+      '2040-07-20T19:00:00Z',
+      jsonb_build_array(
+        pg_temp.sh (
+          'empty',
+          '2040-06-10T22:30:00Z',
+          '2040-06-10T22:31:00Z',
+          false,
+          jsonb_build_array(
+            pg_temp.tx ('tx-back', 'o-day', 5, '2040-06-10T22:30:30Z')
+          )
+        )
+      ),
+      '[]'::jsonb,
+      false
+    ),
+    'a stopped run brings the deleted shift back with a transaction'
+  );
+
+select
+  is (
+    pg_temp.covered ('empty'),
+    'false -',
+    'it is not covered until a complete run reads it'
   );
 
 -- The marks are append-only.

@@ -180,12 +180,13 @@ select
       where
         cls.oid in (
           'app.pos_sync_complete_runs'::regclass,
+          'app.pos_sync_settled_shifts'::regclass,
           'app.pos_sync_clock'::regclass
         )
         and cls.relrowsecurity
     ),
-    2::bigint,
-    'both new tables have row level security'
+    3::bigint,
+    'the new tables have row level security'
   );
 
 select
@@ -198,11 +199,12 @@ select
       where
         pol.polrelid in (
           'app.pos_sync_complete_runs'::regclass,
+          'app.pos_sync_settled_shifts'::regclass,
           'app.pos_sync_clock'::regclass
         )
     ),
     0::bigint,
-    'no policy opens either new table'
+    'no policy opens a new table'
   );
 
 select
@@ -220,6 +222,7 @@ select
         (
           values
             ('app.pos_sync_complete_runs'),
+            ('app.pos_sync_settled_shifts'),
             ('app.pos_sync_clock')
         ) as t (tbl)
       where
@@ -250,7 +253,9 @@ select
             ('app.pos_sync_now()'),
             ('app.pos_sync_history_start()'),
             ('app.pos_sync_open_shift_ids()'),
-            ('app.pos_sync_unsure_shift_ids()'),
+            ('app.pos_sync_unsettled_shift_ids()'),
+            ('app.pos_sync_shift_is_empty(text)'),
+            ('app.pos_sync_shift_is_settled(text)'),
             ('app.pos_sync_pick_from(boolean,timestamptz)'),
             ('app.pos_sync_start_reply(bigint)'),
             ('app.pos_sync_lock_run(bigint,boolean)'),

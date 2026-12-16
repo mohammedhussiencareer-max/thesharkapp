@@ -1121,6 +1121,20 @@ isOneToOne: false
                   Relationships: [
                     
                   ]
+                },"pos_sync_settled_shifts": {
+                  Row: {
+                    "deleted_in_pos": boolean,"run_id": number,"shift_id": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "deleted_in_pos": boolean,"run_id": number,"shift_id": string
+                  }
+                  Update: {
+                    "deleted_in_pos"?: boolean,"run_id"?: number,"shift_id"?: string
+                  }
+                  Relationships: [
+                    
+                  ]
                 },"provisional_deficits": {
                   Row: {
                     "item_id": string,"movement_id": number,"provisional_unit_cost": number,"qty_uncovered": number,"value_uncovered": number
@@ -2598,6 +2612,12 @@ isOneToOne: true
               "covered": boolean,"fresh_since": string
             }[]
                            },
+"pos_sync_shift_is_empty":
+{ Args: { "p_shift_id": string }; Returns: boolean
+                           },
+"pos_sync_shift_is_settled":
+{ Args: { "p_shift_id": string }; Returns: boolean
+                           },
 "pos_sync_shifts_ok":
 { Args: { "p_run_id": number }; Returns: boolean
                            },
@@ -2615,7 +2635,7 @@ isOneToOne: true
 "pos_sync_unknown_orders":
 { Args: { "p_ids": (string)[],"p_run_id": number }; Returns: (string)[]
                            },
-"pos_sync_unsure_shift_ids":
+"pos_sync_unsettled_shift_ids":
 { Args: Record<PropertyKey, never>; Returns: (string)[]
                            },
 "pos_text_id":
