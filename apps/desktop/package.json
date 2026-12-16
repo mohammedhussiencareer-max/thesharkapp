@@ -4,7 +4,10 @@
   "scripts": {
     "dev": "tauri dev",
     "installer": "tauri build",
-    "check": "cargo fmt --check --manifest-path src-tauri/Cargo.toml && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/Cargo.toml"
+    "prepare:dev": "node scripts/prepare-sidecar.mjs dev",
+    "prepare:release": "node scripts/prepare-sidecar.mjs release",
+    "test": "node --test scripts/*.test.mjs",
+    "check": "pnpm run prepare:dev && cargo fmt --check --manifest-path src-tauri/Cargo.toml && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/Cargo.toml"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.12.2"

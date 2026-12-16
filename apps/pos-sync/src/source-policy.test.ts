@@ -34,7 +34,8 @@ describe('source policy', () => {
     const childProcess = sources
       .filter((source) => source.text.includes('node:child_process'))
       .map((source) => source.name);
-    expect(childProcess).toEqual(['access-token.ts']);
+    // desktop-gcloud.ts only asks where gcloud is (execFile, no shell).
+    expect(childProcess).toEqual(['access-token.ts', 'desktop-gcloud.ts']);
     const accessToken = sources.find(
       (source) => source.name === 'access-token.ts',
     );

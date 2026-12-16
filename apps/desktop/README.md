@@ -41,3 +41,33 @@ Release `style-src` is `'self'` only. Tailwind is compiled into a stylesheet fil
 Devtools are available in debug builds. Release builds do not enable the `devtools` crate feature, so the inspector stays off.
 
 Reloading the window on `/login` or `/` works with the web app's `BrowserRouter`. Tauri's asset protocol serves `index.html` when the path is not a file, and the address stays on that path.
+
+## Sales update (the update button)
+
+The sales and counts pages have a button that reads the POS sales on this PC and saves them to Supabase. The button works only inside this desktop app. In a browser the pages show a sentence and the last update time.
+
+How it works:
+
+1. The web page asks the owner's session for a token (it refreshes the session first when under ten minutes remain) and calls the Rust command `start_sync` with a mode (`period` or `period-full`, an enum) plus the publishable key and the token.
+2. Rust starts the bundled Node program (`node.exe` next to the app, installed as the Tauri `externalBin` `binaries/node`) on the bundled file `pos-sync/pos-sync.mjs` (a Tauri resource). It uses no shell and no console window. The two credentials go to the program on one JSON line on stdin, not as arguments or environment variables. Rust keeps stdin open. If the app closes, stdin closes and the program stops.
+3. The program reads the POS Firestore read-only with the `gcloud` login of this PC, and writes to Supabase as the signed-in owner. It does not run accounting; the web page starts accounting after a good result.
+4. The program prints one JSON object per line: `progress`, `result` or `error` (a code from a fixed list). Rust forwards only these known events to the page as the `pos-sync-event` event. stderr is ignored. Only one program runs at a time. A program that ends with no result or error shows as an error.
+
+What the PC needs: `gcloud` on the PATH, signed in with an account that can read the POS Firestore. The installer does not include `gcloud`.
+
+Permissions: `capabilities/default.json` gives the window only `allow-start-sync`, `allow-sync-status`, event listen and unlisten. The CSP is unchanged: Tauri's IPC needs no `connect-src` entry.
+
+The Supabase address is fixed into the program at build time: the hosted project for the release build, `http://127.0.0.1:55421` for dev. The program refuses a service-role or secret key.
+
+### Build pieces
+
+`pnpm --filter desktop prepare:dev` and `prepare:release` (run by `tauri dev` and `tauri build`) check that the Node major version matches the repo (`engines.node`), build the program with Vite (`pnpm --filter pos-sync build:desktop`), and copy this PC's `node.exe` to `src-tauri/binaries/node-<target triple>.exe`. That folder is ignored by git.
+
+### Try it in dev
+
+```bash
+pnpm db:reset            # local Supabase, then sign in as a local owner
+pnpm desktop:dev
+```
+
+The dev build talks to the local API. It still reads the real POS with your `gcloud` login, so use the fake POS build below for a harmless trial. To use another local port, build with `POS_SYNC_DEV_ORIGIN=http://127.0.0.1:<port>` (only a loopback address is accepted, and only in dev and e2e builds). See `apps/pos-sync/README.md` for the fake-POS e2e build; it is never part of the release bundle (a test proves that).

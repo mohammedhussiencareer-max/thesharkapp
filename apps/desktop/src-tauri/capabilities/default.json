@@ -1,7 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default core permissions for the main window",
+  "description": "What the main window may call: the two sync commands and the event that carries their lines. Nothing else.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "allow-start-sync",
+    "allow-sync-status",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
 }

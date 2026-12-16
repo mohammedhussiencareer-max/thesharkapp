@@ -107,6 +107,10 @@ const DIAGNOSTICS = {
   invalidFirestoreValue: 'invalid Firestore value',
   unsupportedFirestoreValue: 'unsupported Firestore value',
   nonLocalSupabase: 'Refusing non-local Supabase URL',
+  foreignSupabaseOrigin: 'Refusing a Supabase origin that is not allowed',
+  credentialRefused: 'Refusing a key or token that is not allowed',
+  desktopInputInvalid: 'invalid desktop input',
+  gcloudMissing: 'gcloud is not installed',
   supabaseKeyRequired: 'Supabase service role key is required',
   rpcNetwork: 'Supabase RPC failed: network',
   rpcResponse: 'Supabase RPC failed: unexpected response',
@@ -351,6 +355,11 @@ export class PosSyncCombinedError extends Error {
 
   static is(error: unknown): error is PosSyncCombinedError {
     return isObject(error) && #primary in error;
+  }
+
+  // The failure of the run itself, not the one of the failed finish after it.
+  static primaryOf(error: PosSyncCombinedError): unknown {
+    return PosSyncCombinedError.is(error) ? error.#primary : undefined;
   }
 
   static describe(error: PosSyncCombinedError): string {

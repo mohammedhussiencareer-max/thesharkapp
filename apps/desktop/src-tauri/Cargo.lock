@@ -3261,6 +3261,8 @@ dependencies = [
 name = "the-shark"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
 ]
