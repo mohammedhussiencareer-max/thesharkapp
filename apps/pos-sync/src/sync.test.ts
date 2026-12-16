@@ -570,6 +570,9 @@ describe('runPosSync', () => {
           },
         };
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders(body) {
         const text = JSON.stringify(body);
         if (text.includes('"IN"')) {
