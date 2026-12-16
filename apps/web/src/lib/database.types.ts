@@ -1045,6 +1045,34 @@ isOneToOne: false
                   Relationships: [
                     
                   ]
+                },"pos_sync_clock": {
+                  Row: {
+                    "id": boolean,"pinned_at": string | null
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "id"?: boolean,"pinned_at"?: string | null
+                  }
+                  Update: {
+                    "id"?: boolean,"pinned_at"?: string | null
+                  }
+                  Relationships: [
+                    
+                  ]
+                },"pos_sync_complete_runs": {
+                  Row: {
+                    "based_on_run_id": number | null,"finished_at": string,"from_at": string,"history_start": string | null,"run_id": number,"started_at": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "based_on_run_id"?: number | null,"finished_at": string,"from_at": string,"history_start"?: string | null,"run_id": number,"started_at": string
+                  }
+                  Update: {
+                    "based_on_run_id"?: number | null,"finished_at"?: string,"from_at"?: string,"history_start"?: string | null,"run_id"?: number,"started_at"?: string
+                  }
+                  Relationships: [
+                    
+                  ]
                 },"pos_sync_coverage": {
                   Row: {
                     "finished_at": string,"legacy_direct": boolean,"orders_scope_applied": boolean,"presented_shift_ids": (string)[],"run_id": number,"scope_from": string | null,"scope_kind": string | null,"scope_shift_ids": (string)[],"started_at": string,"transactions_covered": boolean
@@ -1081,14 +1109,28 @@ isOneToOne: false
                   ]
                 },"pos_sync_runs": {
                   Row: {
-                    "counts": Json | null,"error": string | null,"finished_at": string | null,"id": number,"mode": string,"presented_shift_ids": (string)[],"scope_applied": boolean,"scope_from": string | null,"scope_kind": string | null,"scope_shift_ids": (string)[],"started_at": string,"status": string
+                    "client_start_id": string | null,"counts": Json | null,"error": string | null,"expected_from": string | null,"finished_at": string | null,"id": number,"lease_until": string | null,"mode": string,"presented_shift_ids": (string)[],"scan_end": string | null,"scope_applied": boolean,"scope_confirmed_missing": (string)[] | null,"scope_from": string | null,"scope_kind": string | null,"scope_missing_shifts": (string)[] | null,"scope_result": Json | null,"scope_shift_ids": (string)[],"started_at": string,"status": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "counts"?: Json | null,"error"?: string | null,"finished_at"?: string | null,"id"?: never,"mode": string,"presented_shift_ids"?: (string)[],"scope_applied"?: boolean,"scope_from"?: string | null,"scope_kind"?: string | null,"scope_shift_ids"?: (string)[],"started_at"?: string,"status"?: string
+                    "client_start_id"?: string | null,"counts"?: Json | null,"error"?: string | null,"expected_from"?: string | null,"finished_at"?: string | null,"id"?: never,"lease_until"?: string | null,"mode": string,"presented_shift_ids"?: (string)[],"scan_end"?: string | null,"scope_applied"?: boolean,"scope_confirmed_missing"?: (string)[] | null,"scope_from"?: string | null,"scope_kind"?: string | null,"scope_missing_shifts"?: (string)[] | null,"scope_result"?: Json | null,"scope_shift_ids"?: (string)[],"started_at"?: string,"status"?: string
                   }
                   Update: {
-                    "counts"?: Json | null,"error"?: string | null,"finished_at"?: string | null,"id"?: never,"mode"?: string,"presented_shift_ids"?: (string)[],"scope_applied"?: boolean,"scope_from"?: string | null,"scope_kind"?: string | null,"scope_shift_ids"?: (string)[],"started_at"?: string,"status"?: string
+                    "client_start_id"?: string | null,"counts"?: Json | null,"error"?: string | null,"expected_from"?: string | null,"finished_at"?: string | null,"id"?: never,"lease_until"?: string | null,"mode"?: string,"presented_shift_ids"?: (string)[],"scan_end"?: string | null,"scope_applied"?: boolean,"scope_confirmed_missing"?: (string)[] | null,"scope_from"?: string | null,"scope_kind"?: string | null,"scope_missing_shifts"?: (string)[] | null,"scope_result"?: Json | null,"scope_shift_ids"?: (string)[],"started_at"?: string,"status"?: string
+                  }
+                  Relationships: [
+                    
+                  ]
+                },"pos_sync_settled_shifts": {
+                  Row: {
+                    "deleted_in_pos": boolean,"run_id": number,"shift_id": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "deleted_in_pos": boolean,"run_id": number,"shift_id": string
+                  }
+                  Update: {
+                    "deleted_in_pos"?: boolean,"run_id"?: number,"shift_id"?: string
                   }
                   Relationships: [
                     
@@ -2090,6 +2132,9 @@ isOneToOne: true
 "apply_outflow_movement":
 { Args: { "p_batch_id": string,"p_item_id": string,"p_movement_type": Database["app"]['Enums']["movement_type"],"p_note": string,"p_occurred_at": string,"p_out_qty": number,"p_override_total_cost"?: number,"p_shift_id": string,"p_source_id": string,"p_source_type": string }; Returns: undefined
                            },
+"apply_pos_sync_scope":
+{ Args: { "p_confirmed_missing": (string)[],"p_missing_shifts"?: (string)[],"p_run_id": number }; Returns: Json
+                           },
 "assert_count_barrier":
 { Args: { "p_item_ids": (string)[],"p_occurred_at": (string)[],"p_set": (string)[] }; Returns: undefined
                            },
@@ -2212,8 +2257,14 @@ isOneToOne: true
               "balanced": boolean,"days_total": number,"entries_total": number
             }[]
                            },
+"finish_pos_sync_period":
+{ Args: { "p_counts": Json,"p_error": string,"p_run_id": number,"p_status": string }; Returns: Json
+                           },
 "finish_pos_sync_run":
 { Args: { "p_counts": Json,"p_error": string,"p_run_id": number,"p_status": string }; Returns: undefined
+                           },
+"heartbeat_pos_sync_run":
+{ Args: { "p_run_id": number }; Returns: Json
                            },
 "import_array":
 { Args: { "p_key": string,"p_max": number,"p_node": Json }; Returns: Json
@@ -2250,6 +2301,9 @@ isOneToOne: true
                            },
 "ingest_pos_batch":
 { Args: { "p_orders": Json,"p_run_id": number,"p_scope": Json,"p_shifts": Json }; Returns: Json
+                           },
+"ingest_pos_sync_page":
+{ Args: { "p_orders": Json,"p_run_id": number,"p_shifts": Json }; Returns: Json
                            },
 "insert_import_costing_change":
 { Args: { "p_payload": Json,"p_reason": string,"p_request_id": string,"p_result": Json }; Returns: Json
@@ -2496,8 +2550,93 @@ isOneToOne: true
 "pos_size_key_normalize":
 { Args: { "p_key": Json }; Returns: Json
                            },
+"pos_sync_disappeared":
+{ Args: { "p_run_id": number }; Returns: (string)[]
+                           },
+"pos_sync_disappeared_orders":
+{ Args: { "p_run_id": number }; Returns: (string)[]
+                           },
+"pos_sync_history_start":
+{ Args: Record<PropertyKey, never>; Returns: string
+                           },
+"pos_sync_lock_run":
+{ Args: { "p_must_run": boolean,"p_run_id": number }; Returns: {
+              "client_start_id": string | null,
+"counts": Json | null,
+"error": string | null,
+"expected_from": string | null,
+"finished_at": string | null,
+"id": number,
+"lease_until": string | null,
+"mode": string,
+"presented_shift_ids": (string)[],
+"scan_end": string | null,
+"scope_applied": boolean,
+"scope_confirmed_missing": (string)[] | null,
+"scope_from": string | null,
+"scope_kind": string | null,
+"scope_missing_shifts": (string)[] | null,
+"scope_result": Json | null,
+"scope_shift_ids": (string)[],
+"started_at": string,
+"status": string
+            }
+                          SetofOptions: {
+        from: "*"
+        to: "pos_sync_runs"
+        isOneToOne: true
+        isSetofReturn: false
+      } },
+"pos_sync_newest_complete_run":
+{ Args: { "p_started_after": string }; Returns: {
+              "finished_at": string,"from_at": string,"run_id": number,"started_at": string
+            }[]
+                           },
+"pos_sync_now":
+{ Args: Record<PropertyKey, never>; Returns: string
+                           },
+"pos_sync_open_shift_ids":
+{ Args: Record<PropertyKey, never>; Returns: (string)[]
+                           },
+"pos_sync_pick_from":
+{ Args: { "p_full": boolean,"p_now": string }; Returns: string
+                           },
 "pos_sync_scope_covers_count":
 { Args: { "p_applied": boolean,"p_counted_at": string,"p_from": string,"p_kind": string,"p_shift_ids": (string)[] }; Returns: boolean
+                           },
+"pos_sync_scope_ok":
+{ Args: { "p_run_id": number }; Returns: boolean
+                           },
+"pos_sync_shift_covered":
+{ Args: { "p_shift_id": string }; Returns: {
+              "covered": boolean,"fresh_since": string
+            }[]
+                           },
+"pos_sync_shift_is_empty":
+{ Args: { "p_shift_id": string }; Returns: boolean
+                           },
+"pos_sync_shift_is_settled":
+{ Args: { "p_shift_id": string }; Returns: boolean
+                           },
+"pos_sync_shifts_ok":
+{ Args: { "p_run_id": number }; Returns: boolean
+                           },
+"pos_sync_stands_on":
+{ Args: { "p_run_id": number }; Returns: {
+              "based_on_run_id": number,"ok": boolean
+            }[]
+                           },
+"pos_sync_start_reply":
+{ Args: { "p_run_id": number }; Returns: Json
+                           },
+"pos_sync_try_mark":
+{ Args: { "p_run_id": number }; Returns: boolean
+                           },
+"pos_sync_unknown_orders":
+{ Args: { "p_ids": (string)[],"p_run_id": number }; Returns: (string)[]
+                           },
+"pos_sync_unsettled_shift_ids":
+{ Args: Record<PropertyKey, never>; Returns: (string)[]
                            },
 "pos_text_id":
 { Args: { "p_value": string,"p_what": string }; Returns: string
@@ -2718,6 +2857,9 @@ isOneToOne: true
                            },
 "shift_page_order_coverage":
 { Args: { "p_opening": string,"p_shift_ids": (string)[] }; Returns: Json
+                           },
+"start_pos_sync_period":
+{ Args: { "p_client_start_id": string,"p_full"?: boolean }; Returns: Json
                            },
 "start_pos_sync_run":
 { Args: { "p_mode": string }; Returns: number
