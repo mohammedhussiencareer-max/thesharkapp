@@ -11,6 +11,7 @@ import { loadSalesHome } from '@/sales/api';
 import { runAccountingAfterUpdate } from '@/sync/accounting';
 import { loadLastSyncAt } from '@/sync/api';
 import { setSyncStoreForTests } from '@/sync/store';
+import { incompleteText } from '@/sync/labels';
 import { harness, resultEvent, settle, type Harness } from '@/sync/test-kit';
 
 vi.mock('@/sales/api', () => ({ loadSalesHome: vi.fn() }));
@@ -157,9 +158,7 @@ describe('the update on the pages', () => {
     await waitFor(() => {
       expect(vi.mocked(listCounts).mock.calls.length).toBeGreaterThanOrEqual(2);
     });
-    expect(
-      screen.getByText('التحديث اتحفظ بس مش كامل. التحديث الجاي هيحاول تاني.'),
-    ).toBeInTheDocument();
+    expect(screen.getByText(incompleteText)).toBeInTheDocument();
   });
 
   it('the counts page outside the desktop program has no button', async () => {

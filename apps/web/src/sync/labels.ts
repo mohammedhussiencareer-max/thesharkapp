@@ -31,7 +31,7 @@ export function progressText(progress: SyncProgress | null): string {
 
 export const completeText = 'المبيعات اتحدّثت.';
 export const incompleteText =
-  'التحديث اتحفظ بس مش كامل. التحديث الجاي هيحاول تاني.';
+  'التحديث اتحفظ بس مش كامل. التحديث الجاي هيحاول تاني. قبل تفعيل خصم المخزون ده طبيعي.';
 
 export function resultText(result: SyncResult): string {
   return result.complete ? completeText : incompleteText;
