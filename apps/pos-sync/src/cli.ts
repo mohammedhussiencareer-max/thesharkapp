@@ -5,9 +5,11 @@ import { createPosFirestore } from './firestore-read.ts';
 import { assertLocalSupabaseUrl } from './local-guard.ts';
 import { LOCAL_SUPABASE_URL, localServiceRoleKey } from './local-supabase.ts';
 import { createPosReader } from './read-pos.ts';
+import { runPeriodSync, type PeriodResult } from './run-period.ts';
 import { safeErrorMessage } from './safe-error.ts';
+import { createSupabaseDb } from './supabase-write.ts';
 import { runPosSync, type SyncResult } from './sync.ts';
-import type { SyncMode } from './types.ts';
+import type { PeriodMode, SyncMode } from './types.ts';
 
 export type CliDeps = {
   argv: readonly string[];
@@ -20,6 +22,13 @@ export type CliDeps = {
     token: string;
     log: (line: string) => void;
   }) => Promise<SyncResult>;
+  runPeriod: (input: {
+    full: boolean;
+    supabaseUrl: string;
+    serviceRoleKey: string;
+    token: string;
+    log: (line: string) => void;
+  }) => Promise<PeriodResult>;
   log: (line: string) => void;
   error: (line: string) => void;
 };
@@ -32,6 +41,17 @@ export async function main(deps: CliDeps): Promise<number> {
       deps.env.POS_SUPABASE_SERVICE_ROLE_KEY?.trim() || localServiceRoleKey;
     assertLocalSupabaseUrl(supabaseUrl);
     const token = await deps.loadToken();
+    if (isPeriodMode(mode)) {
+      const period = await deps.runPeriod({
+        full: mode === 'period-full',
+        supabaseUrl,
+        serviceRoleKey,
+        token,
+        log: deps.log,
+      });
+      deps.log(formatPeriodOk(period));
+      return 0;
+    }
     const result = await deps.runSync({
       mode,
       supabaseUrl,
@@ -47,9 +67,18 @@ export async function main(deps: CliDeps): Promise<number> {
   }
 }
 
+function isPeriodMode(mode: SyncMode | PeriodMode): mode is PeriodMode {
+  return mode === 'period' || mode === 'period-full';
+}
+
+function formatPeriodOk(result: PeriodResult): string {
+  const counts = result.counts;
+  return `pos sync ok mode=${result.mode} complete=${String(result.complete)} pages=${result.pages} read=${counts.read} inserted=${counts.inserted} updated=${counts.updated} unchanged=${counts.unchanged} stale=${counts.stale} missing=${counts.missing} shifts=${counts.shifts_upserted}`;
+}
+
 function formatOk(result: SyncResult): string {
   const counts = result.counts;
-  return `pos sync ok mode=${result.mode} shift_ids=${result.shiftIds.join(',')} read=${counts.read} inserted=${counts.inserted} updated=${counts.updated} unchanged=${counts.unchanged} stale=${counts.stale} missing=${counts.missing} shifts=${counts.shifts_upserted}`;
+  return `pos sync ok mode=${result.mode} shifts_read=${result.shiftIds.length} read=${counts.read} inserted=${counts.inserted} updated=${counts.updated} unchanged=${counts.unchanged} stale=${counts.stale} missing=${counts.missing} shifts=${counts.shifts_upserted}`;
 }
 
 function isDirectRun(): boolean {
@@ -70,6 +99,16 @@ if (isDirectRun()) {
     },
     error: (line) => {
       console.error(line);
+    },
+    runPeriod: async (input) => {
+      const db = createSupabaseDb(input.supabaseUrl, input.serviceRoleKey);
+      return runPeriodSync({
+        full: input.full,
+        firestore: createPosFirestore(input.token),
+        db,
+        accountingDb: db,
+        logger: input.log,
+      });
     },
     runSync: async (input) =>
       runPosSync({

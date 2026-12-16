@@ -26,7 +26,17 @@ const fieldClass = 'w-full rounded border border-neutral-300 px-3 py-2';
 const secondaryButton =
   'w-fit rounded border border-neutral-300 px-3 py-2 disabled:opacity-60';
 
-type Snapshot = { choices: StockChoice[]; purchases: Purchase[] };
+type Snapshot = {
+  choices: StockChoice[];
+  purchases: Purchase[];
+  /** Last list read without a date filter. Null when this read has none. */
+  history: Purchase[] | null;
+};
+
+/** A filtered read keeps the history that was read before it. */
+function withHistory(current: Snapshot | null, next: Snapshot): Snapshot {
+  return { ...next, history: next.history ?? current?.history ?? null };
+}
 
 export function PurchasesPage() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -49,7 +59,7 @@ export function PurchasesPage() {
   const editingLocked = saving || needsReload;
   const busy = editingLocked || loads > 0;
 
-  async function readSnapshot(): Promise<Snapshot | null> {
+  async function readSnapshot(afterSave = false): Promise<Snapshot | null> {
     const range = dateRangeError(filterRef.current.from, filterRef.current.to);
     if (range) {
       setFilterError(range);
@@ -73,14 +83,18 @@ export function PurchasesPage() {
     loadsRef.current += 1;
     setLoads(loadsRef.current);
     try {
-      const [choices, purchases] = await Promise.all([
+      const filtered = fromIso !== null || toExclusive !== null;
+      const [choices, unfiltered, purchases] = await Promise.all([
         listStockChoices(),
+        // Only the warning reads it, so a failed read keeps the older history.
+        filtered && afterSave ? listPurchases().catch(() => null) : null,
         listPurchases({
           from: fromIso ?? undefined,
           toExclusive: toExclusive ?? undefined,
         }),
       ]);
-      return seq === seqRef.current ? { choices, purchases } : null;
+      const history = filtered ? unfiltered : purchases;
+      return seq === seqRef.current ? { choices, purchases, history } : null;
     } catch (error) {
       if (seq !== seqRef.current) return null;
       throw error;
@@ -96,7 +110,7 @@ export function PurchasesPage() {
       try {
         const next = await readSnapshot();
         if (cancelled || !next) return;
-        setSnapshot(next);
+        setSnapshot((current) => withHistory(current, next));
         setLoadError(null);
         setNeedsReload(false);
       } catch (error) {
@@ -162,9 +176,9 @@ export function PurchasesPage() {
       setNeedsReload(true);
       setFormEpoch((value) => value + 1);
       setSuccess('اتسجلت المشتريات');
-      const next = await readSnapshot();
+      const next = await readSnapshot(true);
       if (next) {
-        setSnapshot(next);
+        setSnapshot((current) => withHistory(current, next));
         setLoadError(null);
         setNeedsReload(false);
       }
@@ -272,6 +286,7 @@ export function PurchasesPage() {
               onSubmit={(next) => void handleSubmit(next)}
               resolveUnits={listUnitsAt}
               reloadKey={unitsNonce}
+              history={snapshot.history ?? []}
             />
           )}
           <PurchaseList purchases={snapshot.purchases} />

@@ -104,6 +104,9 @@ describe('readPos', () => {
       async getShift() {
         throw new Error('get should not be called');
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders(body) {
         queries.push(body);
         return [orderDoc('order-test-1', 'shift-test-a')];
@@ -150,6 +153,9 @@ describe('readPos', () => {
       async getShift() {
         throw new Error('get should not be called');
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders() {
         return [];
       },
@@ -171,6 +177,9 @@ describe('readPos', () => {
       },
       async getShift() {
         throw new Error('get should not be called');
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders() {
         throw new Error('query should not be called');
@@ -195,6 +204,9 @@ describe('readPos', () => {
       async getShift() {
         throw new Error('get should not be called');
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders() {
         throw new Error('query should not be called');
       },
@@ -216,6 +228,9 @@ describe('readPos', () => {
       async getShift() {
         throw new Error('get should not be called');
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders() {
         throw new Error('query should not be called');
       },
@@ -235,6 +250,9 @@ describe('readPos', () => {
       },
       async getShift() {
         return null;
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders() {
         return Array.from({ length: RECENT_ORDER_LIMIT }, (_, index) => ({
@@ -258,6 +276,9 @@ describe('readPos', () => {
       },
       async getShift(id) {
         return id === 'shift-test-absent' ? null : shiftDoc(id);
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders(body) {
         const text = JSON.stringify(body);
@@ -285,6 +306,9 @@ describe('readPos', () => {
       async getShift() {
         return null;
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders(body) {
         const text = JSON.stringify(body);
         if ((text.match(/timestampValue/g) ?? []).length < 2) {
@@ -310,6 +334,15 @@ describe('readPos', () => {
       'shift-early',
       '2026-09-10T09:00:00Z',
     );
+    let mappedWindow = false;
+    const windowDocument = {
+      ...inside,
+      get name() {
+        if (mappedWindow)
+          throw new Error('raw window order read after mapping');
+        return inside.name;
+      },
+    };
     const queries: unknown[] = [];
     const firestore: PosFirestore = {
       async listShiftTransactions() {
@@ -319,12 +352,16 @@ describe('readPos', () => {
         throw new Error('list should not be called');
       },
       async getShift(id) {
+        mappedWindow = true;
         return shiftDoc(
           id,
           id === 'shift-early'
             ? '2026-09-10T08:01:00Z'
             : '2026-10-15T09:00:00Z',
         );
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders(body) {
         queries.push(body);
@@ -334,7 +371,7 @@ describe('readPos', () => {
         }
         if (timestampCount(body) < 2) return [];
         return [
-          inside,
+          windowDocument,
           orderDoc('order-later', 'shift-later', '2026-10-15T13:00:00Z'),
         ];
       },
@@ -365,6 +402,9 @@ describe('readPos', () => {
       },
       async getShift(id) {
         return shiftDoc(id, '2026-09-10T08:01:00Z');
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders(body) {
         queries.push(body);
@@ -399,6 +439,9 @@ describe('readPos', () => {
       },
       async getShift(id) {
         return shiftDoc(id, '2026-09-10T08:01:00Z');
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders(body) {
         if (inShiftIds(body) !== null) {
@@ -438,6 +481,9 @@ describe('readPos', () => {
       async getShift() {
         return null;
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders() {
         throw new Error('query should not be called');
       },
@@ -462,6 +508,9 @@ describe('readPos', () => {
       async getShift() {
         return null;
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders() {
         return [];
       },
@@ -484,6 +533,9 @@ describe('readPos', () => {
       },
       async getShift() {
         return null;
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders() {
         return [];
@@ -509,6 +561,9 @@ describe('collectTimestampRange', () => {
       },
       async getShift() {
         return null;
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders(body) {
         const text = JSON.stringify(body);
@@ -541,6 +596,9 @@ describe('collectTimestampRange', () => {
       },
       async getShift() {
         return null;
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders() {
         return Array.from({ length: RANGE_LIMIT }, (_, index) => ({
@@ -624,6 +682,9 @@ describe('shift transactions', () => {
       async getShift() {
         throw new Error('get should not be called');
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders() {
         return [];
       },
@@ -663,6 +724,9 @@ describe('shift transactions', () => {
       async getShift() {
         return null;
       },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
+      },
       async queryOrders() {
         return [];
       },
@@ -684,6 +748,9 @@ describe('shift transactions', () => {
       },
       async getShift() {
         return null;
+      },
+      async getOrder() {
+        throw new Error('getOrder should not be called');
       },
       async queryOrders() {
         queried = true;

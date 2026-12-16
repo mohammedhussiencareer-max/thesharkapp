@@ -17,6 +17,8 @@ import {
 import { monthEndIso } from '@/lib/cairo';
 import { formatEgpText } from '@/lib/money';
 import { primaryButton } from '@/lib/page-style';
+import { unusualExpense } from '@/lib/unusual';
+import { useUnusualCheck } from '@/lib/useUnusualCheck';
 
 type PinnedCategory = {
   requestId: string;
@@ -50,6 +52,7 @@ export function ExpenseForm({
   disabled,
   serverError,
   pending = null,
+  recentAmounts = {},
   onMonthChange,
   onSubmit,
 }: {
@@ -59,6 +62,8 @@ export function ExpenseForm({
   serverError: string | null;
   /** Set only after an unknown outcome. Null when the save was not sent or was refused. */
   pending?: ExpenseDraft | null;
+  /** Recent amounts per category, newest first, for the unusual amount warning. */
+  recentAmounts?: Readonly<Record<string, readonly string[]>>;
   onMonthChange: (month: string) => void;
   onSubmit: (draft: ExpenseDraft) => void;
 }) {
@@ -77,6 +82,7 @@ export function ExpenseForm({
     null,
   );
   const locked = pending !== null;
+  const unusual = useUnusualCheck(disabled || locked);
   const captured =
     pending && pinnedCategory?.requestId === pending.requestId
       ? pinnedCategory
@@ -130,6 +136,19 @@ export function ExpenseForm({
       return;
     }
     const draft = { ...result.draft, requestId };
+    const amount = draft.amount ?? (pay?.ok ? pay.value : null);
+    if (
+      amount !== null &&
+      !unusual.allow(
+        unusualExpense(
+          liveCategory?.name ?? '',
+          amount,
+          recentAmounts[draft.categoryId] ?? [],
+        ),
+      )
+    ) {
+      return;
+    }
     setPinnedCategory(categoryAtPin(draft, categories));
     onSubmit(draft);
   }
@@ -313,7 +332,7 @@ export function ExpenseForm({
         />
       </label>
       {errors.note ? <p role="alert">{errors.note}</p> : null}
-      {pending ? <p>{pendingResendMessage}</p> : null}
+      {pending ? <p>{pendingResendMessage}</p> : unusual.box}
       <button className={primaryButton} type="submit" disabled={disabled}>
         حفظ المصروف
       </button>

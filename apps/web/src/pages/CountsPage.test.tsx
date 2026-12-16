@@ -26,6 +26,7 @@ import {
   waitingForSyncMessage,
 } from '@/counts/errors';
 import type { CountItem, CountRecord, CountWriteResult } from '@/counts/types';
+import { saveBlockedMessage, SaveGuardError } from '@/lib/save-guard';
 import { CountsPage } from '@/pages/CountsPage';
 import { formatCairoDateTime } from '@/purchases/time';
 
@@ -676,6 +677,32 @@ describe('CountsPage', () => {
     );
   });
 
+  it.each([true, false])(
+    'keeps a waiting count waiting when the guard stops its resend (never sent: %s)',
+    async (neverSent) => {
+      vi.mocked(recordCount)
+        .mockResolvedValueOnce(waiting)
+        .mockRejectedValueOnce(
+          new SaveGuardError(saveBlockedMessage, neverSent),
+        )
+        .mockResolvedValueOnce(posted);
+      await renderPage();
+      fillShortage();
+      fireEvent.click(screen.getByRole('button', { name: 'حفظ' }));
+      const resend = await screen.findByRole('button', { name: 'سجّل الجرد' });
+      await waitFor(() => expect(resend).toBeEnabled());
+      fireEvent.click(resend);
+      expect(await screen.findByText(saveBlockedMessage)).toBeInTheDocument();
+      expect(screen.queryByText(pendingResendMessage)).not.toBeInTheDocument();
+      const again = screen.getByRole('button', { name: 'سجّل الجرد' });
+      await waitFor(() => expect(again).toBeEnabled());
+      fireEvent.click(again);
+      await waitFor(() => expect(recordCount).toHaveBeenCalledTimes(3));
+      const calls = vi.mocked(recordCount).mock.calls;
+      expect(calls[2]?.[0]).toEqual(calls[0]?.[0]);
+    },
+  );
+
   it('turns an unknown waiting resend back into the save pin', async () => {
     await renderPage();
     vi.mocked(recordCount).mockResolvedValueOnce(waiting);
@@ -1038,6 +1065,16 @@ describe('CountsPage', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'سجّل الجرد' }));
     expect(await screen.findByText(waitingForSyncMessage)).toBeInTheDocument();
+
+    vi.mocked(recordStoredCount).mockRejectedValueOnce(
+      new SaveGuardError(saveBlockedMessage, true),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'سجّل الجرد' })).toBeEnabled();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'سجّل الجرد' }));
+    expect(await screen.findByText(saveBlockedMessage)).toBeInTheDocument();
+    expect(screen.getByText(waitingForSyncMessage)).toBeInTheDocument();
 
     vi.mocked(recordStoredCount).mockRejectedValueOnce({
       code: '22023',

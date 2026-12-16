@@ -1,6 +1,7 @@
 import type { Json } from '@/lib/database.types';
 import { isBaseUnit } from '@/items/types';
 import { fetchAllPages, maxPages, pageSize, PageCapError } from '@/lib/paged';
+import { guardSave, readSaveGuard, SaveGuardError } from '@/lib/save-guard';
 import { supabase } from '@/lib/supabase';
 import {
   genericCountError,
@@ -10,6 +11,7 @@ import {
 } from '@/counts/errors';
 import type {
   CountDraft,
+  CountFrequency,
   CountItem,
   CountRecord,
   CountWriteResult,
@@ -58,6 +60,7 @@ async function writeRpc(
   try {
     result = await call();
   } catch (error) {
+    if (error instanceof SaveGuardError) throw error;
     throw new Error(retrySafeMessage, { cause: error });
   }
   if (!result.error) return result.data;
@@ -125,7 +128,7 @@ function byNameThenId(
   );
 }
 
-export async function listDailyItems(): Promise<CountItem[]> {
+async function listItems(frequency: CountFrequency): Promise<CountItem[]> {
   // Page by id, which never changes. Active and frequency are applied after
   // the read: a server filter would let a row change shift the next page.
   const all = await readPages(
@@ -139,10 +142,10 @@ export async function listDailyItems(): Promise<CountItem[]> {
         .range(from, to),
     (row) => row.id,
   );
-  const daily = all.filter(
-    (row) => row.active === true && row.count_frequency === 'daily',
+  const listed = all.filter(
+    (row) => row.active === true && row.count_frequency === frequency,
   );
-  return daily.sort(byNameThenId).map((row) => {
+  return listed.sort(byNameThenId).map((row) => {
     if (!isBaseUnit(row.base_unit)) throw new Error(genericCountError);
     const balance = balanceOf(row.item_balances);
     return {
@@ -154,6 +157,14 @@ export async function listDailyItems(): Promise<CountItem[]> {
       avgCost: balance.avgCost,
     };
   });
+}
+
+export function listDailyItems(): Promise<CountItem[]> {
+  return listItems('daily');
+}
+
+export function listWeeklyItems(): Promise<CountItem[]> {
+  return listItems('weekly');
 }
 
 function timeValue(value: string): number {
@@ -223,10 +234,10 @@ export async function listCounts(): Promise<CountRecord[]> {
   });
 }
 
-function countPayload(draft: CountDraft): Json {
+function countPayload(draft: CountDraft, frequency: CountFrequency): Json {
   return {
     request_id: draft.requestId,
-    frequency: 'daily',
+    frequency,
     counted_at: draft.countedAt,
     note: draft.note,
     lines: draft.lines.map((line) => ({
@@ -265,23 +276,53 @@ function parseCountWrite(data: unknown): CountWriteResult {
   throw new Error(retrySafeMessage);
 }
 
-export async function recordCount(
-  draft: CountDraft,
-): Promise<CountWriteResult> {
+function countRequestId(payload: Json): string {
+  const id =
+    payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      ? payload.request_id
+      : null;
+  if (typeof id !== 'string' || id === '') throw new Error(genericCountError);
+  return id;
+}
+
+async function sendCount(payload: Json): Promise<CountWriteResult> {
+  const requestId = countRequestId(payload);
+  const args = { p_count: payload };
   const data = await writeRpc(() =>
-    appDb().rpc('record_count', { p_count: countPayload(draft) }),
+    guardSave('record_count', requestId, args, () =>
+      appDb().rpc('record_count', args),
+    ),
   );
   return parseCountWrite(data);
 }
 
-/** Resend the stored payload unchanged, including exact counted_qty strings and the pinned unit. */
+export async function recordCount(
+  draft: CountDraft,
+): Promise<CountWriteResult> {
+  return sendCount(countPayload(draft, 'daily'));
+}
+
+export async function recordWeeklyCount(
+  draft: CountDraft,
+): Promise<CountWriteResult> {
+  return sendCount(countPayload(draft, 'weekly'));
+}
+
+/**
+ * Resend the stored payload unchanged, including exact counted_qty strings and the pinned unit.
+ * The server stores the payload in its own text form. If the guard still holds
+ * this same request as the form sent it, that form is sent, so the guard does
+ * not take it for a different save.
+ */
 export async function recordStoredCount(
   payload: Json,
 ): Promise<CountWriteResult> {
-  const data = await writeRpc(() =>
-    appDb().rpc('record_count', { p_count: payload }),
-  );
-  return parseCountWrite(data);
+  const held = readSaveGuard();
+  const same =
+    held.kind === 'pending' &&
+    held.save.operation === 'record_count' &&
+    held.save.requestId === countRequestId(payload);
+  return sendCount(same ? (held.save.args.p_count as Json) : payload);
 }
 
 type PendingRow = {

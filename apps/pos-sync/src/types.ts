@@ -1,5 +1,9 @@
 export type SyncMode = 'recent' | 'window35' | 'full';
 
+// The period sync chooses its own window on the server; it has no scope.
+export type PeriodMode = 'period' | 'period-full';
+export type RunMode = SyncMode | PeriodMode;
+
 export type SyncScope =
   { shift_ids: string[] } | { from: string } | { all: true };
 

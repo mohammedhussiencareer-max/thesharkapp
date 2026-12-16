@@ -1,6 +1,8 @@
 import type { Json } from '@/lib/database.types';
 import type { BaseUnit } from '@/items/types';
 
+export type CountFrequency = 'daily' | 'weekly';
+
 export type CountItem = {
   id: string;
   name: string;
@@ -56,7 +58,7 @@ export type PendingCount = {
 export type CountRecord = {
   id: string;
   countedAt: string;
-  frequency: 'daily' | 'weekly';
+  frequency: CountFrequency;
   createdAt: string;
   note: string | null;
   itemCount: number;

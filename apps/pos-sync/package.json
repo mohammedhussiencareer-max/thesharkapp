@@ -9,7 +9,10 @@
     "lint": "eslint . --max-warnings=0",
     "typecheck": "tsc -p tsconfig.json --pretty false",
     "test": "vitest run",
-    "sync": "node --experimental-strip-types src/cli.ts"
+    "sync": "node --experimental-strip-types src/cli.ts",
+    "build:desktop": "vite build --config vite.desktop.config.ts --mode production",
+    "build:desktop:dev": "vite build --config vite.desktop.config.ts --mode development",
+    "build:e2e": "vite build --config vite.desktop.config.ts --mode e2e"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
@@ -17,6 +20,7 @@
     "eslint": "10.12.0",
     "typescript": "5.9.3",
     "typescript-eslint": "8.71.2",
+    "vite": "8.3.4",
     "vitest": "5.0.5"
   }
 }

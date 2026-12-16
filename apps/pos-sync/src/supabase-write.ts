@@ -1,5 +1,17 @@
+import {
+  assertExactOrigin,
+  assertOwnerToken,
+  assertPublishableKey,
+} from './credentials.ts';
 import { assertLocalSupabaseUrl } from './local-guard.ts';
 import { isRecord, isSafeDocumentId } from './decode.ts';
+import { compareId } from './hash.ts';
+import {
+  POS_SYNC_ALREADY_RUNNING,
+  PosSyncError,
+  SupabaseRpcError,
+  SyncDiagnostic,
+} from './safe-error.ts';
 import type {
   IngestCounts,
   PosOrderIngest,
@@ -14,6 +26,13 @@ const RPC_NAMES = new Set([
   'start_pos_sync_run',
   'ingest_pos_batch',
   'finish_pos_sync_run',
+  'start_pos_sync_period',
+  'heartbeat_pos_sync_run',
+  'ingest_pos_sync_page',
+  'pos_sync_unknown_orders',
+  'pos_sync_disappeared_orders',
+  'apply_pos_sync_scope',
+  'finish_pos_sync_period',
   'run_accounting_work',
   'record_accounting_call_failure',
   'record_accounting_recompute_timeout',
@@ -22,46 +41,38 @@ const RPC_NAMES = new Set([
 ]);
 
 const ACCOUNTING_CALL_TIMEOUT_MS = 20_000;
+export const PERIOD_CALL_TIMEOUT_MS = 20_000;
+export const PERIOD_PAGE_TIMEOUT_MS = 45_000;
+// The server refuses a longer list; stay well below it.
+export const UNKNOWN_ORDERS_CHUNK = 10_000;
+
+const SERVER_RUN_NOT_RUNNING = 'pos_sync_run is not running';
+// Calls that lock a period run row. All of them refuse with the same message
+// once the run has ended or was taken over.
+const RUN_BOUND_RPCS = new Set([
+  'heartbeat_pos_sync_run',
+  'ingest_pos_sync_page',
+  'pos_sync_unknown_orders',
+  'pos_sync_disappeared_orders',
+  'apply_pos_sync_scope',
+  'finish_pos_sync_period',
+]);
 
 function localFetch(input: string, init: RequestInit): Promise<Response> {
   return fetch(input, init);
 }
 
-export type RpcFailureKind = 'network' | 'http' | 'response';
-
-export class SupabaseRpcError extends Error {
-  readonly kind: RpcFailureKind;
-  readonly status: number | null;
-  readonly sqlstate: string | null;
-
-  constructor(
-    message: string,
-    kind: RpcFailureKind,
-    status: number | null = null,
-    sqlstate: string | null = null,
-  ) {
-    super(message);
-    this.name = 'SupabaseRpcError';
-    this.kind = kind;
-    this.status = status;
-    this.sqlstate = sqlstate;
-  }
-}
+export {
+  SupabaseRpcError,
+  SyncDiagnostic,
+  type RpcFailureKind,
+} from './safe-error.ts';
 
 // True when the call may have reached the database and its outcome is not
 // known: no reply, a server error, a statement timeout, or a reply that cannot
 // be read. A refusal (4xx other than a timeout) means the call did not run.
 export function isUnknownOutcome(error: unknown): boolean {
-  if (!(error instanceof SupabaseRpcError)) {
-    return false;
-  }
-  if (error.sqlstate === '57014') {
-    return true;
-  }
-  if (error.kind === 'network' || error.kind === 'response') {
-    return true;
-  }
-  return error.status !== null && error.status >= 500;
+  return SupabaseRpcError.isUnknownOutcome(error);
 }
 
 export type AccountingStatus =
@@ -109,8 +120,56 @@ export type PosDb = {
     runId: number,
     status: 'ok' | 'failed',
     counts: Record<string, number>,
-    error: string | null,
+    error: SyncDiagnostic | null,
   ): Promise<void>;
+};
+
+export type PeriodRunStatus = 'running' | 'ok' | 'failed';
+
+export type PeriodStart = {
+  runId: number;
+  status: PeriodRunStatus;
+  from: string;
+  scanEnd: string;
+  full: boolean;
+  leaseUntil: string;
+  openShiftIds: string[];
+};
+
+export type PeriodPageResult = {
+  counts: IngestCounts;
+  leaseUntil: string;
+};
+
+export type PeriodFinish = {
+  runId: number;
+  status: 'ok' | 'failed';
+  complete: boolean;
+};
+
+// One call each. The calls that change data are safe to send again with the
+// same arguments; `startPeriod` is safe with the same client start id.
+export type PeriodDb = {
+  startPeriod(clientStartId: string, full: boolean): Promise<PeriodStart>;
+  heartbeat(runId: number): Promise<{ leaseUntil: string }>;
+  ingestPage(
+    runId: number,
+    shifts: PosShiftIngest[],
+    orders: PosOrderIngest[],
+  ): Promise<PeriodPageResult>;
+  unknownOrders(runId: number, ids: readonly string[]): Promise<string[]>;
+  disappearedOrders(runId: number): Promise<string[]>;
+  applyScope(
+    runId: number,
+    confirmedMissing: readonly string[],
+    missingShifts: readonly string[],
+  ): Promise<IngestCounts>;
+  finishPeriod(
+    runId: number,
+    status: 'ok' | 'failed',
+    counts: Record<string, number>,
+    error: SyncDiagnostic | null,
+  ): Promise<PeriodFinish>;
 };
 
 export type NextWork = {
@@ -145,29 +204,89 @@ export function createSupabaseDb(
   supabaseUrl: string,
   serviceRoleKey: string,
   fetchImpl: FetchLike = localFetch,
-): PosDb & AccountingDb {
+): PosDb & AccountingDb & PeriodDb {
   assertLocalSupabaseUrl(supabaseUrl);
   if (serviceRoleKey.trim().length === 0) {
-    throw new Error('Supabase service role key is required');
+    throw new PosSyncError('supabaseKeyRequired');
   }
+  return createRpcDb({
+    baseUrl: supabaseUrl,
+    assertBase: assertLocalSupabaseUrl,
+    apikey: serviceRoleKey,
+    bearer: serviceRoleKey,
+    fetchImpl,
+    allowedRpc: RPC_NAMES,
+  });
+}
+
+// The seven calls of the period sync. The desktop program may call these and
+// nothing else.
+export const PERIOD_RPC_NAMES: ReadonlySet<string> = new Set([
+  'start_pos_sync_period',
+  'heartbeat_pos_sync_run',
+  'ingest_pos_sync_page',
+  'pos_sync_unknown_orders',
+  'pos_sync_disappeared_orders',
+  'apply_pos_sync_scope',
+  'finish_pos_sync_period',
+]);
+
+// The database client of the desktop program: the publishable key as `apikey`
+// and the signed-in owner's token as Authorization. Only the exact allowed
+// origin is used, a service-role or secret key is refused before any request,
+// and only the period calls exist.
+export function createOwnerDb(input: {
+  origin: string;
+  publishableKey: string;
+  accessToken: string;
+  fetchImpl?: FetchLike;
+}): PeriodDb {
+  assertExactOrigin(input.origin, input.origin);
+  assertPublishableKey(input.publishableKey);
+  assertOwnerToken(input.accessToken);
+  const allowedOrigin = input.origin;
+  return createRpcDb({
+    baseUrl: input.origin,
+    assertBase: (url) => {
+      assertExactOrigin(url, allowedOrigin);
+    },
+    apikey: input.publishableKey,
+    bearer: input.accessToken,
+    fetchImpl: input.fetchImpl ?? localFetch,
+    allowedRpc: PERIOD_RPC_NAMES,
+  });
+}
+
+type RpcConfig = {
+  baseUrl: string;
+  assertBase: (url: string) => void;
+  apikey: string;
+  bearer: string;
+  fetchImpl: FetchLike;
+  allowedRpc: ReadonlySet<string>;
+};
+
+function createRpcDb(config: RpcConfig): PosDb & AccountingDb & PeriodDb {
+  const supabaseUrl = config.baseUrl;
+  const fetchImpl = config.fetchImpl;
 
   async function rpc(
     name: string,
     body: unknown,
     timeoutMs: number | null = null,
   ): Promise<unknown> {
-    if (!RPC_NAMES.has(name)) {
+    if (!config.allowedRpc.has(name)) {
       throw unexpectedResponse();
     }
-    const url = rpcUrl(supabaseUrl, name);
+    const url = rpcUrl(supabaseUrl, name, config.assertBase);
     let response: Response;
     try {
       response = await fetchImpl(url, {
         method: 'POST',
         redirect: 'error',
         headers: {
-          apikey: serviceRoleKey,
-          Authorization: `Bearer ${serviceRoleKey}`,
+          apikey: config.apikey,
+          Authorization: `Bearer ${config.bearer}`,
           'Content-Type': 'application/json',
           'Content-Profile': 'app',
           Accept: 'application/json',
@@ -179,7 +298,7 @@ export function createSupabaseDb(
           : { signal: AbortSignal.timeout(timeoutMs) }),
       });
     } catch {
-      throw new SupabaseRpcError('Supabase RPC failed: network', 'network');
+      throw new SupabaseRpcError('network');
     }
     if (!response.ok) {
       let text: string;
@@ -188,15 +307,16 @@ export function createSupabaseDb(
       } catch {
         text = '';
       }
-      if (name === 'start_pos_sync_run' && isAnotherPosSyncRunning(text)) {
-        throw new Error('another POS sync is running');
+      if (
+        (name === 'start_pos_sync_run' || name === 'start_pos_sync_period') &&
+        isAnotherPosSyncRunning(text)
+      ) {
+        throw new PosSyncError('syncAlreadyRunning');
       }
-      throw new SupabaseRpcError(
-        `Supabase RPC failed: HTTP ${response.status}`,
-        'http',
-        response.status,
-        errorSqlstate(text),
-      );
+      if (RUN_BOUND_RPCS.has(name) && isRunNotRunning(text)) {
+        throw new PosSyncError('syncLeaseLost');
+      }
+      throw new SupabaseRpcError('http', response.status, errorSqlstate(text));
     }
     const text = await readBody(response);
     if (text.trim().length === 0) {
@@ -228,8 +348,112 @@ export function createSupabaseDb(
         p_run_id: runId,
         p_status: status,
         p_counts: counts,
-        p_error: error,
+        p_error: error === null ? null : SyncDiagnostic.render(error),
       });
+    },
+    async startPeriod(clientStartId, full) {
+      return parsePeriodStart(
+        await rpc(
+          'start_pos_sync_period',
+          { p_client_start_id: clientStartId, p_full: full },
+          PERIOD_CALL_TIMEOUT_MS,
+        ),
+      );
+    },
+    async heartbeat(runId) {
+      const reply = await rpc(
+        'heartbeat_pos_sync_run',
+        { p_run_id: runId },
+        PERIOD_CALL_TIMEOUT_MS,
+      );
+      if (
+        !isRecord(reply) ||
+        reply.run_id !== runId ||
+        reply.status !== 'running'
+      ) {
+        throw unexpectedResponse();
+      }
+      return { leaseUntil: timestampField(reply.lease_until) };
+    },
+    async ingestPage(runId, shifts, orders) {
+      const reply = await rpc(
+        'ingest_pos_sync_page',
+        { p_run_id: runId, p_shifts: shifts, p_orders: orders },
+        PERIOD_PAGE_TIMEOUT_MS,
+      );
+      return {
+        counts: parseCounts(reply),
+        leaseUntil: timestampField(
+          isRecord(reply) ? reply.lease_until : undefined,
+        ),
+      };
+    },
+    async unknownOrders(runId, ids) {
+      const unique = [...new Set(ids)];
+      const found: string[] = [];
+      for (
+        let index = 0;
+        index < unique.length;
+        index += UNKNOWN_ORDERS_CHUNK
+      ) {
+        const chunk = unique.slice(index, index + UNKNOWN_ORDERS_CHUNK);
+        const reply = parseIdList(
+          await rpc(
+            'pos_sync_unknown_orders',
+            { p_run_id: runId, p_ids: chunk },
+            PERIOD_CALL_TIMEOUT_MS,
+          ),
+        );
+        const asked = new Set(chunk);
+        if (reply.some((id) => !asked.has(id))) {
+          throw unexpectedResponse();
+        }
+        found.push(...reply);
+      }
+      return found.sort(compareId);
+    },
+    async disappearedOrders(runId) {
+      return parseIdList(
+        await rpc(
+          'pos_sync_disappeared_orders',
+          { p_run_id: runId },
+          PERIOD_CALL_TIMEOUT_MS,
+        ),
+      ).sort(compareId);
+    },
+    async applyScope(runId, confirmedMissing, missingShifts) {
+      return parseCounts(
+        await rpc(
+          'apply_pos_sync_scope',
+          {
+            p_run_id: runId,
+            p_confirmed_missing: confirmedMissing,
+            p_missing_shifts: missingShifts,
+          },
+          PERIOD_PAGE_TIMEOUT_MS,
+        ),
+      );
+    },
+    async finishPeriod(runId, status, counts, error) {
+      const reply = await rpc(
+        'finish_pos_sync_period',
+        {
+          p_run_id: runId,
+          p_status: status,
+          p_counts: counts,
+          p_error: error === null ? null : SyncDiagnostic.render(error),
+        },
+        PERIOD_CALL_TIMEOUT_MS,
+      );
+      if (
+        !isRecord(reply) ||
+        reply.run_id !== runId ||
+        reply.status !== status ||
+        typeof reply.complete !== 'boolean'
+      ) {
+        throw unexpectedResponse();
+      }
+      return { runId, status, complete: reply.complete };
     },
     async getNextWork() {
       return parseNextWork(
@@ -273,10 +497,7 @@ export function createSupabaseDb(
         !isRecord(row) ||
         (row.status !== 'committed' && row.status !== 'absent')
       ) {
-        throw new SupabaseRpcError(
-          'Supabase RPC failed: unreadable recovery',
-          'response',
-        );
+        throw new SupabaseRpcError('response');
       }
       return row.status;
     },
@@ -297,10 +518,7 @@ export function createSupabaseDb(
 }
 
 function unexpectedResponse(): SupabaseRpcError {
-  return new SupabaseRpcError(
-    'Supabase RPC failed: unexpected response',
-    'response',
-  );
+  return new SupabaseRpcError('response');
 }
 
 async function readBody(response: Response): Promise<string> {
@@ -311,15 +529,19 @@ async function readBody(response: Response): Promise<string> {
   }
 }
 
-function rpcUrl(base: string, name: string): string {
-  assertLocalSupabaseUrl(base);
+function rpcUrl(
+  base: string,
+  name: string,
+  assertBase: (url: string) => void,
+): string {
+  assertBase(base);
   const url = new URL(`/rest/v1/rpc/${name}`, base);
   const baseUrl = new URL(base);
   if (
     url.origin !== baseUrl.origin ||
     url.pathname !== `/rest/v1/rpc/${name}`
   ) {
-    throw new Error(`Refusing non-local Supabase URL: ${base}`);
+    throw new PosSyncError('nonLocalSupabase');
   }
   return url.toString();
 }
@@ -334,7 +556,21 @@ function isAnotherPosSyncRunning(body: string): boolean {
   return (
     isRecord(parsed) &&
     parsed.code === '55P03' &&
-    parsed.message === 'another POS sync is running'
+    parsed.message === POS_SYNC_ALREADY_RUNNING
+  );
+}
+
+function isRunNotRunning(body: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body) as unknown;
+  } catch {
+    return false;
+  }
+  return (
+    isRecord(parsed) &&
+    parsed.code === '22023' &&
+    parsed.message === SERVER_RUN_NOT_RUNNING
   );
 }
 
@@ -362,6 +598,59 @@ function parseRunId(value: unknown): number {
     throw unexpectedResponse();
   }
   return value;
+}
+
+const TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+
+function timestampField(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    !TIMESTAMP_PATTERN.test(value) ||
+    !Number.isFinite(Date.parse(value))
+  ) {
+    throw unexpectedResponse();
+  }
+  return value;
+}
+
+const PERIOD_RUN_STATUSES = new Set<string>(['running', 'ok', 'failed']);
+
+function parsePeriodStart(value: unknown): PeriodStart {
+  if (
+    !isRecord(value) ||
+    typeof value.status !== 'string' ||
+    !PERIOD_RUN_STATUSES.has(value.status) ||
+    typeof value.full !== 'boolean'
+  ) {
+    throw unexpectedResponse();
+  }
+  return {
+    runId: parseRunId(value.run_id),
+    status: value.status as PeriodRunStatus,
+    from: timestampField(value.from),
+    scanEnd: timestampField(value.scan_end),
+    full: value.full,
+    leaseUntil: timestampField(value.lease_until),
+    openShiftIds: parseIdList(value.open_shift_ids),
+  };
+}
+
+// Ids that the server sends back become document ids in POS requests, so each
+// one must be a safe id. The server's sort order is not checked: it follows the
+// database collation, not ours.
+function parseIdList(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw unexpectedResponse();
+  }
+  const seen = new Set<string>();
+  for (const id of value as unknown[]) {
+    if (typeof id !== 'string' || !isSafeDocumentId(id) || seen.has(id)) {
+      throw unexpectedResponse();
+    }
+    seen.add(id);
+  }
+  return [...seen];
 }
 
 function parseCounts(value: unknown): IngestCounts {

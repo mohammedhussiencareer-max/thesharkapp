@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetSaveGuard } from '@/lib/save-guard';
 import {
   listPurchases,
   listStockChoices,
@@ -172,7 +173,7 @@ describe('purchases api', () => {
       },
     ]);
     expect(items.captured.select).toBe(
-      'id, name, kind, base_unit, parent_item_id, active, item_balances(item_id)',
+      'id, name, kind, base_unit, parent_item_id, active, item_balances(item_id, on_hand_qty_text:on_hand_qty::text)',
     );
     // Inactive rows are dropped after paging, never filtered on the server.
     expect(items.captured.filters).toEqual([]);
@@ -508,6 +509,8 @@ describe('purchases api', () => {
     await expect(recordPurchase(purchaseDraft)).rejects.toThrow(
       retrySafeMessage,
     );
+    // The lost purchase now blocks other saves. The opening is a separate case.
+    resetSaveGuard();
 
     mocks.schema.mockReturnValue({
       rpc: () =>

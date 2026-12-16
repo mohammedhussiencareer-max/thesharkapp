@@ -9,6 +9,18 @@ describe('parseMode', () => {
     expect(parseMode(['--mode=window35'])).toBe('window35');
   });
 
+  it('accepts the two period modes', () => {
+    expect(parseMode(['--mode', 'period'])).toBe('period');
+    expect(parseMode(['--mode=period-full'])).toBe('period-full');
+    expect(parseMode(['--', '--mode', 'period'])).toBe('period');
+    expect(() => parseMode(['--mode', 'period_full'])).toThrow(
+      /^Unknown mode$/,
+    );
+    expect(() => parseMode(['--mode', 'period', '--mode', 'full'])).toThrow(
+      /^Unknown argument$/,
+    );
+  });
+
   it('rejects unknown input without echoing it', () => {
     expect(() => parseMode(['--mode', 'ya29.SECRET'])).toThrow(
       /^Unknown mode$/,

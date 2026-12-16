@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { CountForm } from '@/counts/CountForm';
+import { SaveGuardError } from '@/lib/save-guard';
 import { CountList } from '@/counts/CountList';
 import { PendingCounts } from '@/counts/PendingCounts';
 import {
   listCounts,
   listDailyItems,
   listPendingCounts,
+  listWeeklyItems,
   recordCount,
   recordStoredCount,
+  recordWeeklyCount,
 } from '@/counts/api';
 import {
   genericCountError,
@@ -20,6 +23,7 @@ import {
 } from '@/counts/errors';
 import type {
   CountDraft,
+  CountFrequency,
   CountItem,
   CountRecord,
   CountWriteResult,
@@ -28,6 +32,8 @@ import type {
 import { messageFrom } from '@/items/errors';
 import type { Json } from '@/lib/database.types';
 import { pageShell, secondaryButton } from '@/lib/page-style';
+import { SyncUpdate } from '@/sync/SyncUpdate';
+import { useOnSyncData } from '@/sync/store';
 
 type Snapshot = {
   items: CountItem[];
@@ -45,7 +51,23 @@ function requestIdOf(payload: Json): string | null {
   return typeof requestId === 'string' ? requestId : null;
 }
 
-export function CountsPage() {
+/** Each page resends only its own waiting counts. */
+function payloadFrequency(payload: Json): CountFrequency {
+  return payload !== null &&
+    typeof payload === 'object' &&
+    !Array.isArray(payload) &&
+    payload.frequency === 'weekly'
+    ? 'weekly'
+    : 'daily';
+}
+
+/** The daily and weekly pages differ only in the items and the sent frequency. */
+export function CountsPage({
+  frequency = 'daily',
+}: {
+  frequency?: CountFrequency;
+}) {
+  const weekly = frequency === 'weekly';
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -68,13 +90,13 @@ export function CountsPage() {
   const editingLocked = saving || needsReload;
   const busy = editingLocked || loads > 0;
 
-  async function readSnapshot(): Promise<ReadResult> {
+  async function readSnapshot(weeklyItems: boolean): Promise<ReadResult> {
     const seq = ++seqRef.current;
     loadsRef.current += 1;
     setLoads(loadsRef.current);
     try {
       const [items, counts, pendingCounts] = await Promise.all([
-        listDailyItems(),
+        weeklyItems ? listWeeklyItems() : listDailyItems(),
         listCounts(),
         listPendingCounts(),
       ]);
@@ -94,7 +116,7 @@ export function CountsPage() {
     let cancelled = false;
     void (async () => {
       try {
-        const next = await readSnapshot();
+        const next = await readSnapshot(weekly);
         if (cancelled || next.status === 'stale') return;
         setSnapshot(next.snapshot);
         setLoadError(null);
@@ -109,7 +131,7 @@ export function CountsPage() {
     return () => {
       cancelled = true;
     };
-  }, [loadId]);
+  }, [loadId, weekly]);
 
   function refresh() {
     if (saving || needsReload) return;
@@ -124,6 +146,14 @@ export function CountsPage() {
     setLoadId((value) => value + 1);
   }
 
+  // An update stored new sales, so a count may now be covered: read again, but
+  // never in the middle of a save.
+  useOnSyncData(() => {
+    if (saving) return;
+    setLoadError(null);
+    setLoadId((value) => value + 1);
+  });
+
   function reportedCountError(error: unknown): string {
     if (error instanceof Error && error.message.trim() !== '') {
       return error.message;
@@ -134,7 +164,7 @@ export function CountsPage() {
 
   async function refreshAfterWait(): Promise<void> {
     try {
-      const next = await readSnapshot();
+      const next = await readSnapshot(weekly);
       if (next.status === 'ready') {
         setSnapshot(next.snapshot);
         setLoadError(null);
@@ -165,6 +195,14 @@ export function CountsPage() {
 
   function holdUnknown(draft: CountDraft, error: unknown): void {
     setServerError(reportedCountError(error));
+    // The guard stopped this send, so nothing changed for a held count.
+    if (
+      error instanceof SaveGuardError &&
+      (pending?.requestId === draft.requestId ||
+        waiting?.requestId === draft.requestId)
+    ) {
+      return;
+    }
     // A pin stays until this exact payload succeeds or the same replay
     // is refused by a rule the payload itself breaks. A permission or
     // contention error can fire before the server's request_id replay,
@@ -212,7 +250,7 @@ export function CountsPage() {
       return false;
     }
     applyPosted(requestId, draft !== null);
-    const next = await readSnapshot();
+    const next = await readSnapshot(weekly);
     if (next.status === 'ready') {
       setSnapshot(next.snapshot);
       setLoadError(null);
@@ -231,7 +269,9 @@ export function CountsPage() {
     setSuccess(null);
     let saved = false;
     try {
-      const result = await recordCount(draft);
+      const result = await (weekly
+        ? recordWeeklyCount(draft)
+        : recordCount(draft));
       if (result.status === 'posted') saved = true;
       await finishWrite(result, draft, draft.requestId);
     } catch (error) {
@@ -263,6 +303,8 @@ export function CountsPage() {
         // The form is hidden when nothing is active, so a card refusal
         // has to render beside the pending list.
         setCardError(reportedCountError(error));
+        // The guard stopped this send, so the card and the form stay as they are.
+        if (error instanceof SaveGuardError) return;
         // A definite refusal of this card ends its wait, even with no local
         // draft for it (after a reload). An unknown outcome keeps the notice.
         if (requestId && !isUnknownOutcome(error)) {
@@ -301,7 +343,20 @@ export function CountsPage() {
           الرئيسية
         </Link>
       </p>
-      <h1 className="text-2xl font-semibold">الجرد اليومي</h1>
+      <h1 className="text-2xl font-semibold">
+        {weekly ? 'الجرد الأسبوعي' : 'الجرد اليومي'}
+      </h1>
+      <p>
+        <Link className="underline" to={weekly ? '/counts' : '/counts/weekly'}>
+          {weekly ? 'افتح جرد كل يوم' : 'افتح جرد كل أسبوع'}
+        </Link>
+      </p>
+      <SyncUpdate refreshKey={loadId} />
+      {weekly ? (
+        <p>
+          ضيف على الكمية اللي جوه الخلطات والعبوات المفتوحة، عشان متطلعش عجز.
+        </p>
+      ) : null}
       {waiting || waitNotice !== null ? (
         <p role="status">{waitingForSyncMessage}</p>
       ) : null}
@@ -344,7 +399,11 @@ export function CountsPage() {
       {snapshot !== null ? (
         <>
           {items.length === 0 && pending === null && waiting === null ? (
-            <p>مفيش أصناف جرد يومي نشطة</p>
+            <p>
+              {weekly
+                ? 'مفيش أصناف جرد أسبوعي نشطة'
+                : 'مفيش أصناف جرد يومي نشطة'}
+            </p>
           ) : (
             <CountForm
               key={formEpoch}
@@ -362,12 +421,19 @@ export function CountsPage() {
           {cardError ? <p role="alert">{cardError}</p> : null}
           <PendingCounts
             counts={snapshot.pendingCounts.filter(
-              (row) => row.requestId !== waiting?.requestId,
+              (row) =>
+                row.requestId !== waiting?.requestId &&
+                payloadFrequency(row.payload) === frequency,
             )}
             disabled={busy}
             onResend={(payload) => void handleStored(payload)}
           />
-          <CountList counts={snapshot.counts} refreshKey={loadId} />
+          <CountList
+            counts={snapshot.counts.filter(
+              (row) => row.frequency === frequency,
+            )}
+            refreshKey={loadId}
+          />
         </>
       ) : null}
     </main>

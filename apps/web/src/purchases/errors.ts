@@ -50,6 +50,7 @@ const namedReasons: ReadonlyArray<readonly [string, (name: string) => string]> =
   ];
 
 const exactReasons: ReadonlyArray<readonly [string, string]> = [
+  ['conversion changed', conversionChangedMessage],
   [
     'request_id already used for a different purchase',
     'الحفظ اللي فات ممكن يكون اتسجل قبل التعديل. راجع قايمة المشتريات قبل ما تسجّل تاني',

@@ -35,9 +35,14 @@ import {
 import { SalesPage } from '@/pages/SalesPage';
 import { loadSalesHome } from '@/sales/api';
 import type { SalesHome, ShiftSummary } from '@/sales/types';
+import { loadLastSyncAt } from '@/sync/api';
 
 vi.mock('@/sales/api', () => ({
   loadSalesHome: vi.fn(),
+}));
+
+vi.mock('@/sync/api', () => ({
+  loadLastSyncAt: vi.fn(),
 }));
 
 vi.mock('@/accounting/api', () => ({
@@ -148,6 +153,10 @@ function installHome(netSales: string, lastSyncAt?: string): void {
   vi.mocked(loadSalesHome).mockImplementation(() =>
     Promise.resolve(home(netSales, lastSyncAt)),
   );
+  // The update section reads the same time on its own.
+  vi.mocked(loadLastSyncAt).mockImplementation(() =>
+    Promise.resolve(home(netSales, lastSyncAt).lastSyncAt),
+  );
 }
 
 function installStatuses(status: ShiftAccountingStatus): void {
@@ -181,6 +190,7 @@ describe('SalesPage processing refresh', () => {
   beforeEach(() => {
     resetHeldWrites();
     vi.mocked(loadSalesHome).mockReset();
+    vi.mocked(loadLastSyncAt).mockReset();
     vi.mocked(loadProcessingSummary).mockReset();
     vi.mocked(loadShiftStatuses).mockReset();
     vi.mocked(runDeductions).mockReset();
@@ -246,7 +256,7 @@ describe('SalesPage processing refresh', () => {
       screen.queryByText('الخصم لسه ما اتفعّلش. التشغيل بيرجع من غير ما يكتب.'),
     ).toBeNull();
     expect(
-      screen.getByText(`آخر مزامنة ${formatCairo(nextSync)}`),
+      await screen.findByText(`آخر مزامنة ${formatCairo(nextSync)}`),
     ).toBeInTheDocument();
     expect(screen.getByText('صافي المبيعات 240.00 ج.م')).toBeInTheDocument();
     const shiftRegion = screen.getByRole('region', { name: 'حالة الوردية' });

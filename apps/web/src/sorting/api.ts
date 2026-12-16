@@ -1,5 +1,6 @@
 import type { Json } from '@/lib/database.types';
 import { fetchAllPages, PageCapError } from '@/lib/paged';
+import { guardSave, SaveGuardError } from '@/lib/save-guard';
 import { supabase } from '@/lib/supabase';
 import {
   genericSortError,
@@ -54,6 +55,7 @@ async function writeRpc(
   try {
     result = await call();
   } catch (error) {
+    if (error instanceof SaveGuardError) throw error;
     throw new Error(retrySafeMessage, { cause: error });
   }
   if (!result.error) return;
@@ -329,7 +331,10 @@ function sortPayload(draft: SortDraft): Json {
 }
 
 export async function recordSort(draft: SortDraft): Promise<void> {
+  const args = { p_sort: sortPayload(draft) };
   await writeRpc(() =>
-    appDb().rpc('record_sort', { p_sort: sortPayload(draft) }),
+    guardSave('record_sort', draft.requestId, args, () =>
+      appDb().rpc('record_sort', args),
+    ),
   );
 }

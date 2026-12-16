@@ -2,6 +2,7 @@ import { genericCatalogError, ConfirmedRefusalError } from '@/items/errors';
 import type { Json } from '@/lib/database.types';
 import { exactDecimal } from '@/lib/decimal';
 import { keysAfterFilter, readAllByKeys } from '@/lib/paged';
+import { guardSave } from '@/lib/save-guard';
 import { supabase } from '@/lib/supabase';
 import { isDefiniteRefusal, isPayloadRefusal } from '@/lib/write-outcome';
 import {
@@ -328,14 +329,20 @@ export function resultOf(value: unknown): DecisionResult {
 export async function setOrderDisposition(
   write: DecisionWrite,
 ): Promise<DecisionResult> {
-  const { data, error } = await appDb().rpc('set_order_disposition', {
+  const args = {
     p_request_id: write.requestId,
     p_order_id: write.orderId,
     p_decision: write.decision,
     p_token: write.token,
     p_reason: nullableText(write.reason),
     p_returned: nullableJson(returnedJson(write.returned)),
-  });
+  };
+  const { data, error } = await guardSave(
+    'set_order_disposition',
+    write.requestId,
+    args,
+    () => appDb().rpc('set_order_disposition', args),
+  );
   throwIfError(error);
   return resultOf(data);
 }
