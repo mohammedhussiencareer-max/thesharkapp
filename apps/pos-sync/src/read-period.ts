@@ -37,11 +37,23 @@ export type PeriodSnapshot = {
   missingOrderIds: string[];
 };
 
+export type ResolveDisappearedInput = {
+  // Orders that the mirror holds and the run did not present.
+  candidateIds: readonly string[];
+  // Ids of the shifts that `readPeriod` completed in this run (its `shifts`).
+  completedShiftIds: readonly string[];
+  unknownOrders: (ids: readonly string[]) => Promise<readonly string[]>;
+  scanEnd: string;
+};
+
 export type DisappearedResolution = {
   orders: PosOrderIngest[];
+  // Every shift that this call completed (document, orders, transactions).
   shifts: PosShiftIngest[];
   confirmedMissing: string[];
   missingShiftIds: string[];
+  // Refunded orders that neither the mirror nor the POS has.
+  missingOrderIds: string[];
 };
 
 const RFC3339_PATTERN =
@@ -303,22 +315,146 @@ async function readOrdersForShift(
   throw new PosSyncError('firestorePageLimit');
 }
 
-function collectUnreadRefundOrderIds(
-  shiftsById: ReadonlyMap<string, PosShiftIngest>,
-  ordersById: ReadonlyMap<string, PosOrderIngest>,
-  missingOrderIds: ReadonlySet<string>,
-  knownToMirrorOrderIds: ReadonlySet<string>,
-): string[] {
+// Shared state of one call. A call is either `readPeriod` or `resolveDisappeared`;
+// both complete shifts through the same private functions below.
+type ReadState = {
+  firestore: PosFirestore;
+  scanEndNanos: bigint;
+  unknownOrders: ReadPeriodInput['unknownOrders'];
+  // Shifts of which this call has read the document (no transactions yet).
+  shiftDocs: Map<string, PosShiftIngest>;
+  // Shifts that this call completed: document, then orders, then transactions.
+  completed: Map<string, PosShiftIngest>;
+  // Shifts that an earlier call completed; this call does not complete them again.
+  completedBefore: ReadonlySet<string>;
+  ordersById: Map<string, PosOrderIngest>;
+  missingShiftIds: Set<string>;
+  missingOrderIds: Set<string>;
+  knownToMirrorOrderIds: Set<string>;
+  // `resolveDisappeared` only: ids that the mirror holds and the run did not present.
+  candidateIds: ReadonlySet<string>;
+  confirmedMissing: Set<string>;
+};
+
+function newReadState(
+  firestore: PosFirestore,
+  scanEndNanos: bigint,
+  unknownOrders: ReadPeriodInput['unknownOrders'],
+  completedBefore: ReadonlySet<string>,
+  candidateIds: ReadonlySet<string>,
+): ReadState {
+  return {
+    firestore,
+    scanEndNanos,
+    unknownOrders,
+    shiftDocs: new Map(),
+    completed: new Map(),
+    completedBefore,
+    ordersById: new Map(),
+    missingShiftIds: new Set(),
+    missingOrderIds: new Set(),
+    knownToMirrorOrderIds: new Set(),
+    candidateIds,
+    confirmedMissing: new Set(),
+  };
+}
+
+// An order that this call holds and that names `shiftId`, but that the by-shift
+// read did not return, was deleted or moved. Read it by id: "not found" removes
+// it, otherwise the version with the newer updateTime stays.
+async function settleDoubtfulOrder(
+  state: ReadState,
+  orderId: string,
+): Promise<void> {
+  const document = await state.firestore.getOrder(orderId);
+  if (document === null) {
+    state.ordersById.delete(orderId);
+    if (state.candidateIds.has(orderId)) {
+      state.confirmedMissing.add(orderId);
+    }
+    return;
+  }
+  const order = mapOrderDocument(document);
+  if (order.id !== orderId) {
+    throw new PosSyncError('firestoreInvalidResponse');
+  }
+  upsertOrder(state.ordersById, order);
+}
+
+// Complete a shift. The only way a shift gets into the result:
+//   1. its document (read here, or earlier in this call by a shift query),
+//   2. all its orders by shiftId, with paging,
+//   3. its transactions,
+//   4. the orders that this call holds for it and the by-shift read did not return.
+// Nothing that was read before the document counts as proof for the shift.
+async function completeShift(state: ReadState, shiftId: string): Promise<void> {
+  let shift = state.shiftDocs.get(shiftId);
+  if (shift === undefined) {
+    const document = await state.firestore.getShift(shiftId);
+    if (document === null) {
+      state.missingShiftIds.add(shiftId);
+      return;
+    }
+    shift = mapPeriodShift(document, state.scanEndNanos, shiftId);
+    state.shiftDocs.set(shiftId, shift);
+  }
+
+  const shiftOrders = await readOrdersForShift(state.firestore, shiftId);
+  const returnedIds = new Set<string>();
+  for (const order of shiftOrders) {
+    returnedIds.add(order.id);
+    upsertOrder(state.ordersById, order);
+  }
+
+  const txDocs = await listShiftTransactions(state.firestore, shiftId);
+
+  const doubtfulIds = [...state.ordersById.values()]
+    .filter((order) => order.shift_id === shiftId && !returnedIds.has(order.id))
+    .map((order) => order.id)
+    .sort(compareId);
+  for (const orderId of doubtfulIds) {
+    await settleDoubtfulOrder(state, orderId);
+  }
+
+  state.completed.set(shiftId, {
+    ...shift,
+    transactions: mapShiftTransactions(shiftId, txDocs),
+  });
+}
+
+function nextPendingShiftId(state: ReadState): string | undefined {
+  const named = new Set<string>(state.shiftDocs.keys());
+  for (const order of state.ordersById.values()) {
+    named.add(order.shift_id);
+  }
+  let next: string | undefined;
+  for (const shiftId of named) {
+    if (
+      state.completed.has(shiftId) ||
+      state.completedBefore.has(shiftId) ||
+      state.missingShiftIds.has(shiftId)
+    ) {
+      continue;
+    }
+    if (next === undefined || compareId(shiftId, next) < 0) {
+      next = shiftId;
+    }
+  }
+  return next;
+}
+
+function collectUnreadRefundOrderIds(state: ReadState): string[] {
   const candidates = new Set<string>();
-  for (const shift of shiftsById.values()) {
+  for (const shift of state.completed.values()) {
     for (const tx of shift.transactions) {
       if (tx.tx_type !== REFUND_TX_TYPE || tx.order_id === null) {
         continue;
       }
       if (
-        !ordersById.has(tx.order_id) &&
-        !missingOrderIds.has(tx.order_id) &&
-        !knownToMirrorOrderIds.has(tx.order_id)
+        !state.ordersById.has(tx.order_id) &&
+        !state.missingOrderIds.has(tx.order_id) &&
+        !state.confirmedMissing.has(tx.order_id) &&
+        !state.knownToMirrorOrderIds.has(tx.order_id)
       ) {
         candidates.add(tx.order_id);
       }
@@ -327,31 +463,104 @@ function collectUnreadRefundOrderIds(
   return [...candidates].sort(compareId);
 }
 
+// Complete the set. Why the order document, then orders, then transactions:
+// a closed shift in the POS gets no new, changed or deleted orders and no new
+// transactions, so anything read after its (closed) document is final. Anything
+// read before the document may be stale, so no earlier read is proof. The loop
+// completes every shift that a held order names, and fetches refunded orders
+// that neither this call nor the mirror has; they may name more shifts. It ends
+// when nothing new is named. The fixed limit counts the refund rounds.
+async function completeSet(state: ReadState): Promise<void> {
+  for (let round = 0; ; round += 1) {
+    for (;;) {
+      const shiftId = nextPendingShiftId(state);
+      if (shiftId === undefined) {
+        break;
+      }
+      await completeShift(state, shiftId);
+    }
+
+    const candidateIds = collectUnreadRefundOrderIds(state);
+    if (candidateIds.length === 0) {
+      return;
+    }
+    if (round >= MAX_REFUND_ROUNDS) {
+      throw new PosSyncError('refundChainLimit');
+    }
+    const candidateSet = new Set(candidateIds);
+    const requestedUnknown = await state.unknownOrders(candidateIds);
+    const unknownSet = new Set<string>();
+    for (const id of requestedUnknown) {
+      if (!candidateSet.has(id)) {
+        throw new PosSyncError('unexpectedUnknownOrder');
+      }
+      unknownSet.add(id);
+    }
+    for (const id of candidateIds) {
+      if (!unknownSet.has(id)) {
+        state.knownToMirrorOrderIds.add(id);
+      }
+    }
+    for (const orderId of [...unknownSet].sort(compareId)) {
+      const document = await state.firestore.getOrder(orderId);
+      if (document === null) {
+        state.missingOrderIds.add(orderId);
+        continue;
+      }
+      const order = mapOrderDocument(document);
+      if (order.id !== orderId) {
+        throw new PosSyncError('firestoreInvalidResponse');
+      }
+      upsertOrder(state.ordersById, order);
+    }
+  }
+}
+
+function sortedById<T extends { id: string }>(rows: Iterable<T>): T[] {
+  return [...rows].sort((left, right) => compareId(left.id, right.id));
+}
+
+// The final lists never hold an id that is also in the result.
+function idsNotIn(
+  ids: ReadonlySet<string>,
+  ordersById: ReadonlyMap<string, PosOrderIngest>,
+): string[] {
+  return [...ids].filter((id) => !ordersById.has(id)).sort(compareId);
+}
+
 export async function readPeriod(
   firestore: PosFirestore,
   input: ReadPeriodInput,
 ): Promise<PeriodSnapshot> {
   const fromNanos = isoToNanos(input.from);
   const scanEndNanos = isoToNanos(input.scanEnd);
-  if (scanEndNanos <= fromNanos) {
+  // The queries work in whole milliseconds: both ends in one millisecond would
+  // read nothing.
+  if (
+    scanEndNanos <= fromNanos ||
+    scanEndNanos / 1_000_000n <= fromNanos / 1_000_000n
+  ) {
     throw new PosSyncError('invalidPeriod');
   }
 
-  const shiftsById = new Map<string, PosShiftIngest>();
-  const ordersById = new Map<string, PosOrderIngest>();
-  const missingShiftIds = new Set<string>();
-  const missingOrderIds = new Set<string>();
+  const state = newReadState(
+    firestore,
+    scanEndNanos,
+    input.unknownOrders,
+    new Set(),
+    new Set(),
+  );
 
   // 1. Shift documents: opened in [from, scanEnd), probe >= scanEnd, ten newest
-  //    before from, and each of openShiftIds by id. Read before orders and
-  //    transactions so a closed shift never misses a late order or refund.
+  //    before from, and each of openShiftIds by id. These documents are read
+  //    before any order or transaction of the same call.
   const rangeShiftDocs = await collectShiftOpeningRange(
     firestore,
     input.from,
     input.scanEnd,
   );
   for (const document of rangeShiftDocs) {
-    upsertShift(shiftsById, mapPeriodShift(document, scanEndNanos));
+    upsertShift(state.shiftDocs, mapPeriodShift(document, scanEndNanos));
   }
   const shiftProbe = await firestore.queryOrders(
     shiftOpeningProbeQuery(input.scanEnd),
@@ -363,21 +572,25 @@ export async function readPeriod(
     shiftsBeforeQuery(input.from, RECENT_BEFORE_SHIFT_LIMIT),
   );
   for (const document of recentBeforeDocs) {
-    upsertShift(shiftsById, mapPeriodShift(document, scanEndNanos));
+    upsertShift(state.shiftDocs, mapPeriodShift(document, scanEndNanos));
   }
   for (const shiftId of [...new Set(input.openShiftIds)].sort(compareId)) {
-    if (shiftsById.has(shiftId)) {
+    if (state.shiftDocs.has(shiftId)) {
       continue;
     }
     const document = await firestore.getShift(shiftId);
     if (document === null) {
-      missingShiftIds.add(shiftId);
+      state.missingShiftIds.add(shiftId);
       continue;
     }
-    upsertShift(shiftsById, mapPeriodShift(document, scanEndNanos, shiftId));
+    upsertShift(
+      state.shiftDocs,
+      mapPeriodShift(document, scanEndNanos, shiftId),
+    );
   }
 
   // 2. Orders with timestamp in [from, scanEnd), with bisection and later probe.
+  //    They are only a source of names and versions; the by-shift read decides.
   const windowOrderDocs = await collectTimestampRange(
     firestore,
     input.from,
@@ -390,199 +603,54 @@ export async function readPeriod(
     throw new PosSyncError('ordersAfterScanWindow');
   }
   for (const document of windowOrderDocs) {
-    upsertOrder(ordersById, mapOrderDocument(document));
+    upsertOrder(state.ordersById, mapOrderDocument(document));
   }
 
-  // 3. Shifts named by step 2 orders that step 1 did not read.
-  const step3Candidates = new Set<string>();
-  for (const order of ordersById.values()) {
-    if (!shiftsById.has(order.shift_id)) {
-      step3Candidates.add(order.shift_id);
-    }
-  }
-  const step3ShiftIds = new Set<string>();
-  for (const shiftId of [...step3Candidates].sort(compareId)) {
-    const document = await firestore.getShift(shiftId);
-    if (document === null) {
-      missingShiftIds.add(shiftId);
-      continue;
-    }
-    missingShiftIds.delete(shiftId);
-    shiftsById.set(shiftId, mapPeriodShift(document, scanEndNanos, shiftId));
-    step3ShiftIds.add(shiftId);
-  }
-
-  // 4. Orders by shift, one shift at a time with paging, for shifts opened
-  //    before from and for shifts read in step 3.
-  for (const shiftId of [...shiftsById.keys()].sort(compareId)) {
-    const shift = shiftsById.get(shiftId);
-    if (shift === undefined) {
-      continue;
-    }
-    if (isoToNanos(shift.opened_at) < fromNanos || step3ShiftIds.has(shiftId)) {
-      const shiftOrders = await readOrdersForShift(firestore, shiftId);
-      for (const order of shiftOrders) {
-        upsertOrder(ordersById, order);
-      }
-    }
-  }
-
-  // 5. Transactions of every shift that was read.
-  for (const shiftId of [...shiftsById.keys()].sort(compareId)) {
-    const shift = shiftsById.get(shiftId);
-    if (shift === undefined) {
-      continue;
-    }
-    const txDocs = await listShiftTransactions(firestore, shiftId);
-    shiftsById.set(shiftId, {
-      ...shift,
-      transactions: mapShiftTransactions(shiftId, txDocs),
-    });
-  }
-
-  // 6. Refund transactions naming an unread order: ask unknownOrders, GET each
-  //    unknown id, and read any newly named shift with its orders and
-  //    transactions until nothing new is named (bounded by MAX_REFUND_ROUNDS).
-  const knownToMirrorOrderIds = new Set<string>();
-  for (let round = 0; ; round += 1) {
-    const candidateIds = collectUnreadRefundOrderIds(
-      shiftsById,
-      ordersById,
-      missingOrderIds,
-      knownToMirrorOrderIds,
-    );
-    if (candidateIds.length === 0) {
-      break;
-    }
-    if (round >= MAX_REFUND_ROUNDS) {
-      throw new PosSyncError('refundChainLimit');
-    }
-    const candidateSet = new Set(candidateIds);
-    const requestedUnknown = await input.unknownOrders(candidateIds);
-    const unknownSet = new Set<string>();
-    for (const id of requestedUnknown) {
-      if (!candidateSet.has(id)) {
-        throw new PosSyncError('unexpectedUnknownOrder');
-      }
-      unknownSet.add(id);
-    }
-    for (const id of candidateIds) {
-      if (!unknownSet.has(id)) {
-        knownToMirrorOrderIds.add(id);
-      }
-    }
-    const unknownIds = [...unknownSet].sort(compareId);
-    if (unknownIds.length === 0) {
-      break;
-    }
-
-    const newShiftIds = new Set<string>();
-    for (const orderId of unknownIds) {
-      const document = await firestore.getOrder(orderId);
-      if (document === null) {
-        missingOrderIds.add(orderId);
-        continue;
-      }
-      const order = mapOrderDocument(document);
-      if (order.id !== orderId) {
-        throw new PosSyncError('firestoreInvalidResponse');
-      }
-      upsertOrder(ordersById, order);
-      if (!shiftsById.has(order.shift_id)) {
-        newShiftIds.add(order.shift_id);
-      }
-    }
-
-    for (const shiftId of [...newShiftIds].sort(compareId)) {
-      if (shiftsById.has(shiftId)) {
-        continue;
-      }
-      const shiftDoc = await firestore.getShift(shiftId);
-      if (shiftDoc === null) {
-        missingShiftIds.add(shiftId);
-        continue;
-      }
-      missingShiftIds.delete(shiftId);
-      const shift = mapPeriodShift(shiftDoc, scanEndNanos, shiftId);
-      shiftsById.set(shiftId, shift);
-      const shiftOrders = await readOrdersForShift(firestore, shiftId);
-      for (const order of shiftOrders) {
-        upsertOrder(ordersById, order);
-      }
-      const txDocs = await listShiftTransactions(firestore, shiftId);
-      shiftsById.set(shiftId, {
-        ...shift,
-        transactions: mapShiftTransactions(shiftId, txDocs),
-      });
-    }
-  }
+  // 3. Complete every shift that was read or named, and the refund closure.
+  await completeSet(state);
 
   return {
-    shifts: [...shiftsById.values()].sort((left, right) =>
-      compareId(left.id, right.id),
-    ),
-    orders: [...ordersById.values()].sort((left, right) =>
-      compareId(left.id, right.id),
-    ),
-    missingShiftIds: [...missingShiftIds].sort(compareId),
-    missingOrderIds: [...missingOrderIds].sort(compareId),
+    shifts: sortedById(state.completed.values()),
+    orders: sortedById(state.ordersById.values()),
+    missingShiftIds: [...state.missingShiftIds].sort(compareId),
+    missingOrderIds: idsNotIn(state.missingOrderIds, state.ordersById),
   };
 }
 
 export async function resolveDisappeared(
   firestore: PosFirestore,
-  candidateIds: readonly string[],
-  knownShiftIds: readonly string[] | ReadonlySet<string>,
+  input: ResolveDisappearedInput,
 ): Promise<DisappearedResolution> {
-  const uniqueCandidates = [...new Set(candidateIds)].sort(compareId);
-  const knownShifts = new Set(knownShiftIds);
-  const ordersById = new Map<string, PosOrderIngest>();
-  const confirmedMissing: string[] = [];
-  const shiftsToRead = new Set<string>();
-  const shiftsById = new Map<string, PosShiftIngest>();
-  const missingShiftIds = new Set<string>();
+  const scanEndNanos = isoToNanos(input.scanEnd);
+  const uniqueCandidates = [...new Set(input.candidateIds)].sort(compareId);
+  const state = newReadState(
+    firestore,
+    scanEndNanos,
+    input.unknownOrders,
+    new Set(input.completedShiftIds),
+    new Set(uniqueCandidates),
+  );
 
   for (const orderId of uniqueCandidates) {
     const document = await firestore.getOrder(orderId);
     if (document === null) {
-      confirmedMissing.push(orderId);
+      state.confirmedMissing.add(orderId);
       continue;
     }
     const order = mapOrderDocument(document);
     if (order.id !== orderId) {
       throw new PosSyncError('firestoreInvalidResponse');
     }
-    upsertOrder(ordersById, order);
-    if (!knownShifts.has(order.shift_id)) {
-      shiftsToRead.add(order.shift_id);
-    }
+    upsertOrder(state.ordersById, order);
   }
 
-  for (const shiftId of [...shiftsToRead].sort(compareId)) {
-    const document = await firestore.getShift(shiftId);
-    if (document === null) {
-      missingShiftIds.add(shiftId);
-      continue;
-    }
-    const shift = mapShiftDocument(document);
-    if (shift.id !== shiftId) {
-      throw new PosSyncError('firestoreInvalidResponse');
-    }
-    const txDocs = await listShiftTransactions(firestore, shiftId);
-    shiftsById.set(shiftId, {
-      ...shift,
-      transactions: mapShiftTransactions(shiftId, txDocs),
-    });
-  }
+  await completeSet(state);
 
   return {
-    orders: [...ordersById.values()].sort((left, right) =>
-      compareId(left.id, right.id),
-    ),
-    shifts: [...shiftsById.values()].sort((left, right) =>
-      compareId(left.id, right.id),
-    ),
-    confirmedMissing,
-    missingShiftIds: [...missingShiftIds].sort(compareId),
+    orders: sortedById(state.ordersById.values()),
+    shifts: sortedById(state.completed.values()),
+    confirmedMissing: idsNotIn(state.confirmedMissing, state.ordersById),
+    missingShiftIds: [...state.missingShiftIds].sort(compareId),
+    missingOrderIds: idsNotIn(state.missingOrderIds, state.ordersById),
   };
 }

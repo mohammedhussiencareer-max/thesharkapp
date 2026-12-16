@@ -406,7 +406,7 @@ function isOrdersStartAfterCursor(value: unknown): boolean {
 function isShiftOpeningRange(query: Record<string, unknown>): boolean {
   if (
     !hasExactKeys(query, ['select', 'from', 'where', 'limit']) ||
-    !isIntegerInRange(query.limit, 1, 300) ||
+    query.limit !== 300 ||
     !isRecord(query.where) ||
     !hasExactKeys(query.where, ['compositeFilter'])
   ) {
@@ -435,7 +435,7 @@ function isShiftOpeningRange(query: Record<string, unknown>): boolean {
 function isShiftsBeforeQuery(query: Record<string, unknown>): boolean {
   return (
     hasExactKeys(query, ['select', 'from', 'where', 'orderBy', 'limit']) &&
-    isIntegerInRange(query.limit, 1, 10) &&
+    query.limit === 10 &&
     isTimestampFieldFilter(query.where, 'opening_time', 'LESS_THAN') &&
     isSingleOrderBy(query.orderBy, 'opening_time', 'DESCENDING')
   );
@@ -456,7 +456,7 @@ function isOrdersByShiftPagedQuery(query: Record<string, unknown>): boolean {
       ['select', 'from', 'where', 'orderBy', 'limit'],
       ['startAt'],
     ) ||
-    !isIntegerInRange(query.limit, 1, 300) ||
+    query.limit !== 300 ||
     !isSingleOrderBy(query.orderBy, '__name__', 'ASCENDING')
   ) {
     return false;

@@ -11,16 +11,10 @@ import {
   firestoreTransactionsUrl,
 } from './firestore-read.ts';
 import { compareId } from './hash.ts';
-import {
-  mapOrderDocument,
-  mapShiftDocument,
-  mapShiftTransactions,
-} from './mapper.ts';
 import type { FirestoreRestDocument, PosFirestore } from './pos-firestore.ts';
 import {
   MAX_REFUND_ROUNDS,
   readPeriod,
-  RECENT_BEFORE_SHIFT_LIMIT,
   REFUND_TX_TYPE,
   resolveDisappeared,
   shiftOpeningProbeQuery,
@@ -163,7 +157,12 @@ type FakeFirestoreHandle = {
 function createFakeFirestore(
   world: FakeWorld,
   options?: {
-    beforeRequest?: (n: number, world: FakeWorld) => void;
+    beforeRequest?: (
+      n: number,
+      world: FakeWorld,
+      op: FakeRequestEvent['op'],
+      detail: string,
+    ) => void;
     txPageSize?: number;
   },
 ): FakeFirestoreHandle {
@@ -172,7 +171,7 @@ function createFakeFirestore(
 
   function record(op: FakeRequestEvent['op'], detail: string): void {
     requestCount += 1;
-    options?.beforeRequest?.(requestCount, world);
+    options?.beforeRequest?.(requestCount, world, op, detail);
     events.push({ n: requestCount, op, detail });
   }
 
@@ -415,7 +414,20 @@ describe('Firestore read guard for period reader shapes', () => {
   it.each<[string, unknown]>([
     // custody_shifts opening_time range near misses
     ['shift range limit 301', shiftOpeningRangeQuery(A, B, 301)],
+    ['shift range limit 299', shiftOpeningRangeQuery(A, B, 299)],
+    ['shift range limit 1', shiftOpeningRangeQuery(A, B, 1)],
     ['shift range limit 0', shiftOpeningRangeQuery(A, B, 0)],
+    ['shifts before limit 9', shiftsBeforeQuery(A, 9)],
+    ['shifts before limit 1', shiftsBeforeQuery(A, 1)],
+    ['orders by shift limit 299', shiftOrdersQuery('shift-1', 299)],
+    [
+      'orders by shift limit 299 with cursor',
+      shiftOrdersQuery('shift-1', 299, ORDER_REF),
+    ],
+    [
+      'orders by shift limit 301 with cursor',
+      shiftOrdersQuery('shift-1', 301, ORDER_REF),
+    ],
     [
       'shift range with orderBy',
       {
@@ -1149,14 +1161,15 @@ describe('readPeriod shift sources and transactions', () => {
     for (let i = 1; i <= 10; i += 1) {
       const day = String(i).padStart(2, '0');
       const isLongOpen = i === 1;
+      const padDay = String(10 + i).padStart(2, '0');
       addShift(world, {
         id: isLongOpen ? 'shift-long-open' : `shift-before-${day}`,
         openingTime: isLongOpen
           ? '2026-09-25T08:00:00Z'
-          : `2026-10-0${i}T08:00:00Z`,
-        closingTime: isLongOpen ? null : `2026-10-0${i}T18:00:00Z`,
+          : `2026-09-${padDay}T08:00:00Z`,
+        closingTime: isLongOpen ? null : `2026-09-${padDay}T18:00:00Z`,
         isActive: isLongOpen,
-        updateTime: `2026-10-0${i}T18:05:00Z`,
+        updateTime: `2026-09-${padDay}T18:05:00Z`,
       });
       if (isLongOpen) {
         addOrder(world, {
@@ -1229,6 +1242,24 @@ describe('readPeriod shift sources and transactions', () => {
     ]);
     expect(snapshot.missingShiftIds).toEqual(['shift-deleted-in-pos']);
     expect(snapshot.missingOrderIds).toEqual([]);
+    // All nine padding shifts before `from` are read as well (dates are valid).
+    expect(snapshot.shifts.map((s) => s.id)).toEqual(
+      [
+        'shift-before-02',
+        'shift-before-03',
+        'shift-before-04',
+        'shift-before-05',
+        'shift-before-06',
+        'shift-before-07',
+        'shift-before-08',
+        'shift-before-09',
+        'shift-before-10',
+        'shift-empty',
+        'shift-long-open',
+        'shift-old-open-mirror',
+        'shift-refund-only',
+      ].sort(compareId),
+    );
   });
 
   it('fails when a shift or order exists at or after scanEnd, or when period is invalid', async () => {
@@ -1987,6 +2018,8 @@ describe('readPeriod refund backfill', () => {
 // 6. resolveDisappeared
 // ---------------------------------------------------------------------------
 
+const RESOLVE_SCAN_END = '2026-10-20T00:00:00.000Z';
+
 describe('resolveDisappeared', () => {
   it('returns an order moved before from (with unknown shift and txs) and confirms only 404s as missing', async () => {
     const world = emptyWorld();
@@ -2028,16 +2061,17 @@ describe('resolveDisappeared', () => {
     });
 
     const { firestore, events } = createFakeFirestore(world);
-    const result = await resolveDisappeared(
-      firestore,
-      [
+    const result = await resolveDisappeared(firestore, {
+      candidateIds: [
         'order-deleted',
         'order-moved-old-shift',
         'order-moved-known-shift',
         'order-deleted',
       ],
-      ['shift-known'],
-    );
+      completedShiftIds: ['shift-known'],
+      unknownOrders: async () => [],
+      scanEnd: RESOLVE_SCAN_END,
+    });
 
     expect(result.orders.map((o) => o.id)).toEqual([
       'order-moved-known-shift',
@@ -2075,7 +2109,7 @@ describe('resolveDisappeared', () => {
       label: 'broken order body (missing required fields)',
       response: () =>
         jsonResponse({
-          name: `${DOC}/orders/order-broken`,
+          name: `${DOC}/orders/order-z-broken`,
           updateTime: '2026-10-12T10:00:00Z',
           fields: { status: { stringValue: 'complete' } },
         }),
@@ -2098,7 +2132,11 @@ describe('resolveDisappeared', () => {
   ])(
     'fails the whole call and confirms nothing when a read fails with $label',
     async ({ response, pattern }) => {
+      // `order-deleted` sorts before `order-z-broken`: the 404 is answered
+      // first, and the failure comes after a successful "not found".
+      const requested: string[] = [];
       const client = createPosFirestore('test-token', async (url) => {
+        requested.push(url);
         if (url.includes('/orders/order-deleted?')) {
           return new Response('missing', { status: 404 });
         }
@@ -2106,14 +2144,856 @@ describe('resolveDisappeared', () => {
       });
 
       await expect(
-        resolveDisappeared(client, ['order-deleted', 'order-broken'], []),
+        resolveDisappeared(client, {
+          candidateIds: ['order-z-broken', 'order-deleted'],
+          completedShiftIds: [],
+          unknownOrders: async () => [],
+          scanEnd: RESOLVE_SCAN_END,
+        }),
       ).rejects.toThrow(pattern);
+      expect(requested).toHaveLength(2);
+      expect(requested[0]).toContain('/orders/order-deleted?');
     },
   );
 });
 
 // ---------------------------------------------------------------------------
-// 7. Seeded random test: several hundred cases vs independent reference oracle
+// 7. Completeness per shift (review findings 1, 2, 3, 5, 7)
+// ---------------------------------------------------------------------------
+
+// Independent of the source: every shift that a result shows as closed holds
+// exactly the orders and transactions that the POS holds for it at the end.
+function expectClosedShiftsMatchSource(
+  shifts: readonly PosShiftIngest[],
+  orders: readonly PosOrderIngest[],
+  world: FakeWorld,
+  label: string,
+): number {
+  let checked = 0;
+  for (const shift of shifts) {
+    if (shift.is_active) {
+      continue;
+    }
+    checked += 1;
+    const source = [...world.orders.values()]
+      .filter((order) => order.shiftId === shift.id)
+      .sort((a, b) => compareId(a.id, b.id));
+    const got = orders
+      .filter((order) => order.shift_id === shift.id)
+      .sort((a, b) => compareId(a.id, b.id));
+    expect(
+      got.map((order) => order.id),
+      `${label}: orders of closed shift ${shift.id}`,
+    ).toEqual(source.map((order) => order.id));
+    expect(
+      got.map((order) => Number(order.total)),
+      `${label}: totals of closed shift ${shift.id}`,
+    ).toEqual(source.map((order) => order.total));
+    const sourceTxIds = (world.transactions.get(shift.id) ?? [])
+      .map((tx) => tx.txId)
+      .sort(compareId);
+    expect(
+      shift.transactions.map((tx) => tx.tx_id).sort(compareId),
+      `${label}: transactions of closed shift ${shift.id}`,
+    ).toEqual(sourceTxIds);
+  }
+  return checked;
+}
+
+const FIX_FROM = '2026-10-10T00:00:00.000Z';
+const FIX_SCAN_END = '2026-10-20T00:00:00.000Z';
+
+function addPaddingShifts(world: FakeWorld): void {
+  for (let i = 1; i <= 10; i += 1) {
+    const hour = String(i).padStart(2, '0');
+    addShift(world, {
+      id: `shift-pad-${hour}`,
+      openingTime: `2026-10-01T${hour}:00:00Z`,
+      closingTime: `2026-10-01T${hour}:30:00Z`,
+      isActive: false,
+      updateTime: `2026-10-01T${hour}:30:00Z`,
+    });
+  }
+}
+
+function closeWorldShift(world: FakeWorld, id: string, at: string): void {
+  const shift = world.shifts.get(id);
+  if (shift !== undefined) {
+    world.shifts.set(id, {
+      ...shift,
+      isActive: false,
+      closingTime: at,
+      updateTime: at,
+    });
+  }
+}
+
+describe('readPeriod completes every shift it returns', () => {
+  it('drops an order that was deleted before its shift closed (finding 1)', async () => {
+    const world = emptyWorld();
+    addPaddingShifts(world);
+    addShift(world, {
+      id: 'shift-old',
+      openingTime: '2026-08-01T08:00:00Z',
+      closingTime: null,
+      isActive: true,
+      updateTime: '2026-08-01T08:00:00Z',
+    });
+    for (const [id, timestamp] of [
+      ['order-gone', '2026-10-12T10:00:00Z'],
+      ['order-stay', '2026-10-12T11:00:00Z'],
+    ] as const) {
+      addOrder(world, {
+        id,
+        shiftId: 'shift-old',
+        timestamp,
+        updateTime: timestamp,
+        total: 10,
+      });
+    }
+    let applied = false;
+    const { firestore } = createFakeFirestore(world, {
+      beforeRequest(_n, current, op, detail) {
+        if (!applied && op === 'getShift' && detail === 'shift-old') {
+          applied = true;
+          current.orders.delete('order-gone');
+          closeWorldShift(current, 'shift-old', '2026-10-12T12:00:00Z');
+        }
+      },
+    });
+    const snapshot = await readPeriod(firestore, {
+      from: FIX_FROM,
+      scanEnd: FIX_SCAN_END,
+      openShiftIds: [],
+      unknownOrders: async () => [],
+    });
+    expect(applied).toBe(true);
+    expect(snapshot.shifts.find((s) => s.id === 'shift-old')?.is_active).toBe(
+      false,
+    );
+    expect(snapshot.orders.map((o) => o.id)).toEqual(['order-stay']);
+  });
+
+  it('drops a refunded order that was deleted before its shift closed (finding 1, refund path)', async () => {
+    const world = emptyWorld();
+    addPaddingShifts(world);
+    addShift(world, {
+      id: 'shift-now',
+      openingTime: '2026-10-12T08:00:00Z',
+      closingTime: '2026-10-12T18:00:00Z',
+      isActive: false,
+      updateTime: '2026-10-12T18:00:00Z',
+    });
+    addTx(world, {
+      txId: 'tx-refund',
+      shiftId: 'shift-now',
+      type: REFUND_TX_TYPE,
+      amount: 10,
+      timestamp: '2026-10-12T10:00:00Z',
+      orderId: 'order-r1',
+    });
+    addShift(world, {
+      id: 'shift-t',
+      openingTime: '2026-08-01T08:00:00Z',
+      closingTime: null,
+      isActive: true,
+      updateTime: '2026-08-01T08:00:00Z',
+    });
+    for (const id of ['order-r1', 'order-r2']) {
+      addOrder(world, {
+        id,
+        shiftId: 'shift-t',
+        timestamp: '2026-08-01T10:00:00Z',
+        updateTime: '2026-08-01T10:00:00Z',
+        total: 10,
+      });
+    }
+    let applied = false;
+    const { firestore } = createFakeFirestore(world, {
+      beforeRequest(_n, current, op, detail) {
+        if (!applied && op === 'getShift' && detail === 'shift-t') {
+          applied = true;
+          current.orders.delete('order-r1');
+          closeWorldShift(current, 'shift-t', '2026-10-12T12:00:00Z');
+        }
+      },
+    });
+    const snapshot = await readPeriod(firestore, {
+      from: FIX_FROM,
+      scanEnd: FIX_SCAN_END,
+      openShiftIds: [],
+      unknownOrders: async (ids) => ids,
+    });
+    expect(applied).toBe(true);
+    expect(snapshot.orders.map((o) => o.id)).toEqual(['order-r2']);
+    expect(snapshot.missingOrderIds).toEqual(['order-r1']);
+    expect(snapshot.shifts.find((s) => s.id === 'shift-t')?.is_active).toBe(
+      false,
+    );
+  });
+
+  it('reads the orders of a shift opened inside the period when an order time was moved before it (finding 2)', async () => {
+    const world = emptyWorld();
+    addShift(world, {
+      id: 'shift-in',
+      openingTime: '2026-10-10T09:01:00Z',
+      closingTime: '2026-10-10T18:00:00Z',
+      isActive: false,
+      updateTime: '2026-10-10T18:00:00Z',
+    });
+    addOrder(world, {
+      id: 'order-moved',
+      shiftId: 'shift-in',
+      timestamp: '2026-10-09T23:59:00Z',
+      updateTime: '2026-10-10T09:30:00Z',
+      total: 33,
+    });
+    addOrder(world, {
+      id: 'order-normal',
+      shiftId: 'shift-in',
+      timestamp: '2026-10-10T10:00:00Z',
+      updateTime: '2026-10-10T10:00:00Z',
+      total: 12,
+    });
+    const { firestore } = createFakeFirestore(world);
+    const snapshot = await readPeriod(firestore, {
+      from: FIX_FROM,
+      scanEnd: FIX_SCAN_END,
+      openShiftIds: [],
+      unknownOrders: async () => [],
+    });
+    expect(snapshot.orders.map((o) => o.id)).toEqual([
+      'order-moved',
+      'order-normal',
+    ]);
+  });
+
+  it('does not list a refunded order as missing when it was found later (finding 5)', async () => {
+    const world = emptyWorld();
+    addPaddingShifts(world);
+    addShift(world, {
+      id: 'shift-now',
+      openingTime: '2026-10-12T08:00:00Z',
+      closingTime: '2026-10-12T18:00:00Z',
+      isActive: false,
+      updateTime: '2026-10-12T18:00:00Z',
+    });
+    for (const id of ['order-a', 'order-b']) {
+      addTx(world, {
+        txId: `tx-${id}`,
+        shiftId: 'shift-now',
+        type: REFUND_TX_TYPE,
+        amount: 10,
+        timestamp: '2026-10-12T10:00:00Z',
+        orderId: id,
+      });
+    }
+    addShift(world, {
+      id: 'shift-new',
+      openingTime: '2026-09-01T08:00:00Z',
+      closingTime: null,
+      isActive: true,
+      updateTime: '2026-09-01T08:00:00Z',
+    });
+    addOrder(world, {
+      id: 'order-b',
+      shiftId: 'shift-new',
+      timestamp: '2026-09-01T10:00:00Z',
+      updateTime: '2026-09-01T10:00:00Z',
+      total: 20,
+    });
+    let applied = false;
+    const { firestore } = createFakeFirestore(world, {
+      beforeRequest(_n, current, op, detail) {
+        if (
+          !applied &&
+          op === 'query' &&
+          detail.startsWith('ordersByShift:shift-new:')
+        ) {
+          applied = true;
+          addOrder(current, {
+            id: 'order-a',
+            shiftId: 'shift-new',
+            timestamp: '2026-09-01T11:00:00Z',
+            updateTime: '2026-09-01T11:00:00Z',
+            total: 10,
+          });
+        }
+      },
+    });
+    const snapshot = await readPeriod(firestore, {
+      from: FIX_FROM,
+      scanEnd: FIX_SCAN_END,
+      openShiftIds: [],
+      unknownOrders: async (ids) => ids,
+    });
+    expect(applied).toBe(true);
+    expect(snapshot.orders.map((o) => o.id)).toEqual(['order-a', 'order-b']);
+    expect(snapshot.missingOrderIds).toEqual([]);
+  });
+
+  it('fails with invalidPeriod when both ends fall into one millisecond (finding 7)', async () => {
+    const world = emptyWorld();
+    const { firestore, events } = createFakeFirestore(world);
+    await expect(
+      readPeriod(firestore, {
+        from: '2026-10-10T00:00:00.000100Z',
+        scanEnd: '2026-10-10T00:00:00.000900Z',
+        openShiftIds: [],
+        unknownOrders: async () => [],
+      }),
+    ).rejects.toThrow(/sync period end must be after start/);
+    expect(events).toHaveLength(0);
+
+    // Two different milliseconds are a valid period.
+    await expect(
+      readPeriod(firestore, {
+        from: '2026-10-10T00:00:00.000Z',
+        scanEnd: '2026-10-10T00:00:00.001Z',
+        openShiftIds: [],
+        unknownOrders: async () => [],
+      }),
+    ).resolves.toMatchObject({ shifts: [], orders: [] });
+  });
+
+  it('reads the shift range by bisection when more than 300 shifts opened inside the period', async () => {
+    const world = emptyWorld();
+    const fromMs = Date.parse(FIX_FROM);
+    for (let i = 0; i < 640; i += 1) {
+      const openMs = fromMs + (i + 1) * 60_000;
+      addShift(world, {
+        id: `shift-many-${String(i).padStart(4, '0')}`,
+        openingTime: new Date(openMs).toISOString(),
+        closingTime: new Date(openMs + 30_000).toISOString(),
+        isActive: false,
+        updateTime: new Date(openMs + 30_000).toISOString(),
+      });
+    }
+    const { firestore, events } = createFakeFirestore(world);
+    const snapshot = await readPeriod(firestore, {
+      from: FIX_FROM,
+      scanEnd: FIX_SCAN_END,
+      openShiftIds: [],
+      unknownOrders: async () => [],
+    });
+    expect(snapshot.shifts).toHaveLength(640);
+    expect(
+      events.filter((e) => e.detail.startsWith('shiftsRange:')).length,
+    ).toBeGreaterThan(1);
+  });
+
+  it('needs about three requests per shift: 36 shifts with 100 orders each', async () => {
+    const world = emptyWorld();
+    const fromMs = Date.parse(FIX_FROM);
+    for (let s = 0; s < 36; s += 1) {
+      const openMs = fromMs + s * 6 * 3_600_000;
+      const shiftId = `shift-cnt-${String(s).padStart(2, '0')}`;
+      addShift(world, {
+        id: shiftId,
+        openingTime: new Date(openMs).toISOString(),
+        closingTime: new Date(openMs + 5 * 3_600_000).toISOString(),
+        isActive: false,
+        updateTime: new Date(openMs + 5 * 3_600_000).toISOString(),
+      });
+      for (let i = 0; i < 100; i += 1) {
+        addOrder(world, {
+          id: `ord-cnt-${String(s).padStart(2, '0')}-${String(i).padStart(3, '0')}`,
+          shiftId,
+          timestamp: new Date(openMs + (i + 1) * 60_000).toISOString(),
+          updateTime: new Date(openMs + 5 * 3_600_000).toISOString(),
+          total: 7,
+        });
+      }
+    }
+    const { firestore, events } = createFakeFirestore(world);
+    const snapshot = await readPeriod(firestore, {
+      from: FIX_FROM,
+      scanEnd: '2026-11-20T00:00:00.000Z',
+      openShiftIds: [],
+      unknownOrders: async () => [],
+    });
+    expect(snapshot.shifts).toHaveLength(36);
+    expect(snapshot.orders).toHaveLength(3600);
+    // Per shift: one by-shift read and one transaction read. The fixed part is
+    // the shift range, the two probes, the ten-before query and the order range
+    // bisection. A read per order (3,600) or per order and shift would break it.
+    expect(events.length).toBeLessThanOrEqual(36 * 3 + REQUEST_FIXED_MARGIN);
+  });
+});
+
+const REQUEST_FIXED_MARGIN = 40;
+
+describe('resolveDisappeared completes the shifts it names', () => {
+  it('reads the other orders and the refunds of a named shift that closed just before its document was read (finding 3)', async () => {
+    const world = emptyWorld();
+    addShift(world, {
+      id: 'shift-t',
+      openingTime: '2026-09-01T08:00:00Z',
+      closingTime: null,
+      isActive: true,
+      updateTime: '2026-09-01T08:00:00Z',
+    });
+    addOrder(world, {
+      id: 'order-moved',
+      shiftId: 'shift-t',
+      timestamp: '2026-09-01T10:00:00Z',
+      updateTime: '2026-10-12T10:00:00Z',
+      total: 50,
+    });
+    addTx(world, {
+      txId: 'tx-t-refund',
+      shiftId: 'shift-t',
+      type: REFUND_TX_TYPE,
+      amount: 5,
+      timestamp: '2026-09-01T12:00:00Z',
+      orderId: 'order-w',
+    });
+    addShift(world, {
+      id: 'shift-u',
+      openingTime: '2026-08-01T08:00:00Z',
+      closingTime: '2026-08-01T18:00:00Z',
+      isActive: false,
+      updateTime: '2026-08-01T18:00:00Z',
+    });
+    for (const id of ['order-w', 'order-u2']) {
+      addOrder(world, {
+        id,
+        shiftId: 'shift-u',
+        timestamp: '2026-08-01T10:00:00Z',
+        updateTime: '2026-08-01T10:00:00Z',
+        total: 8,
+      });
+    }
+    addTx(world, {
+      txId: 'tx-u-1',
+      shiftId: 'shift-u',
+      type: 2,
+      amount: 3,
+      timestamp: '2026-08-01T12:00:00Z',
+      orderId: null,
+    });
+    let applied = false;
+    const asked: string[][] = [];
+    const { firestore } = createFakeFirestore(world, {
+      beforeRequest(_n, current, op, detail) {
+        if (!applied && op === 'getShift' && detail === 'shift-t') {
+          applied = true;
+          addOrder(current, {
+            id: 'order-last',
+            shiftId: 'shift-t',
+            timestamp: '2026-09-01T20:00:00Z',
+            updateTime: '2026-09-01T20:00:00Z',
+            total: 9,
+          });
+          addTx(current, {
+            txId: 'tx-t-last',
+            shiftId: 'shift-t',
+            type: 2,
+            amount: 9,
+            timestamp: '2026-09-01T20:00:00Z',
+            orderId: null,
+          });
+          closeWorldShift(current, 'shift-t', '2026-09-01T21:00:00Z');
+        }
+      },
+    });
+    const result = await resolveDisappeared(firestore, {
+      candidateIds: ['order-moved', 'order-deleted'],
+      completedShiftIds: ['shift-other'],
+      unknownOrders: async (ids) => {
+        asked.push([...ids]);
+        return ids;
+      },
+      scanEnd: FIX_SCAN_END,
+    });
+    expect(applied).toBe(true);
+    expect(result.confirmedMissing).toEqual(['order-deleted']);
+    expect(result.orders.map((o) => o.id)).toEqual([
+      'order-last',
+      'order-moved',
+      'order-u2',
+      'order-w',
+    ]);
+    expect(result.shifts.map((s) => s.id)).toEqual(['shift-t', 'shift-u']);
+    expect(result.shifts[0]?.is_active).toBe(false);
+    expect(result.shifts[0]?.transactions.map((t) => t.tx_id)).toEqual([
+      'tx-t-last',
+      'tx-t-refund',
+    ]);
+    expect(result.shifts[1]?.transactions.map((t) => t.tx_id)).toEqual([
+      'tx-u-1',
+    ]);
+    expect(asked).toEqual([['order-w']]);
+    expect(result.missingShiftIds).toEqual([]);
+    expect(result.missingOrderIds).toEqual([]);
+  });
+
+  it('completes a shift that the mirror knows when this run did not complete it', async () => {
+    const world = emptyWorld();
+    addShift(world, {
+      id: 'shift-known',
+      openingTime: '2026-09-01T08:00:00Z',
+      closingTime: '2026-09-01T21:00:00Z',
+      isActive: false,
+      updateTime: '2026-09-01T21:00:00Z',
+    });
+    addOrder(world, {
+      id: 'order-moved',
+      shiftId: 'shift-known',
+      timestamp: '2026-09-01T10:00:00Z',
+      updateTime: '2026-10-12T10:00:00Z',
+      total: 50,
+    });
+    addOrder(world, {
+      id: 'order-sibling',
+      shiftId: 'shift-known',
+      timestamp: '2026-09-01T11:00:00Z',
+      updateTime: '2026-09-01T11:00:00Z',
+      total: 5,
+    });
+    const { firestore } = createFakeFirestore(world);
+    const result = await resolveDisappeared(firestore, {
+      candidateIds: ['order-moved'],
+      completedShiftIds: [],
+      unknownOrders: async () => [],
+      scanEnd: FIX_SCAN_END,
+    });
+    expect(result.orders.map((o) => o.id)).toEqual([
+      'order-moved',
+      'order-sibling',
+    ]);
+    expect(result.shifts.map((s) => s.id)).toEqual(['shift-known']);
+  });
+
+  it('removes a candidate that is deleted before its named shift closes and confirms it missing', async () => {
+    const world = emptyWorld();
+    addShift(world, {
+      id: 'shift-t',
+      openingTime: '2026-09-01T08:00:00Z',
+      closingTime: null,
+      isActive: true,
+      updateTime: '2026-09-01T08:00:00Z',
+    });
+    addOrder(world, {
+      id: 'order-cand',
+      shiftId: 'shift-t',
+      timestamp: '2026-09-01T10:00:00Z',
+      updateTime: '2026-09-01T10:00:00Z',
+      total: 5,
+    });
+    let applied = false;
+    const { firestore } = createFakeFirestore(world, {
+      beforeRequest(_n, current, op, detail) {
+        if (!applied && op === 'getShift' && detail === 'shift-t') {
+          applied = true;
+          current.orders.delete('order-cand');
+          closeWorldShift(current, 'shift-t', '2026-09-01T21:00:00Z');
+        }
+      },
+    });
+    const result = await resolveDisappeared(firestore, {
+      candidateIds: ['order-cand'],
+      completedShiftIds: [],
+      unknownOrders: async () => [],
+      scanEnd: FIX_SCAN_END,
+    });
+    expect(applied).toBe(true);
+    expect(result.orders).toEqual([]);
+    expect(result.confirmedMissing).toEqual(['order-cand']);
+    expect(result.shifts.map((s) => s.id)).toEqual(['shift-t']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. A change before the n-th request, for every n
+// ---------------------------------------------------------------------------
+
+type InterleavingCase = {
+  label: string;
+  setup: (world: FakeWorld) => void;
+  change: (world: FakeWorld) => void;
+  openShiftIds?: string[];
+};
+
+function twoShiftMoveCase(
+  label: string,
+  fromShift: string,
+  toShift: string,
+): InterleavingCase {
+  return {
+    label,
+    setup: (world) => {
+      // Both shifts are older than the ten newest before `from`: they are
+      // named only by orders of the period.
+      addPaddingShifts(world);
+      for (const [id, openingTime] of [
+        ['shift-a', '2026-08-01T08:00:00Z'],
+        ['shift-b', '2026-08-02T08:00:00Z'],
+      ] as const) {
+        addShift(world, {
+          id,
+          openingTime,
+          closingTime: null,
+          isActive: true,
+          updateTime: openingTime,
+        });
+      }
+      addOrder(world, {
+        id: 'order-x',
+        shiftId: fromShift,
+        timestamp: '2026-10-12T10:00:00Z',
+        updateTime: '2026-10-12T10:00:00Z',
+        total: 11,
+      });
+      addOrder(world, {
+        id: 'order-y',
+        shiftId: toShift,
+        timestamp: '2026-10-12T11:00:00Z',
+        updateTime: '2026-10-12T11:00:00Z',
+        total: 22,
+      });
+    },
+    change: (world) => {
+      const moved = world.orders.get('order-x');
+      if (moved !== undefined) {
+        world.orders.set('order-x', {
+          ...moved,
+          shiftId: toShift,
+          updateTime: '2026-10-12T12:00:00Z',
+        });
+      }
+      closeWorldShift(world, 'shift-a', '2026-10-12T12:05:00Z');
+      closeWorldShift(world, 'shift-b', '2026-10-12T12:06:00Z');
+    },
+  };
+}
+
+const INTERLEAVING_CASES: InterleavingCase[] = [
+  {
+    label: 'an order is deleted before the shift closes',
+    setup: (world) => {
+      addPaddingShifts(world);
+      addShift(world, {
+        id: 'shift-target',
+        openingTime: '2026-08-01T08:00:00Z',
+        closingTime: null,
+        isActive: true,
+        updateTime: '2026-08-01T08:00:00Z',
+      });
+      for (const [id, timestamp] of [
+        ['order-gone', '2026-10-12T10:00:00Z'],
+        ['order-stay', '2026-10-12T11:00:00Z'],
+      ] as const) {
+        addOrder(world, {
+          id,
+          shiftId: 'shift-target',
+          timestamp,
+          updateTime: timestamp,
+          total: 10,
+        });
+      }
+    },
+    change: (world) => {
+      world.orders.delete('order-gone');
+      closeWorldShift(world, 'shift-target', '2026-10-12T12:00:00Z');
+    },
+  },
+  {
+    label: 'an order time moves before the opening of the shift',
+    setup: (world) => {
+      addShift(world, {
+        id: 'shift-target',
+        openingTime: '2026-10-12T08:00:00Z',
+        closingTime: null,
+        isActive: true,
+        updateTime: '2026-10-12T08:00:00Z',
+      });
+      for (const [id, timestamp] of [
+        ['order-moves', '2026-10-12T09:00:00Z'],
+        ['order-stays', '2026-10-12T10:00:00Z'],
+      ] as const) {
+        addOrder(world, {
+          id,
+          shiftId: 'shift-target',
+          timestamp,
+          updateTime: timestamp,
+          total: 10,
+        });
+      }
+    },
+    change: (world) => {
+      const order = world.orders.get('order-moves');
+      if (order !== undefined) {
+        world.orders.set('order-moves', {
+          ...order,
+          timestamp: '2026-10-09T10:00:00Z',
+          updateTime: '2026-10-12T11:00:00Z',
+        });
+      }
+      closeWorldShift(world, 'shift-target', '2026-10-12T12:00:00Z');
+    },
+  },
+  {
+    label: 'a shift opens inside the period, gets orders and closes',
+    setup: (world) => {
+      addPaddingShifts(world);
+      addShift(world, {
+        id: 'shift-base',
+        openingTime: '2026-10-11T08:00:00Z',
+        closingTime: '2026-10-11T18:00:00Z',
+        isActive: false,
+        updateTime: '2026-10-11T18:00:00Z',
+      });
+    },
+    change: (world) => {
+      addShift(world, {
+        id: 'shift-late',
+        openingTime: '2026-10-13T08:00:00Z',
+        closingTime: '2026-10-13T18:00:00Z',
+        isActive: false,
+        updateTime: '2026-10-13T18:00:00Z',
+      });
+      addOrder(world, {
+        id: 'order-late-in',
+        shiftId: 'shift-late',
+        timestamp: '2026-10-13T09:00:00Z',
+        updateTime: '2026-10-13T09:00:00Z',
+        total: 5,
+      });
+      addOrder(world, {
+        id: 'order-late-before',
+        shiftId: 'shift-late',
+        timestamp: '2026-10-09T09:00:00Z',
+        updateTime: '2026-10-13T09:30:00Z',
+        total: 6,
+      });
+      addTx(world, {
+        txId: 'tx-late',
+        shiftId: 'shift-late',
+        type: 2,
+        amount: 5,
+        timestamp: '2026-10-13T09:00:00Z',
+        orderId: null,
+      });
+    },
+  },
+  {
+    label: 'a refund is added and the shift closes',
+    setup: (world) => {
+      addShift(world, {
+        id: 'shift-target',
+        openingTime: '2026-10-12T08:00:00Z',
+        closingTime: null,
+        isActive: true,
+        updateTime: '2026-10-12T08:00:00Z',
+      });
+      addOrder(world, {
+        id: 'order-1',
+        shiftId: 'shift-target',
+        timestamp: '2026-10-12T09:00:00Z',
+        updateTime: '2026-10-12T09:00:00Z',
+        total: 10,
+      });
+      addTx(world, {
+        txId: 'tx-first',
+        shiftId: 'shift-target',
+        type: 2,
+        amount: 10,
+        timestamp: '2026-10-12T09:01:00Z',
+        orderId: null,
+      });
+    },
+    change: (world) => {
+      addTx(world, {
+        txId: 'tx-refund-late',
+        shiftId: 'shift-target',
+        type: REFUND_TX_TYPE,
+        amount: 4,
+        timestamp: '2026-10-12T11:00:00Z',
+        orderId: 'order-1',
+      });
+      addTx(world, {
+        txId: 'tx-refund-ghost',
+        shiftId: 'shift-target',
+        type: REFUND_TX_TYPE,
+        amount: 4,
+        timestamp: '2026-10-12T11:01:00Z',
+        orderId: 'order-ghost',
+      });
+      closeWorldShift(world, 'shift-target', '2026-10-12T12:00:00Z');
+    },
+  },
+  twoShiftMoveCase(
+    'an order moves from shift-a to shift-b',
+    'shift-a',
+    'shift-b',
+  ),
+  twoShiftMoveCase(
+    'an order moves from shift-b to shift-a',
+    'shift-b',
+    'shift-a',
+  ),
+];
+
+describe('readPeriod with a change before the n-th request', () => {
+  it.each(INTERLEAVING_CASES)(
+    'a closed shift holds what the POS holds at the end, for every n ($label)',
+    async ({ setup, change, openShiftIds }) => {
+      const run = async (
+        triggerAt: number,
+      ): Promise<{
+        snapshot: PeriodSnapshot;
+        world: FakeWorld;
+        requests: number;
+      }> => {
+        const world = emptyWorld();
+        setup(world);
+        let applied = false;
+        const { firestore, events } = createFakeFirestore(world, {
+          beforeRequest(n, current) {
+            if (n === triggerAt && !applied) {
+              applied = true;
+              change(current);
+            }
+          },
+        });
+        const snapshot = await readPeriod(firestore, {
+          from: FIX_FROM,
+          scanEnd: FIX_SCAN_END,
+          openShiftIds: openShiftIds ?? [],
+          unknownOrders: async (ids) => ids,
+        });
+        return { snapshot, world, requests: events.length };
+      };
+
+      const baseline = await run(Number.MAX_SAFE_INTEGER);
+      let closedChecked = 0;
+      for (
+        let triggerAt = 1;
+        triggerAt <= baseline.requests + 2;
+        triggerAt += 1
+      ) {
+        const { snapshot, world } = await run(triggerAt);
+        closedChecked += expectClosedShiftsMatchSource(
+          snapshot.shifts,
+          snapshot.orders,
+          world,
+          `triggerAt=${triggerAt}`,
+        );
+        expect(
+          snapshot.missingOrderIds.filter((id) =>
+            snapshot.orders.some((o) => o.id === id),
+          ),
+        ).toEqual([]);
+      }
+      expect(closedChecked).toBeGreaterThan(0);
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 9. Seeded random tests. The expected values are calculated from the fake's
+//    own data here, with no constants or mappers from the source.
 // ---------------------------------------------------------------------------
 
 function mulberry32(seed: number): () => number {
@@ -2130,427 +3010,612 @@ function randInt(rng: () => number, min: number, max: number): number {
   return min + Math.floor(rng() * (max - min + 1));
 }
 
-/**
- * Independent reference calculation directly from the fake's raw data,
- * following the six rules in the specification without sharing readPeriod code.
- */
-function referenceReadPeriod(
-  world: FakeWorld,
-  from: string,
-  scanEnd: string,
-  openShiftIds: readonly string[],
-  mirrorKnownOrders: ReadonlySet<string>,
-): PeriodSnapshot | { error: string } {
-  const fromMs = Date.parse(from);
-  const scanEndMs = Date.parse(scanEnd);
-  if (scanEndMs <= fromMs) {
-    return { error: 'invalidPeriod' };
+function pick<T>(rng: () => number, items: readonly T[]): T | undefined {
+  return items.length === 0
+    ? undefined
+    : items[randInt(rng, 0, items.length - 1)];
+}
+
+const RANDOM_FROM = '2026-10-10T00:00:00.000Z';
+const RANDOM_SCAN_END = '2026-10-20T00:00:00.000Z';
+const RANDOM_FROM_MS = Date.parse(RANDOM_FROM);
+const RANDOM_SCAN_END_MS = Date.parse(RANDOM_SCAN_END);
+const DAY_MS = 24 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+// Rules of the reader, written again here on purpose.
+const REFUND_TYPE = 3;
+const NEWEST_BEFORE_FROM = 10;
+const MAX_ROUNDS = 10;
+
+type Clock = { tick: number };
+
+function stamp(clock: Clock): string {
+  clock.tick += 1;
+  return new Date(
+    Date.parse('2026-11-01T00:00:00Z') + clock.tick * 1000,
+  ).toISOString();
+}
+
+type RandomWorld = {
+  world: FakeWorld;
+  allOrderIds: string[];
+  openShiftIds: string[];
+  mirrorKnown: Set<string>;
+};
+
+function buildRandomWorld(
+  rng: () => number,
+  trial: number,
+  clock: Clock,
+): RandomWorld {
+  const world = emptyWorld();
+  const shiftCount = randInt(rng, 0, 22);
+  const shiftIds: string[] = [];
+  const tag = String(trial).padStart(3, '0');
+
+  for (let i = 0; i < shiftCount; i += 1) {
+    const id = `s-${tag}-${String(i).padStart(2, '0')}`;
+    const openMs =
+      rng() < 0.55
+        ? RANDOM_FROM_MS - randInt(rng, 1, 30 * 24) * HOUR_MS - i * 1000
+        : randInt(rng, RANDOM_FROM_MS, RANDOM_SCAN_END_MS - HOUR_MS);
+    const isActive = rng() < 0.5;
+    const closeMs = isActive
+      ? null
+      : Math.min(
+          RANDOM_SCAN_END_MS - 1000,
+          openMs + randInt(rng, 1, 12) * HOUR_MS,
+        );
+    addShift(world, {
+      id,
+      openingTime: new Date(openMs).toISOString(),
+      closingTime: closeMs === null ? null : new Date(closeMs).toISOString(),
+      isActive,
+      updateTime: stamp(clock),
+    });
+    shiftIds.push(id);
   }
 
+  const allOrderIds: string[] = [];
+  const orderCount = randInt(rng, 0, 40);
+  for (let i = 0; i < orderCount; i += 1) {
+    const id = `o-${tag}-${String(i).padStart(2, '0')}`;
+    const orphan = shiftIds.length === 0 || rng() < 0.05;
+    const shiftId = orphan
+      ? `s-missing-${trial}-${i % 2}`
+      : (pick(rng, shiftIds) ?? 's-missing');
+    const shift = world.shifts.get(shiftId);
+    const moveRoll = rng();
+    let orderMs: number;
+    if (moveRoll < 0.2 && shift !== undefined) {
+      orderMs = RANDOM_FROM_MS - randInt(rng, 1, 20 * 24) * HOUR_MS;
+    } else if (moveRoll < 0.35) {
+      orderMs = randInt(rng, RANDOM_FROM_MS, RANDOM_SCAN_END_MS - 1000);
+    } else if (shift !== undefined) {
+      orderMs = Math.min(
+        RANDOM_SCAN_END_MS - 1000,
+        Date.parse(shift.openingTime) + randInt(rng, 0, 8 * HOUR_MS),
+      );
+    } else {
+      orderMs = randInt(
+        rng,
+        RANDOM_FROM_MS - 10 * DAY_MS,
+        RANDOM_SCAN_END_MS - 1000,
+      );
+    }
+    addOrder(world, {
+      id,
+      shiftId,
+      timestamp: new Date(orderMs).toISOString(),
+      updateTime: stamp(clock),
+      total: randInt(rng, 5, 250),
+    });
+    allOrderIds.push(id);
+  }
+
+  for (const shiftId of shiftIds) {
+    const shift = world.shifts.get(shiftId);
+    if (shift === undefined) {
+      continue;
+    }
+    const baseMs = Date.parse(shift.openingTime);
+    const txCount = randInt(rng, 0, 4);
+    for (let t = 0; t < txCount; t += 1) {
+      const roll = rng();
+      const type = roll < 0.3 ? 0 : roll < 0.5 ? 2 : REFUND_TYPE;
+      let orderId: string | null = null;
+      if (type === REFUND_TYPE) {
+        const target = rng();
+        if (target < 0.15) {
+          orderId = `o-ghost-${trial}-${t}`;
+        } else if (target >= 0.25) {
+          orderId = pick(rng, allOrderIds) ?? null;
+        }
+      } else if (type === 0 && rng() < 0.5) {
+        orderId = pick(rng, allOrderIds) ?? null;
+      }
+      addTx(world, {
+        txId: `tx-${shiftId}-${t}`,
+        shiftId,
+        type,
+        amount: randInt(rng, 1, 100),
+        timestamp: new Date(
+          Math.min(RANDOM_SCAN_END_MS - 1000, baseMs + (t + 1) * 60_000),
+        ).toISOString(),
+        orderId,
+      });
+    }
+  }
+
+  const openShiftIds: string[] = [];
+  for (const id of shiftIds) {
+    if (rng() < 0.15) openShiftIds.push(id);
+  }
+  if (rng() < 0.25) {
+    openShiftIds.push(`s-open-gone-${trial}`);
+  }
+  const mirrorKnown = new Set<string>();
+  for (const id of allOrderIds) {
+    if (rng() < 0.4) mirrorKnown.add(id);
+  }
+  return { world, allOrderIds, openShiftIds, mirrorKnown };
+}
+
+// --- static worlds: the full result, calculated from the rules ---------------
+
+type Projection = {
+  shifts: Array<{ id: string; active: boolean; txIds: string[] }>;
+  orders: Array<{ id: string; shiftId: string; total: number }>;
+  missingShiftIds: string[];
+  missingOrderIds: string[];
+  confirmedMissing?: string[];
+};
+
+function projectResult(result: {
+  shifts: readonly PosShiftIngest[];
+  orders: readonly PosOrderIngest[];
+  missingShiftIds: readonly string[];
+  missingOrderIds: readonly string[];
+  confirmedMissing?: readonly string[];
+}): Projection {
+  const projection: Projection = {
+    shifts: result.shifts.map((s) => ({
+      id: s.id,
+      active: s.is_active,
+      txIds: s.transactions.map((t) => t.tx_id).sort(compareId),
+    })),
+    orders: result.orders.map((o) => ({
+      id: o.id,
+      shiftId: o.shift_id,
+      total: Number(o.total),
+    })),
+    missingShiftIds: [...result.missingShiftIds],
+    missingOrderIds: [...result.missingOrderIds],
+  };
+  if (result.confirmedMissing !== undefined) {
+    projection.confirmedMissing = [...result.confirmedMissing];
+  }
+  return projection;
+}
+
+function referenceClosure(
+  world: FakeWorld,
+  held: Map<string, FakeOrder>,
+  docShiftIds: ReadonlySet<string>,
+  mirrorKnown: ReadonlySet<string>,
+  completedBefore: ReadonlySet<string>,
+  missingShifts: Set<string>,
+): Projection | { error: string } {
+  const completed = new Set<string>();
+  const missingOrders = new Set<string>();
+  const known = new Set<string>();
+  for (let round = 0; ; round += 1) {
+    for (;;) {
+      const named = new Set<string>(docShiftIds);
+      for (const order of held.values()) named.add(order.shiftId);
+      const next = [...named]
+        .sort(compareId)
+        .find(
+          (id) =>
+            !completed.has(id) &&
+            !completedBefore.has(id) &&
+            !missingShifts.has(id),
+        );
+      if (next === undefined) break;
+      if (!world.shifts.has(next)) {
+        missingShifts.add(next);
+        continue;
+      }
+      completed.add(next);
+      for (const order of world.orders.values()) {
+        if (order.shiftId === next) held.set(order.id, order);
+      }
+    }
+    const candidates = new Set<string>();
+    for (const id of completed) {
+      for (const tx of world.transactions.get(id) ?? []) {
+        if (
+          tx.type === REFUND_TYPE &&
+          tx.orderId !== null &&
+          !held.has(tx.orderId) &&
+          !missingOrders.has(tx.orderId) &&
+          !known.has(tx.orderId)
+        ) {
+          candidates.add(tx.orderId);
+        }
+      }
+    }
+    if (candidates.size === 0) {
+      return {
+        shifts: [...completed].sort(compareId).map((id) => ({
+          id,
+          active: world.shifts.get(id)?.isActive ?? false,
+          txIds: (world.transactions.get(id) ?? [])
+            .map((t) => t.txId)
+            .sort(compareId),
+        })),
+        orders: [...held.values()]
+          .sort((a, b) => compareId(a.id, b.id))
+          .map((o) => ({ id: o.id, shiftId: o.shiftId, total: o.total })),
+        missingShiftIds: [...missingShifts].sort(compareId),
+        missingOrderIds: [...missingOrders]
+          .filter((id) => !held.has(id))
+          .sort(compareId),
+      };
+    }
+    if (round >= MAX_ROUNDS) {
+      return { error: 'refundChainLimit' };
+    }
+    for (const id of [...candidates].sort(compareId)) {
+      if (mirrorKnown.has(id)) {
+        known.add(id);
+        continue;
+      }
+      const order = world.orders.get(id);
+      if (order === undefined) {
+        missingOrders.add(id);
+      } else {
+        held.set(order.id, order);
+      }
+    }
+  }
+}
+
+function referenceReadPeriod(
+  world: FakeWorld,
+  openShiftIds: readonly string[],
+  mirrorKnown: ReadonlySet<string>,
+): Projection | { error: string } {
   for (const s of world.shifts.values()) {
-    if (Date.parse(s.openingTime) >= scanEndMs) {
+    if (Date.parse(s.openingTime) >= RANDOM_SCAN_END_MS) {
       return { error: 'shiftsAfterScanWindow' };
     }
   }
   for (const o of world.orders.values()) {
-    if (Date.parse(o.timestamp) >= scanEndMs) {
+    if (Date.parse(o.timestamp) >= RANDOM_SCAN_END_MS) {
       return { error: 'ordersAfterScanWindow' };
     }
   }
-
-  const shifts = new Map<string, FakeShift>();
-  const orders = new Map<string, FakeOrder>();
-  const missingShiftIds = new Set<string>();
-  const missingOrderIds = new Set<string>();
-
-  // Rule 1: shifts in [from, scanEnd), 10 newest < from, openShiftIds
+  const docShiftIds = new Set<string>();
+  const missingShifts = new Set<string>();
   for (const s of world.shifts.values()) {
     const ms = Date.parse(s.openingTime);
-    if (ms >= fromMs && ms < scanEndMs) {
-      shifts.set(s.id, s);
-    }
+    if (ms >= RANDOM_FROM_MS && ms < RANDOM_SCAN_END_MS) docShiftIds.add(s.id);
   }
-  const newestBefore = [...world.shifts.values()]
-    .filter((s) => Date.parse(s.openingTime) < fromMs)
+  [...world.shifts.values()]
+    .filter((s) => Date.parse(s.openingTime) < RANDOM_FROM_MS)
     .sort(
       (a, b) =>
         Date.parse(b.openingTime) - Date.parse(a.openingTime) ||
         compareId(b.id, a.id),
     )
-    .slice(0, RECENT_BEFORE_SHIFT_LIMIT);
-  for (const s of newestBefore) {
-    shifts.set(s.id, s);
-  }
+    .slice(0, NEWEST_BEFORE_FROM)
+    .forEach((s) => docShiftIds.add(s.id));
   for (const id of openShiftIds) {
-    if (shifts.has(id)) continue;
-    const found = world.shifts.get(id);
-    if (found === undefined) {
-      missingShiftIds.add(id);
-    } else {
-      shifts.set(found.id, found);
-    }
+    if (docShiftIds.has(id)) continue;
+    if (world.shifts.has(id)) docShiftIds.add(id);
+    else missingShifts.add(id);
   }
-
-  // Rule 2: orders in [from, scanEnd)
+  const held = new Map<string, FakeOrder>();
   for (const o of world.orders.values()) {
     const ms = Date.parse(o.timestamp);
-    if (ms >= fromMs && ms < scanEndMs) {
-      orders.set(o.id, o);
-    }
+    if (ms >= RANDOM_FROM_MS && ms < RANDOM_SCAN_END_MS) held.set(o.id, o);
   }
-
-  // Rule 3: shifts named by step 2 orders not read in step 1
-  const step3ShiftIds = new Set<string>();
-  for (const o of orders.values()) {
-    if (shifts.has(o.shiftId)) continue;
-    const found = world.shifts.get(o.shiftId);
-    if (found === undefined) {
-      missingShiftIds.add(o.shiftId);
-    } else {
-      missingShiftIds.delete(found.id);
-      shifts.set(found.id, found);
-      step3ShiftIds.add(found.id);
-    }
-  }
-
-  // Rule 4: orders by shift for shifts opened < from and shifts of step 3
-  for (const s of shifts.values()) {
-    if (Date.parse(s.openingTime) < fromMs || step3ShiftIds.has(s.id)) {
-      for (const o of world.orders.values()) {
-        if (o.shiftId === s.id) {
-          orders.set(o.id, o);
-        }
-      }
-    }
-  }
-
-  // Rule 5 & 6: transactions and refund closure
-  const checkedKnown = new Set<string>();
-  for (let round = 0; ; round += 1) {
-    const unreadRefundOrderIds = new Set<string>();
-    for (const s of shifts.values()) {
-      for (const tx of world.transactions.get(s.id) ?? []) {
-        if (tx.type !== REFUND_TX_TYPE || tx.orderId === null) continue;
-        if (
-          !orders.has(tx.orderId) &&
-          !missingOrderIds.has(tx.orderId) &&
-          !checkedKnown.has(tx.orderId)
-        ) {
-          unreadRefundOrderIds.add(tx.orderId);
-        }
-      }
-    }
-    if (unreadRefundOrderIds.size === 0) {
-      break;
-    }
-    if (round >= MAX_REFUND_ROUNDS) {
-      return { error: 'refundChainLimit' };
-    }
-    const unknown: string[] = [];
-    for (const id of unreadRefundOrderIds) {
-      if (mirrorKnownOrders.has(id)) {
-        checkedKnown.add(id);
-      } else {
-        unknown.push(id);
-      }
-    }
-    if (unknown.length === 0) {
-      break;
-    }
-    const newShiftIds = new Set<string>();
-    for (const id of unknown) {
-      const o = world.orders.get(id);
-      if (o === undefined) {
-        missingOrderIds.add(id);
-      } else {
-        orders.set(o.id, o);
-        if (!shifts.has(o.shiftId)) {
-          newShiftIds.add(o.shiftId);
-        }
-      }
-    }
-    for (const shiftId of newShiftIds) {
-      const s = world.shifts.get(shiftId);
-      if (s === undefined) {
-        missingShiftIds.add(shiftId);
-      } else {
-        missingShiftIds.delete(s.id);
-        shifts.set(s.id, s);
-        for (const o of world.orders.values()) {
-          if (o.shiftId === s.id) {
-            orders.set(o.id, o);
-          }
-        }
-      }
-    }
-  }
-
-  const mappedShifts: PosShiftIngest[] = [...shifts.values()]
-    .map((s) => ({
-      ...mapShiftDocument(toShiftDoc(s)),
-      transactions: mapShiftTransactions(
-        s.id,
-        (world.transactions.get(s.id) ?? []).map(toTxDoc),
-      ),
-    }))
-    .sort((a, b) => compareId(a.id, b.id));
-
-  const mappedOrders: PosOrderIngest[] = [...orders.values()]
-    .map((o) => mapOrderDocument(toOrderDoc(o)))
-    .sort((a, b) => compareId(a.id, b.id));
-
-  return {
-    shifts: mappedShifts,
-    orders: mappedOrders,
-    missingShiftIds: [...missingShiftIds].sort(compareId),
-    missingOrderIds: [...missingOrderIds].sort(compareId),
-  };
+  return referenceClosure(
+    world,
+    held,
+    docShiftIds,
+    mirrorKnown,
+    new Set(),
+    missingShifts,
+  );
 }
 
-describe('seeded random verification', () => {
-  it('matches the independent reference rules across 300 random worlds for readPeriod and resolveDisappeared', async () => {
-    const rng = mulberry32(0x5a17_2026);
-    const FROM = '2026-10-10T00:00:00.000Z';
-    const SCAN_END = '2026-10-20T00:00:00.000Z';
-    const fromMs = Date.parse(FROM);
-    const scanEndMs = Date.parse(SCAN_END);
-    const DAY = 24 * 60 * 60_000;
+function referenceResolve(
+  world: FakeWorld,
+  candidateIds: readonly string[],
+  completedBefore: ReadonlySet<string>,
+  mirrorKnown: ReadonlySet<string>,
+): Projection | { error: string } {
+  const held = new Map<string, FakeOrder>();
+  const confirmed: string[] = [];
+  for (const id of [...new Set(candidateIds)].sort(compareId)) {
+    const order = world.orders.get(id);
+    if (order === undefined) confirmed.push(id);
+    else held.set(id, order);
+  }
+  const result = referenceClosure(
+    world,
+    held,
+    new Set(),
+    mirrorKnown,
+    completedBefore,
+    new Set(),
+  );
+  if ('error' in result) return result;
+  return { ...result, confirmedMissing: confirmed };
+}
 
-    let refundHitCases = 0;
-    let movedTimeCases = 0;
+describe('seeded random worlds without changes', () => {
+  it('matches the rules, calculated from the fake data, for 300 worlds (readPeriod and resolveDisappeared)', async () => {
+    let refundCases = 0;
     let missingShiftCases = 0;
     let missingOrderCases = 0;
-
+    let resolvedShiftCases = 0;
     for (let trial = 0; trial < 300; trial += 1) {
-      const world = emptyWorld();
-      const shiftCount = randInt(rng, 0, 22);
-      const shiftIds: string[] = [];
-
-      // Create shifts spread across [from - 30d, scanEnd - 1h)
-      for (let i = 0; i < shiftCount; i += 1) {
-        const id = `s-${String(trial).padStart(3, '0')}-${String(i).padStart(2, '0')}`;
-        const bucket = rng();
-        let openMs: number;
-        if (bucket < 0.55) {
-          // Before from (some recent, some very old)
-          openMs = fromMs - randInt(rng, 1, 30 * 24) * 3_600_000 - i * 1000;
-        } else {
-          // Inside [from, scanEnd)
-          openMs = randInt(rng, fromMs, scanEndMs - 3_600_000);
-        }
-        const isActive = rng() < 0.25;
-        const closeMs = isActive
-          ? null
-          : Math.min(
-              scanEndMs - 1000,
-              openMs + randInt(rng, 1, 12) * 3_600_000,
-            );
-        addShift(world, {
-          id,
-          openingTime: new Date(openMs).toISOString(),
-          closingTime:
-            closeMs === null ? null : new Date(closeMs).toISOString(),
-          isActive,
-          updateTime: new Date(
-            (closeMs ?? openMs) + randInt(rng, 0, 60_000),
-          ).toISOString(),
-        });
-        shiftIds.push(id);
-      }
-
-      // Create orders with normal times, moved-back times, moved-forward times, and occasional orphan shift
-      const orderCount = randInt(rng, 0, 40);
-      const allOrderIds: string[] = [];
-      for (let i = 0; i < orderCount; i += 1) {
-        const id = `o-${String(trial).padStart(3, '0')}-${String(i).padStart(2, '0')}`;
-        const orphan = shiftIds.length === 0 || rng() < 0.05;
-        const shiftId = orphan
-          ? `s-missing-${trial}-${i % 2}`
-          : (shiftIds[randInt(rng, 0, shiftIds.length - 1)] ?? 's-missing');
-        const shift = world.shifts.get(shiftId);
-        let orderMs: number;
-        const moveRoll = rng();
-        if (moveRoll < 0.2 && shift !== undefined) {
-          // Moved before from
-          orderMs = fromMs - randInt(rng, 1, 20 * 24) * 3_600_000;
-          movedTimeCases += 1;
-        } else if (moveRoll < 0.35) {
-          // Moved into [from, scanEnd)
-          orderMs = randInt(rng, fromMs, scanEndMs - 1000);
-          movedTimeCases += 1;
-        } else if (shift !== undefined) {
-          const base = Date.parse(shift.openingTime);
-          orderMs = Math.min(
-            scanEndMs - 1000,
-            base + randInt(rng, 0, 8 * 3_600_000),
-          );
-        } else {
-          orderMs = randInt(rng, fromMs - 10 * DAY, scanEndMs - 1000);
-        }
-        addOrder(world, {
-          id,
-          shiftId,
-          timestamp: new Date(orderMs).toISOString(),
-          updateTime: new Date(
-            Math.min(scanEndMs - 500, orderMs + randInt(rng, 1000, 300_000)),
-          ).toISOString(),
-          total: randInt(rng, 5, 250),
-        });
-        allOrderIds.push(id);
-      }
-
-      // Create random transactions (types 0, 2, 3), including refunds naming old or missing orders
-      for (const shiftId of shiftIds) {
-        const txCount = randInt(rng, 0, 4);
-        const shift = world.shifts.get(shiftId)!;
-        const baseMs = Date.parse(shift.openingTime);
-        for (let t = 0; t < txCount; t += 1) {
-          const typeRoll = rng();
-          const type = typeRoll < 0.3 ? 0 : typeRoll < 0.5 ? 2 : REFUND_TX_TYPE;
-          let orderId: string | null = null;
-          if (type === REFUND_TX_TYPE) {
-            const targetRoll = rng();
-            if (targetRoll < 0.15) {
-              orderId = `o-ghost-${trial}-${t}`;
-            } else if (targetRoll < 0.25) {
-              orderId = null;
-            } else if (allOrderIds.length > 0) {
-              orderId = allOrderIds[randInt(rng, 0, allOrderIds.length - 1)]!;
-            }
-          } else if (type === 0 && allOrderIds.length > 0 && rng() < 0.5) {
-            orderId = allOrderIds[randInt(rng, 0, allOrderIds.length - 1)]!;
-          }
-          addTx(world, {
-            txId: `tx-${shiftId}-${t}`,
-            shiftId,
-            type,
-            amount: randInt(rng, 1, 100),
-            timestamp: new Date(
-              Math.min(scanEndMs - 1000, baseMs + (t + 1) * 60_000),
-            ).toISOString(),
-            orderId,
-          });
-        }
-      }
-
-      // Random openShiftIds (mix of existing and non-existing)
-      const openShiftIds: string[] = [];
-      for (const sId of shiftIds) {
-        if (rng() < 0.15) openShiftIds.push(sId);
-      }
-      if (rng() < 0.25) {
-        openShiftIds.push(`s-open-gone-${trial}`);
-      }
-
-      // Random subset of orders already known to the mirror
-      const mirrorKnown = new Set<string>();
-      for (const oId of allOrderIds) {
-        if (rng() < 0.4) mirrorKnown.add(oId);
-      }
-
-      const expected = referenceReadPeriod(
-        world,
-        FROM,
-        SCAN_END,
-        openShiftIds,
-        mirrorKnown,
-      );
+      const seed = 0x5a17_2026 + trial;
+      const rng = mulberry32(seed);
+      const clock: Clock = { tick: 0 };
+      const { world, allOrderIds, openShiftIds, mirrorKnown } =
+        buildRandomWorld(rng, trial, clock);
+      const expected = referenceReadPeriod(world, openShiftIds, mirrorKnown);
       const { firestore } = createFakeFirestore(world);
-
+      const input = {
+        from: RANDOM_FROM,
+        scanEnd: RANDOM_SCAN_END,
+        openShiftIds,
+        unknownOrders: async (ids: readonly string[]) =>
+          ids.filter((id) => !mirrorKnown.has(id)),
+      };
       if ('error' in expected) {
         await expect(
-          readPeriod(firestore, {
-            from: FROM,
-            scanEnd: SCAN_END,
-            openShiftIds,
-            unknownOrders: async (ids) =>
-              ids.filter((id) => !mirrorKnown.has(id)),
-          }),
+          readPeriod(firestore, input),
+          `seed ${seed}`,
         ).rejects.toBeInstanceOf(PosSyncError);
         continue;
       }
+      const actual = await readPeriod(firestore, input);
+      expect(projectResult(actual), `seed ${seed}`).toEqual(expected);
+      if (expected.shifts.some((s) => s.txIds.length > 0)) refundCases += 1;
+      if (expected.missingShiftIds.length > 0) missingShiftCases += 1;
+      if (expected.missingOrderIds.length > 0) missingOrderCases += 1;
 
-      const actual = await readPeriod(firestore, {
-        from: FROM,
-        scanEnd: SCAN_END,
-        openShiftIds,
-        unknownOrders: async (ids) => ids.filter((id) => !mirrorKnown.has(id)),
-      });
-
-      expect(actual, `trial ${trial}`).toEqual(expected);
-      if (actual.missingShiftIds.length > 0) missingShiftCases += 1;
-      if (actual.missingOrderIds.length > 0) missingOrderCases += 1;
-      if (
-        actual.shifts.some((s) =>
-          s.transactions.some((tx) => tx.tx_type === REFUND_TX_TYPE),
-        )
-      ) {
-        refundHitCases += 1;
-      }
-
-      // Also verify resolveDisappeared on random candidates (orders not presented + deleted ids)
-      const presentedOrders = new Set(actual.orders.map((o) => o.id));
-      const knownShifts = new Set(actual.shifts.map((s) => s.id));
-      const disappearedCandidates: string[] = [];
-      for (const oId of allOrderIds) {
-        if (!presentedOrders.has(oId) && rng() < 0.5) {
-          disappearedCandidates.push(oId);
-        }
-      }
-      if (rng() < 0.5) {
-        disappearedCandidates.push(`o-deleted-${trial}`);
-      }
-
-      const resolved = await resolveDisappeared(
-        firestore,
-        disappearedCandidates,
-        knownShifts,
+      const presented = new Set(actual.orders.map((o) => o.id));
+      const candidates = allOrderIds.filter(
+        (id) => !presented.has(id) && rng() < 0.5,
       );
-
-      // Independent reference for resolveDisappeared
-      const uniqueCand = [...new Set(disappearedCandidates)].sort(compareId);
-      const expOrders: PosOrderIngest[] = [];
-      const expMissing: string[] = [];
-      const expShiftIds = new Set<string>();
-      for (const id of uniqueCand) {
-        const o = world.orders.get(id);
-        if (o === undefined) {
-          expMissing.push(id);
-        } else {
-          expOrders.push(mapOrderDocument(toOrderDoc(o)));
-          if (!knownShifts.has(o.shiftId)) {
-            expShiftIds.add(o.shiftId);
-          }
-        }
-      }
-      const expShifts: PosShiftIngest[] = [];
-      const expMissingShifts: string[] = [];
-      for (const sId of [...expShiftIds].sort(compareId)) {
-        const s = world.shifts.get(sId);
-        if (s === undefined) {
-          expMissingShifts.push(sId);
-        } else {
-          expShifts.push({
-            ...mapShiftDocument(toShiftDoc(s)),
-            transactions: mapShiftTransactions(
-              sId,
-              (world.transactions.get(sId) ?? []).map(toTxDoc),
-            ),
-          });
-        }
-      }
-      expect(resolved, `resolveDisappeared trial ${trial}`).toEqual({
-        orders: expOrders.sort((a, b) => compareId(a.id, b.id)),
-        shifts: expShifts.sort((a, b) => compareId(a.id, b.id)),
-        confirmedMissing: expMissing,
-        missingShiftIds: expMissingShifts,
+      if (rng() < 0.5) candidates.push(`o-deleted-${trial}`);
+      const completedBefore = new Set(actual.shifts.map((s) => s.id));
+      const resolved = await resolveDisappeared(firestore, {
+        candidateIds: candidates,
+        completedShiftIds: [...completedBefore],
+        unknownOrders: async (ids) => ids.filter((id) => !mirrorKnown.has(id)),
+        scanEnd: RANDOM_SCAN_END,
       });
+      const expectedResolve = referenceResolve(
+        world,
+        candidates,
+        completedBefore,
+        mirrorKnown,
+      );
+      if ('error' in expectedResolve) {
+        throw new Error(`seed ${seed}: reference resolve failed`);
+      }
+      expect(projectResult(resolved), `resolve seed ${seed}`).toEqual(
+        expectedResolve,
+      );
+      if (expectedResolve.shifts.length > 0) resolvedShiftCases += 1;
     }
+    expect(refundCases).toBeGreaterThan(100);
+    expect(missingShiftCases).toBeGreaterThan(40);
+    expect(missingOrderCases).toBeGreaterThan(40);
+    expect(resolvedShiftCases).toBeGreaterThan(5);
+  });
+});
 
-    // Sanity check that the random generator actually exercised every phenomenon
-    expect(refundHitCases).toBeGreaterThan(100);
-    expect(movedTimeCases).toBeGreaterThan(100);
-    expect(missingShiftCases).toBeGreaterThan(50);
-    expect(missingOrderCases).toBeGreaterThan(50);
+// --- worlds that change while they are read ---------------------------------
+
+const CHANGE_KINDS = [
+  'newOrder',
+  'changeOrder',
+  'moveTime',
+  'deleteOrder',
+  'moveToOtherShift',
+  'refund',
+  'close',
+  'newShift',
+] as const;
+
+type ChangeKind = (typeof CHANGE_KINDS)[number];
+
+// Every change respects the rule of the POS: a closed shift gets no new,
+// changed or deleted orders and no new transactions.
+function applyRandomChange(
+  rng: () => number,
+  world: FakeWorld,
+  clock: Clock,
+  serial: number,
+  applied: Record<ChangeKind, number>,
+): void {
+  const kind = CHANGE_KINDS[randInt(rng, 0, CHANGE_KINDS.length - 1)];
+  if (kind === undefined) return;
+  const openShifts = [...world.shifts.values()]
+    .filter((s) => s.isActive)
+    .sort((a, b) => compareId(a.id, b.id));
+  const openIds = new Set(openShifts.map((s) => s.id));
+  const editable = [...world.orders.values()]
+    .filter((o) => openIds.has(o.shiftId))
+    .sort((a, b) => compareId(a.id, b.id));
+
+  if (kind === 'newShift') {
+    addShift(world, {
+      id: `s-new-${serial}`,
+      openingTime: new Date(
+        randInt(rng, RANDOM_FROM_MS, RANDOM_SCAN_END_MS - HOUR_MS),
+      ).toISOString(),
+      closingTime: null,
+      isActive: true,
+      updateTime: stamp(clock),
+    });
+    applied[kind] += 1;
+    return;
+  }
+  const shift = pick(rng, openShifts);
+  if (kind === 'newOrder' && shift !== undefined) {
+    const openMs = Date.parse(shift.openingTime);
+    const orderMs =
+      rng() < 0.3
+        ? randInt(rng, RANDOM_FROM_MS - 5 * DAY_MS, RANDOM_SCAN_END_MS - 1000)
+        : randInt(rng, openMs, RANDOM_SCAN_END_MS - 1000);
+    addOrder(world, {
+      id: `o-new-${serial}`,
+      shiftId: shift.id,
+      timestamp: new Date(orderMs).toISOString(),
+      updateTime: stamp(clock),
+      total: randInt(rng, 5, 250),
+    });
+    applied[kind] += 1;
+  } else if (kind === 'close' && shift !== undefined) {
+    const at = new Date(
+      Math.min(
+        RANDOM_SCAN_END_MS - 1000,
+        Date.parse(shift.openingTime) + randInt(rng, 1, 12) * HOUR_MS,
+      ),
+    ).toISOString();
+    world.shifts.set(shift.id, {
+      ...shift,
+      isActive: false,
+      closingTime: at,
+      updateTime: stamp(clock),
+    });
+    applied[kind] += 1;
+  } else if (kind === 'refund' && shift !== undefined) {
+    const known = [...world.orders.keys()].sort(compareId);
+    addTx(world, {
+      txId: `tx-new-${serial}`,
+      shiftId: shift.id,
+      type: REFUND_TYPE,
+      amount: randInt(rng, 1, 100),
+      timestamp: new Date(
+        Math.min(
+          RANDOM_SCAN_END_MS - 1000,
+          Date.parse(shift.openingTime) + 60_000,
+        ),
+      ).toISOString(),
+      orderId:
+        rng() < 0.7 ? (pick(rng, known) ?? null) : `o-ghost-new-${serial}`,
+    });
+    applied[kind] += 1;
+  } else {
+    const order = pick(rng, editable);
+    if (order === undefined) return;
+    if (kind === 'changeOrder') {
+      world.orders.set(order.id, {
+        ...order,
+        total: order.total + 1,
+        updateTime: stamp(clock),
+      });
+      applied[kind] += 1;
+    } else if (kind === 'moveTime') {
+      world.orders.set(order.id, {
+        ...order,
+        timestamp: new Date(
+          randInt(rng, RANDOM_FROM_MS - 5 * DAY_MS, RANDOM_SCAN_END_MS - 1000),
+        ).toISOString(),
+        updateTime: stamp(clock),
+      });
+      applied[kind] += 1;
+    } else if (kind === 'deleteOrder') {
+      world.orders.delete(order.id);
+      applied[kind] += 1;
+    } else if (kind === 'moveToOtherShift') {
+      const target = pick(
+        rng,
+        openShifts.filter((s) => s.id !== order.shiftId),
+      );
+      if (target === undefined) return;
+      world.orders.set(order.id, {
+        ...order,
+        shiftId: target.id,
+        updateTime: stamp(clock),
+      });
+      applied[kind] += 1;
+    }
+  }
+}
+
+describe('seeded random worlds that change while they are read', () => {
+  it('every closed shift in the result equals the POS at the end, for 400 worlds', async () => {
+    const applied = Object.fromEntries(
+      CHANGE_KINDS.map((kind) => [kind, 0]),
+    ) as Record<ChangeKind, number>;
+    let closedChecked = 0;
+    for (let trial = 0; trial < 400; trial += 1) {
+      const seed = 0x7e11_0000 + trial;
+      const rng = mulberry32(seed);
+      const clock: Clock = { tick: 0 };
+      const { world, openShiftIds, mirrorKnown } = buildRandomWorld(
+        rng,
+        trial,
+        clock,
+      );
+      let serial = 0;
+      const { firestore } = createFakeFirestore(world, {
+        beforeRequest(_n, current) {
+          if (rng() < 0.35) {
+            for (let k = randInt(rng, 1, 2); k > 0; k -= 1) {
+              serial += 1;
+              applyRandomChange(rng, current, clock, serial, applied);
+            }
+          }
+        },
+      });
+      const label = `seed ${seed} (world ${trial})`;
+      let snapshot: PeriodSnapshot;
+      try {
+        snapshot = await readPeriod(firestore, {
+          from: RANDOM_FROM,
+          scanEnd: RANDOM_SCAN_END,
+          openShiftIds,
+          unknownOrders: async (ids) =>
+            ids.filter((id) => !mirrorKnown.has(id)),
+        });
+      } catch (error) {
+        throw new Error(`${label}: readPeriod failed: ${String(error)}`, {
+          cause: error,
+        });
+      }
+      closedChecked += expectClosedShiftsMatchSource(
+        snapshot.shifts,
+        snapshot.orders,
+        world,
+        label,
+      );
+      const orderIds = snapshot.orders.map((o) => o.id);
+      expect(new Set(orderIds).size, label).toBe(orderIds.length);
+      expect(
+        snapshot.missingOrderIds.filter((id) => orderIds.includes(id)),
+        label,
+      ).toEqual([]);
+      const shiftIds = snapshot.shifts.map((s) => s.id);
+      expect(
+        snapshot.missingShiftIds.filter((id) => shiftIds.includes(id)),
+        label,
+      ).toEqual([]);
+    }
+    expect(closedChecked).toBeGreaterThan(1000);
+    for (const kind of CHANGE_KINDS) {
+      expect(applied[kind], kind).toBeGreaterThan(100);
+    }
   });
 });
