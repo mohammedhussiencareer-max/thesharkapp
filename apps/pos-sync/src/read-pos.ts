@@ -39,7 +39,7 @@ export type PosSnapshot = {
   missingShiftIds: string[];
 };
 
-function orderProjection() {
+export function orderProjection(): { fields: Array<{ fieldPath: string }> } {
   return { fields: ORDER_FIELD_PATHS.map((fieldPath) => ({ fieldPath })) };
 }
 
@@ -301,7 +301,7 @@ async function attachTransactions(
   return next;
 }
 
-async function listShiftTransactions(
+export async function listShiftTransactions(
   firestore: PosFirestore,
   shiftId: string,
 ): Promise<FirestoreRestDocument[]> {
@@ -356,8 +356,12 @@ async function listAll(
   throw new PosSyncError('firestorePageLimit');
 }
 
-export async function collectTimestampRange(
-  firestore: PosFirestore,
+export async function collectRangeByBisection(
+  queryRange: (
+    startIso: string,
+    endIso: string,
+    limit: number,
+  ) => Promise<FirestoreRestDocument[]>,
   startIso: string,
   endIso: string,
 ): Promise<FirestoreRestDocument[]> {
@@ -370,9 +374,7 @@ export async function collectTimestampRange(
   ) {
     return [];
   }
-  const documents = await firestore.queryOrders(
-    timestampRangeQuery(startIso, endIso, RANGE_LIMIT),
-  );
+  const documents = await queryRange(startIso, endIso, RANGE_LIMIT);
   if (documents.length < RANGE_LIMIT) {
     return documents;
   }
@@ -382,9 +384,22 @@ export async function collectTimestampRange(
   const mid = new Date(
     startMs + Math.floor((endMs - startMs) / 2),
   ).toISOString();
-  const left = await collectTimestampRange(firestore, startIso, mid);
-  const right = await collectTimestampRange(firestore, mid, endIso);
+  const left = await collectRangeByBisection(queryRange, startIso, mid);
+  const right = await collectRangeByBisection(queryRange, mid, endIso);
   return [...left, ...right];
+}
+
+export async function collectTimestampRange(
+  firestore: PosFirestore,
+  startIso: string,
+  endIso: string,
+): Promise<FirestoreRestDocument[]> {
+  return collectRangeByBisection(
+    (start, end, limit) =>
+      firestore.queryOrders(timestampRangeQuery(start, end, limit)),
+    startIso,
+    endIso,
+  );
 }
 
 function mapOrders(documents: FirestoreRestDocument[]): PosOrderIngest[] {

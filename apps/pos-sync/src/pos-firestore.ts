@@ -31,5 +31,6 @@ export type PosFirestore = {
     query: TransactionListQuery,
   ): Promise<ListPage>;
   getShift(id: string): Promise<FirestoreRestDocument | null>;
+  getOrder(id: string): Promise<FirestoreRestDocument | null>;
   queryOrders(body: unknown): Promise<FirestoreRestDocument[]>;
 };
