@@ -195,6 +195,22 @@ describe('save guard', () => {
     expect(readSaveGuard()).toEqual({ kind: 'empty' });
   });
 
+  it('keeps a lost save unknown when another save is running', async () => {
+    await send(lost).catch(() => undefined);
+    window.localStorage.removeItem(saveGuardKey);
+    let finish: (value: { data: string; error: null }) => void = () => {};
+    const other = send(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      'b',
+    );
+    expect(isDefiniteRefusal(await failure(send(ok, 'a')))).toBe(false);
+    finish({ data: 'id', error: null });
+    await other;
+  });
+
   it('does not send when the save cannot be stored', async () => {
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new DOMException('full', 'QuotaExceededError');

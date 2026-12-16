@@ -150,6 +150,13 @@ export function PurchaseForm({
     edit({ lines: values.lines.filter((line) => line.key !== key) });
   }
 
+  function allowDraft(lines: PurchaseDraft['lines']): boolean {
+    return unusual.allow(
+      unusualPurchase(lines, history),
+      JSON.stringify(lines),
+    );
+  }
+
   function onSubmitForm(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (disabled || !unitsReady) return;
@@ -171,10 +178,10 @@ export function PurchaseForm({
       }
       setDraft(result.draft);
       // Shows the warning beside the numbers being reviewed.
-      unusual.allow(unusualPurchase(result.draft.lines, history));
+      allowDraft(result.draft.lines);
       return;
     }
-    if (!unusual.allow(unusualPurchase(draft.lines, history))) return;
+    if (!allowDraft(draft.lines)) return;
     onSubmit({ ...draft, requestId });
   }
 

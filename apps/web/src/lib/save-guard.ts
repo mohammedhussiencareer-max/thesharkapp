@@ -202,15 +202,15 @@ export async function guardSave<R extends { error: unknown }>(
   const before = readSaveGuard();
   const resend =
     before.kind === 'pending' && before.save.requestId === requestId;
-  if (flight !== null) {
-    throw new SaveGuardError(saveInProgressMessage, !resend);
-  }
-  if (before.kind === 'unavailable') {
-    throw new SaveGuardError(saveStorageMessage, !sentThisLoad.has(requestId));
-  }
   // The record can vanish while the page still holds the id. An earlier send
   // of it is still unproved then.
   const sentBefore = resend || sentThisLoad.has(requestId);
+  if (flight !== null) {
+    throw new SaveGuardError(saveInProgressMessage, !sentBefore);
+  }
+  if (before.kind === 'unavailable') {
+    throw new SaveGuardError(saveStorageMessage, !sentBefore);
+  }
   const argsText = JSON.stringify(args);
   if (resend) {
     if (

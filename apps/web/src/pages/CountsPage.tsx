@@ -293,6 +293,8 @@ export function CountsPage({
         // The form is hidden when nothing is active, so a card refusal
         // has to render beside the pending list.
         setCardError(reportedCountError(error));
+        // The guard stopped this send, so the card and the form stay as they are.
+        if (error instanceof SaveGuardError) return;
         // A definite refusal of this card ends its wait, even with no local
         // draft for it (after a reload). An unknown outcome keeps the notice.
         if (requestId && !isUnknownOutcome(error)) {

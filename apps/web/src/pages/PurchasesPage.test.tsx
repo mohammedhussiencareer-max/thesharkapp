@@ -274,6 +274,22 @@ describe('PurchasesPage', () => {
     );
   });
 
+  it('reads the full history again after a save under a date filter', async () => {
+    await renderPage();
+    fireEvent.change(screen.getByLabelText('من'), {
+      target: { value: '2026-07-15' },
+    });
+    await waitFor(() => expect(listPurchases).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'مراجعة' })).toBeEnabled(),
+    );
+    fillAndReview();
+    fireEvent.click(screen.getByRole('button', { name: 'حفظ' }));
+    await waitFor(() => expect(listPurchases).toHaveBeenCalledTimes(4));
+    const calls = vi.mocked(listPurchases).mock.calls.slice(2);
+    expect(calls.filter((call) => call.length === 0)).toHaveLength(1);
+  });
+
   it('asks for another review when the conversion changed and keeps the draft', async () => {
     const lookedUpAt: string[] = [];
     let releaseUnits: (rows: Record<string, UnitOption[]>) => void = () =>

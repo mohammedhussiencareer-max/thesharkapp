@@ -26,6 +26,7 @@ export function WastePage() {
   const [formKey, setFormKey] = useState(0);
   const [reloading, setReloading] = useState(0);
   const loadSeqRef = useRef(0);
+  const choicesSeqRef = useRef(0);
   const historySeqRef = useRef(0);
   const loadedRef = useRef(0);
   // The cursor only belongs to the list on screen while no refresh or reload is replacing that list.
@@ -33,6 +34,7 @@ export function WastePage() {
 
   useEffect(() => {
     const seq = ++loadSeqRef.current;
+    const choicesSeq = ++choicesSeqRef.current;
     const historySeq = ++historySeqRef.current;
     let cancelled = false;
     void (async () => {
@@ -42,7 +44,7 @@ export function WastePage() {
           loadHistoryPage(null),
         ]);
         if (cancelled || seq !== loadSeqRef.current) return;
-        setChoices(items);
+        if (choicesSeq === choicesSeqRef.current) setChoices(items);
         setLoadError(null);
         if (historySeq === historySeqRef.current) {
           setEntries(page.entries);
@@ -93,14 +95,34 @@ export function WastePage() {
     }
   }
 
+  // A saved entry changes the balances that the warning compares with. When
+  // they cannot be read again, the old ones are dropped instead of shown.
+  const reloadBalances = useCallback(async (): Promise<void> => {
+    const seq = ++choicesSeqRef.current;
+    let items: StockChoice[] | null = null;
+    try {
+      items = await listStockChoices();
+    } catch {
+      // Advisory only.
+    }
+    if (seq !== choicesSeqRef.current) return;
+    setChoices(
+      (current) =>
+        items ??
+        current?.map((choice) => ({ ...choice, onHandQty: undefined })) ??
+        null,
+    );
+  }, []);
+
   // Re-reads everything already on screen plus the new document, so a corrected row refreshes too.
   const reload = useCallback(async (): Promise<void> => {
     const seq = ++historySeqRef.current;
     setReloading((count) => count + 1);
     try {
-      const page = await reloadHistory(
-        Math.max(historyPageSize, loadedRef.current + 1),
-      );
+      const [page] = await Promise.all([
+        reloadHistory(Math.max(historyPageSize, loadedRef.current + 1)),
+        reloadBalances(),
+      ]);
       if (seq !== historySeqRef.current) return;
       setEntries(page.entries);
       setNext(page.next);
@@ -109,7 +131,7 @@ export function WastePage() {
     } finally {
       setReloading((count) => count - 1);
     }
-  }, []);
+  }, [reloadBalances]);
 
   const record = useWasteAction(newWasteSubject, {
     reload,

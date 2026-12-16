@@ -37,6 +37,12 @@ describe('unusual purchase', () => {
     expect(unusualPurchase(line('9'), [past('900')])).toHaveLength(1);
   });
 
+  it('shows a price below one piaster instead of zero', () => {
+    expect(unusualPurchase(line('0.03'), [past('3', '1000')])).toEqual([
+      'بلطي: سعر كيلو 0.03 ج.م، والمعتاد حوالي 0.003 ج.م',
+    ]);
+  });
+
   it('compares the quantity only after three earlier purchases', () => {
     const history = [past('900'), past('900'), past('900')];
     expect(unusualPurchase(line('90', '100'), history.slice(1))).toEqual([]);

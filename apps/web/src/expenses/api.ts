@@ -285,7 +285,10 @@ export async function loadExpenseMonth(
   };
 }
 
-/** Recent amounts per category, newest first. Only the warning reads them. */
+/**
+ * Recent amounts per category, newest first. Only the warning reads them. The
+ * limit spans several months, so a monthly category such as rent is included.
+ */
 export async function listRecentExpenseAmounts(): Promise<
   Record<string, string[]>
 > {
@@ -295,7 +298,7 @@ export async function listRecentExpenseAmounts(): Promise<
     .is('void_id', null)
     .order('created_at', { ascending: false })
     .order('id', { ascending: false })
-    .limit(200);
+    .limit(1000);
   throwIfError(error);
   const amounts: Record<string, string[]> = {};
   for (const value of data ?? []) {

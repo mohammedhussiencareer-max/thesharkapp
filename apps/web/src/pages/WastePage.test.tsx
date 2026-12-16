@@ -424,6 +424,34 @@ describe('WastePage', () => {
     expect(within(line).getByLabelText('الكمية')).toHaveValue('');
   });
 
+  it('compares the next waste with the balance after the last one', async () => {
+    vi.mocked(listStockChoices)
+      .mockResolvedValueOnce([{ ...stockChoice(), onHandQty: '10' }])
+      .mockResolvedValueOnce([{ ...stockChoice(), onHandQty: '2' }]);
+    vi.mocked(recordWaste).mockResolvedValue(wasteResult());
+    renderPage();
+    fireEvent.click((await fillNew('8')).submit);
+    await screen.findByRole('status');
+    await waitFor(() => expect(listStockChoices).toHaveBeenCalledTimes(2));
+    fireEvent.click((await fillNew('6')).submit);
+    expect(await screen.findByRole('alert')).toHaveTextContent('والرصيد 2 ');
+    expect(recordWaste).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops the old balance when it cannot be read again', async () => {
+    vi.mocked(listStockChoices)
+      .mockResolvedValueOnce([{ ...stockChoice(), onHandQty: '10' }])
+      .mockRejectedValueOnce(new Error('offline'));
+    vi.mocked(recordWaste).mockResolvedValue(wasteResult());
+    renderPage();
+    fireEvent.click((await fillNew('8')).submit);
+    await screen.findByRole('status');
+    await waitFor(() => expect(listStockChoices).toHaveBeenCalledTimes(2));
+    fireEvent.click((await fillNew('12')).submit);
+    await waitFor(() => expect(recordWaste).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText(/والرصيد/)).not.toBeInTheDocument();
+  });
+
   it('keeps one outstanding record while a save is in flight', async () => {
     let release: (value: ReturnType<typeof wasteResult>) => void = () =>
       undefined;

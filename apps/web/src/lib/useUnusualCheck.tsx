@@ -3,19 +3,23 @@ import { useState, type ReactNode } from 'react';
 /**
  * `allow` returns false the first time it sees a set of warnings. The save
  * passes after the owner ticks the box for exactly those warnings; different
- * warnings ask again.
+ * warnings ask again. `about` names the numbers when two entries can give the
+ * same text.
  */
 export function useUnusualCheck(disabled: boolean): {
-  allow: (messages: readonly string[]) => boolean;
+  allow: (messages: readonly string[], about?: string) => boolean;
   box: ReactNode;
 } {
   const [messages, setMessages] = useState<readonly string[]>([]);
+  const [shownAbout, setShownAbout] = useState('');
   const [agreed, setAgreed] = useState(false);
 
-  function allow(next: readonly string[]): boolean {
-    const same = next.join('\n') === messages.join('\n');
+  function allow(next: readonly string[], about = ''): boolean {
+    const same =
+      about === shownAbout && next.join('\n') === messages.join('\n');
     if (!same) {
       setMessages(next);
+      setShownAbout(about);
       setAgreed(false);
     }
     return next.length === 0 || (same && agreed);
@@ -29,8 +33,8 @@ export function useUnusualCheck(disabled: boolean): {
       >
         <p className="font-semibold">أرقام بعيدة عن المعتاد، راجعها</p>
         <ul className="flex flex-col gap-1">
-          {messages.map((message) => (
-            <li key={message}>{message}</li>
+          {messages.map((message, index) => (
+            <li key={`${index}:${message}`}>{message}</li>
           ))}
         </ul>
         <label className="flex items-center gap-2">

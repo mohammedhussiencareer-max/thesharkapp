@@ -98,6 +98,7 @@ export function ExpensesPage() {
   const [readLoads, setReadLoads] = useState(0);
   const [loadId, setLoadId] = useState(0);
   const [formEpoch, setFormEpoch] = useState(0);
+  const [voidEpoch, setVoidEpoch] = useState(0);
   const [recentAmounts, setRecentAmounts] = useState<Record<string, string[]>>(
     {},
   );
@@ -157,7 +158,7 @@ export function ExpensesPage() {
     };
   }, [month, loadId]);
 
-  // Read again after each saved expense. The warning is advisory, so a failed
+  // Read again after each saved or voided expense. The warning is advisory, so a failed
   // read leaves it out instead of blocking the form.
   useEffect(() => {
     let cancelled = false;
@@ -170,7 +171,7 @@ export function ExpensesPage() {
     return () => {
       cancelled = true;
     };
-  }, [formEpoch]);
+  }, [formEpoch, voidEpoch, loadId]);
 
   function retry() {
     if (savingRef.current || readsRef.current > 0) return;
@@ -279,6 +280,7 @@ export function ExpensesPage() {
     );
     if (result.saved) {
       clearVoidPin(id);
+      setVoidEpoch((value) => value + 1);
       return;
     }
     // Not sent: leave an existing pin alone, and do not store this attempt.

@@ -42,7 +42,9 @@ function isFar(value: number, usual: number, times: number): boolean {
 }
 
 function shown(value: number): string {
-  return String(Number(value.toFixed(2)));
+  return String(
+    Number(Math.abs(value) < 0.01 ? value.toFixed(6) : value.toFixed(2)),
+  );
 }
 
 /** `history` is newest first. A price needs one earlier purchase, a quantity three. */

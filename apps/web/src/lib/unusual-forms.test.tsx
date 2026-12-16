@@ -67,6 +67,15 @@ describe('unusual values in the forms', () => {
     press('حفظ');
     expect(onSubmit).not.toHaveBeenCalled();
     fireEvent.click(screen.getByLabelText(agree));
+    // Ten times the quantity at the same price gives the same warning text.
+    press('رجوع');
+    type('الكمية', '100');
+    type('المبلغ', '90000');
+    press('مراجعة');
+    expect(screen.getByLabelText(agree)).not.toBeChecked();
+    press('حفظ');
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText(agree));
     press('حفظ');
     expect(onSubmit).toHaveBeenCalledTimes(1);
   });

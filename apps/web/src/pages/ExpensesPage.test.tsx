@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   addExpenseCategory,
   addExpenseEntry,
+  listRecentExpenseAmounts,
   loadExpenseMonth,
   renameExpenseCategory,
   setExpenseCategoryActive,
@@ -196,13 +197,18 @@ describe('ExpensesPage', () => {
       return Promise.resolve();
     });
     renderPage();
-    fireEvent.click(
-      await screen.findByRole('button', { name: 'إلغاء المصروف' }),
-    );
+    const voidButton = await screen.findByRole('button', {
+      name: 'إلغاء المصروف',
+    });
+    const reads = vi.mocked(listRecentExpenseAmounts).mock.calls.length;
+    fireEvent.click(voidButton);
     fireEvent.change(screen.getByLabelText('سبب الإلغاء'), {
       target: { value: 'تكرار' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'تأكيد الإلغاء' }));
+    await waitFor(() =>
+      expect(listRecentExpenseAmounts).toHaveBeenCalledTimes(reads + 1),
+    );
 
     await waitFor(() =>
       expect(voidExpenseEntry).toHaveBeenCalledWith(

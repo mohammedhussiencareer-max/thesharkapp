@@ -1066,6 +1066,16 @@ describe('CountsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'سجّل الجرد' }));
     expect(await screen.findByText(waitingForSyncMessage)).toBeInTheDocument();
 
+    vi.mocked(recordStoredCount).mockRejectedValueOnce(
+      new SaveGuardError(saveBlockedMessage, true),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'سجّل الجرد' })).toBeEnabled();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'سجّل الجرد' }));
+    expect(await screen.findByText(saveBlockedMessage)).toBeInTheDocument();
+    expect(screen.getByText(waitingForSyncMessage)).toBeInTheDocument();
+
     vi.mocked(recordStoredCount).mockRejectedValueOnce({
       code: '22023',
       message: 'item is inactive',
