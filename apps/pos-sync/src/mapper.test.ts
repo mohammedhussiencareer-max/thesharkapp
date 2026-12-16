@@ -507,6 +507,26 @@ describe('mapShiftDocument', () => {
     expect(JSON.stringify(shift)).not.toContain('drawer-should-drop');
   });
 
+  it('has no close time while the shift is open, whatever the POS wrote there', () => {
+    const open = {
+      name: `${NAME_PREFIX}/custody_shifts/shift-test-1`,
+      updateTime: '2026-10-15T18:00:00Z',
+      fields: {
+        opening_time: ts('2026-10-15T09:00:00Z'),
+        closingTime: ts('2026-10-15T09:00:00Z'),
+        isActive: bool(true),
+      },
+    };
+    expect(mapShiftDocument(open).closed_at).toBeNull();
+    const closed = {
+      ...open,
+      fields: { ...open.fields, isActive: bool(false) },
+    };
+    expect(mapShiftDocument(closed).closed_at).toBe(
+      '2026-10-15T09:00:00.000000Z',
+    );
+  });
+
   it('keeps drawer totals as exact money and ignores every other drawer field', () => {
     const shift = mapShiftDocument({
       name: `${NAME_PREFIX}/custody_shifts/shift-test-1`,
