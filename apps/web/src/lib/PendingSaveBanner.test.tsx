@@ -175,6 +175,39 @@ describe('PendingSaveBanner', () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['refused', { data: null, error: { code: '22023', message: 'x' } }],
+    ['saved', { data: 'id', error: null }],
+  ])(
+    'drops the answer about the last save when the next one is %s by the page',
+    async (_name, answer) => {
+      await loseSaveBeforeRestart();
+      rpc.mockResolvedValue({ data: 'id', error: null });
+      show();
+      await press(retryName);
+      expect(screen.getByRole('status')).toBeInTheDocument();
+      let finish: (value: typeof answer) => void = () => {};
+      let next: Promise<unknown> = Promise.resolve();
+      act(() => {
+        next = guardSave(
+          'record_purchase',
+          'b',
+          args,
+          () =>
+            new Promise<typeof answer>((resolve) => {
+              finish = resolve;
+            }),
+        );
+      });
+      await act(async () => {
+        finish(answer);
+        await next;
+      });
+      expect(readSaveGuard()).toEqual({ kind: 'empty' });
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    },
+  );
+
   it('does not call a decision saved when the stock is not active', async () => {
     await guardSave('set_order_disposition', 'd', { p_request_id: 'd' }, () =>
       Promise.reject(new TypeError('Failed to fetch')),

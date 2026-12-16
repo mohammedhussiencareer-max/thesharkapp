@@ -78,6 +78,12 @@ function startedLabel(iso: string): string {
   return Number.isNaN(at.getTime()) ? '' : startedFormat.format(at);
 }
 
+function statusOf(data: unknown): unknown {
+  return typeof data === 'object' && data !== null
+    ? (data as { status?: unknown }).status
+    : undefined;
+}
+
 async function sendAgain(save: PendingSave): Promise<{
   data: unknown;
   error: ServerError | null;
@@ -120,6 +126,7 @@ export function PendingSaveBanner({ onSettled }: { onSettled: () => void }) {
     setFailedId(null);
     setFailure(null);
     setAsking(false);
+    if (recordKey !== 'empty') setResult(null);
   }
 
   function settled(requestId: string, text: string) {
@@ -149,7 +156,7 @@ export function PendingSaveBanner({ onSettled }: { onSettled: () => void }) {
       if (
         error === null &&
         save.operation === 'set_order_disposition' &&
-        JSON.stringify(data ?? '').includes('not_activated')
+        statusOf(data) === 'not_activated'
       ) {
         settled(save.requestId, `${label}: ما اتسجلش. المخزون لسه ما اتفعّلش.`);
         return;
@@ -157,7 +164,7 @@ export function PendingSaveBanner({ onSettled }: { onSettled: () => void }) {
       if (error === null) {
         const waiting =
           save.operation === 'record_count' &&
-          JSON.stringify(data ?? '').includes('waiting_for_sync');
+          statusOf(data) === 'waiting_for_sync';
         releaseRequest(save.requestId);
         setFailedId(null);
         setResult(

@@ -221,7 +221,7 @@ export async function guardSave<R extends { error: unknown }>(
     }
   } else {
     if (before.kind !== 'empty') {
-      throw new SaveGuardError(saveBlockedMessage, true);
+      throw new SaveGuardError(saveBlockedMessage, !sentBefore);
     }
     const raw = JSON.stringify({
       operation,
@@ -237,7 +237,7 @@ export async function guardSave<R extends { error: unknown }>(
       stored = false;
     }
     if (!stored) {
-      throw new SaveGuardError(saveStorageMessage, true);
+      throw new SaveGuardError(saveStorageMessage, !sentBefore);
     }
   }
 
@@ -251,6 +251,8 @@ export async function guardSave<R extends { error: unknown }>(
     if (result.error === null || result.error === undefined) {
       clear(requestId);
     } else if (provesNothingStored(result.error, sentBefore)) {
+      // No send of this id stored anything, so the next one is a first send.
+      sentThisLoad.delete(requestId);
       clear(requestId);
     }
     return result;

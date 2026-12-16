@@ -113,6 +113,23 @@ describe('save guard', () => {
     expect(readSaveGuard().kind).toBe('pending');
   });
 
+  it('treats the next send as the first one after a proved refusal', async () => {
+    await send(refused('22023'));
+    await send(refused('42501'));
+    expect(readSaveGuard()).toEqual({ kind: 'empty' });
+  });
+
+  it('keeps an unproved id unknown when its record is gone and cannot be stored again', async () => {
+    await send(lost).catch(() => undefined);
+    window.localStorage.removeItem(saveGuardKey);
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('full', 'QuotaExceededError');
+    });
+    const error = await failure(send(ok));
+    expect((error as Error).message).toBe(saveStorageMessage);
+    expect(isDefiniteRefusal(error)).toBe(false);
+  });
+
   it('survives a restart and resends the same id and payload', async () => {
     await send(lost).catch(() => undefined);
     restart();
