@@ -10698,6 +10698,46 @@ where
 set
   local session_replication_role = origin;
 
+-- Retiring the only outflow of 4a leaves a certified cut after the pair. The
+-- cut holds the balance from before the sale, so the pair costs nothing there.
+select
+  results_eq (
+    $$
+      select checkpoint.on_hand_qty, checkpoint.on_hand_value
+      from app.replay_checkpoints checkpoint
+      join f6_anchor anchor on checkpoint.cut_occurred_at = anchor.at
+      where checkpoint.item_id = 'f6e00000-0000-4000-8000-00000000004a'
+        and not exists (
+          select 1
+          from app.replay_checkpoint_invalidations invalidation
+          where invalidation.checkpoint_id = checkpoint.id
+        )
+    $$,
+    $$values (10::numeric, 100::numeric)$$,
+    'the cut after a retired sale holds the balance from before the sale'
+  );
+
+-- Take that cut away, so that the pair lies inside the suffix again.
+insert into
+  app.replay_checkpoint_invalidations (checkpoint_id, reason)
+select
+  checkpoint.id,
+  'superseded'
+from
+  app.replay_checkpoints
+checkpoint
+join f6_anchor anchor on checkpoint.cut_occurred_at = anchor.at
+where
+  checkpoint.item_id = 'f6e00000-0000-4000-8000-00000000004a'
+  and not exists (
+    select
+      1
+    from
+      app.replay_checkpoint_invalidations invalidation
+    where
+      invalidation.checkpoint_id = checkpoint.id
+  );
+
 select
   app.replay_prepare_tables ();
 
@@ -14656,7 +14696,7 @@ select
     )
   );
 
-create function pg_temp.measure_flat_sort_purchase () returns bigint language plpgsql as $$
+create function pg_temp.measure_flat_sort_purchase () returns text language plpgsql as $$
 declare
   v_at text;
   v_line text;
@@ -14706,27 +14746,21 @@ begin
     end loop;
 
     v_buffers := app.replay_plan_shared_buffers (v_plan);
-    raise exception 'flat_sort_probe:%', v_buffers using errcode = 'P0001';
+    raise exception 'flat_sort_probe:%|||%', v_buffers, v_plan using errcode = 'P0001';
   exception
     when sqlstate 'P0001' then
       if sqlerrm like 'flat_sort_probe:%' then
-        return split_part(sqlerrm, ':', 2)::bigint;
+        return substr(sqlerrm, length('flat_sort_probe:') + 1);
       end if;
       raise;
   end;
 end;
 $$;
 
--- Warm plans once before capturing baseline.
-select
-  pg_temp.measure_flat_sort_purchase ();
-
-create temp table f7_flat_baseline as
-select
-  pg_temp.measure_flat_sort_purchase () as buffers;
-
--- Populate unrelated sort families and 5,000 unrelated stock_count_lines rows.
-do $$
+-- The load below (25 sorts on each of two unrelated families, 5,000 unrelated
+-- stock_count_lines) is a function so that it can run twice inside rolled-back
+-- savepoints and once for real.
+create function pg_temp.f7_flat_load () returns void language plpgsql as $$
 declare
   d integer;
   v_anchor timestamptz := (select at from f6_anchor);
@@ -14747,50 +14781,115 @@ begin
       null
     );
   end loop;
-end
+
+  with
+    counts as (
+      insert into
+        app.stock_counts (id, request_id, frequency, counted_at)
+      select
+        pg_catalog.gen_random_uuid (),
+        pg_catalog.gen_random_uuid (),
+        'daily',
+        v_anchor - interval '20 days' + g.n * interval '1 minute'
+      from
+        pg_catalog.generate_series (1, 5000) as g (n)
+      returning
+        id
+    )
+  insert into
+    app.stock_count_lines (
+      count_id,
+      line_no,
+      item_id,
+      expected_base_unit,
+      counted_qty,
+      expected_qty,
+      delta_qty,
+      delta_value
+    )
+  select
+    counts.id,
+    1,
+    'f6e00000-0000-4000-8000-00000000006f',
+    'kg',
+    0,
+    0,
+    0,
+    0
+  from
+    counts;
+end;
 $$;
 
-with
-  counts as (
-    insert into
-      app.stock_counts (id, request_id, frequency, counted_at)
-    select
-      pg_catalog.gen_random_uuid (),
-      pg_catalog.gen_random_uuid (),
-      'daily',
-      (
-        select
-          at
-        from
-          f6_anchor
-      ) - interval '20 days' + g.n * interval '1 minute'
-    from
-      pg_catalog.generate_series (1, 5000) as g (n)
-    returning
-      id
-  )
+-- One measurement, warmed first so that plan-cache and relcache refills and the
+-- first pruning of dead rows left by earlier rolled-back files are not counted.
+create function pg_temp.f7_flat_measure () returns bigint language plpgsql as $$
+begin
+  analyze app.stock_count_lines;
+  analyze app.stock_count_anchors;
+  analyze app.accounting_piece_keys;
+  analyze app.sort_group_items;
+  analyze app.stock_movements;
+  perform pg_temp.measure_flat_sort_purchase ();
+  return split_part(pg_temp.measure_flat_sort_purchase (), '|||', 1)::bigint;
+end;
+$$;
+
+-- The same load inside a savepoint that is rolled back: measures the loaded
+-- state and leaves the data as it was, with the dead rows of the load behind.
+create function pg_temp.f7_flat_loaded_probe () returns bigint language plpgsql as $$
+begin
+  begin
+    perform pg_temp.f7_flat_load ();
+    raise exception 'f7_loaded:%', pg_temp.f7_flat_measure () using errcode = 'P0001';
+  exception
+    when sqlstate 'P0001' then
+      if sqlerrm like 'f7_loaded:%' then
+        return split_part(sqlerrm, ':', 2)::bigint;
+      end if;
+      raise;
+  end;
+end;
+$$;
+
+-- Measurements alternate: unloaded, loaded, unloaded, loaded, unloaded, loaded.
+-- Every unloaded point after the first already carries the dead rows of the
+-- loads before it, so each unloaded and loaded point is measured on the same
+-- table state. The first unloaded point is the cleanest of the three, the last
+-- loaded point is the real load that stays for the later tests.
+create temp table f7_flat_samples (
+  step integer primary key,
+  phase text not null,
+  buffers bigint not null
+);
+
 insert into
-  app.stock_count_lines (
-    count_id,
-    line_no,
-    item_id,
-    expected_base_unit,
-    counted_qty,
-    expected_qty,
-    delta_qty,
-    delta_value
-  )
+  f7_flat_samples
+values
+  (1, 'unloaded', pg_temp.f7_flat_measure ());
+
+insert into
+  f7_flat_samples
+values
+  (2, 'loaded', pg_temp.f7_flat_loaded_probe ());
+
+insert into
+  f7_flat_samples
+values
+  (3, 'unloaded', pg_temp.f7_flat_measure ());
+
+insert into
+  f7_flat_samples
+values
+  (4, 'loaded', pg_temp.f7_flat_loaded_probe ());
+
+insert into
+  f7_flat_samples
+values
+  (5, 'unloaded', pg_temp.f7_flat_measure ());
+
 select
-  counts.id,
-  1,
-  'f6e00000-0000-4000-8000-00000000006f',
-  'kg',
-  0,
-  0,
-  0,
-  0
-from
-  counts;
+  pg_temp.f7_flat_load ();
 
 select
   is (
@@ -14799,9 +14898,61 @@ select
     'sort_family_ids stays within the target sort family with unrelated families present'
   );
 
+insert into
+  f7_flat_samples
+values
+  (6, 'loaded', pg_temp.f7_flat_measure ());
+
+create temp table f7_flat_baseline as
+select
+  (
+    percentile_disc(0.5) within group (
+      order by
+        buffers
+    )
+  )::bigint as buffers
+from
+  f7_flat_samples
+where
+  phase = 'unloaded';
+
 create temp table f7_flat_after as
 select
-  pg_temp.measure_flat_sort_purchase () as buffers;
+  (
+    percentile_disc(0.5) within group (
+      order by
+        buffers
+    )
+  )::bigint as buffers
+from
+  f7_flat_samples
+where
+  phase = 'loaded';
+
+select
+  diag (
+    'f7 flat buffers (step phase buffers): ' || (
+      select
+        string_agg(
+          step || ' ' || phase || ' ' || buffers,
+          ', '
+          order by
+            step
+        )
+      from
+        f7_flat_samples
+    ) || '; median unloaded=' || (
+      select
+        buffers
+      from
+        f7_flat_baseline
+    ) || ' median loaded=' || (
+      select
+        buffers
+      from
+        f7_flat_after
+    )
+  );
 
 select
   ok (

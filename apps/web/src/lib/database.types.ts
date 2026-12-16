@@ -3608,6 +3608,12 @@ isOneToOne: true
 "replay_capture_read":
 { Args: { "p_is_confirming"?: boolean,"p_item_ids": (string)[] }; Returns: undefined
                            },
+"replay_certify_cut_before":
+{ Args: { "p_before_at": string,"p_item_ids": (string)[] }; Returns: undefined
+                           },
+"replay_checkpoint_digest":
+{ Args: { "p_anchor_count": number,"p_avg_cost": number,"p_cost_known": boolean,"p_cut_occurred_at": string,"p_has_uncovered_deficit": boolean,"p_item_id": string,"p_max_movement_id": number,"p_on_hand_qty": number,"p_on_hand_value": number }; Returns: string
+                           },
 "replay_component":
 { Args: { "p_cause": string,"p_item_ids": (string)[],"p_pending": Json,"p_write": boolean }; Returns: undefined
                            },
