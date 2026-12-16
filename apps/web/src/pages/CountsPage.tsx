@@ -406,7 +406,12 @@ export function CountsPage({
             disabled={busy}
             onResend={(payload) => void handleStored(payload)}
           />
-          <CountList counts={snapshot.counts} refreshKey={loadId} />
+          <CountList
+            counts={snapshot.counts.filter(
+              (row) => row.frequency === frequency,
+            )}
+            refreshKey={loadId}
+          />
         </>
       ) : null}
     </main>

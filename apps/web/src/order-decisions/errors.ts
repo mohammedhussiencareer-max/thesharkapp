@@ -18,6 +18,7 @@ export class OrderChangedError extends StaleWriteError {
 }
 
 const phrases: ReadonlyArray<readonly [string, string]> = [
+  [orderChangedServerMessage, orderChangedMessage],
   ['a reason is required to change a decision', 'اكتب سبب تغيير القرار'],
   ['reason is longer than 300 characters', 'السبب أطول من 300 حرف'],
   [

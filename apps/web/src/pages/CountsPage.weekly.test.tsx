@@ -9,7 +9,7 @@ import {
   recordCount,
   recordWeeklyCount,
 } from '@/counts/api';
-import type { CountItem, PendingCount } from '@/counts/types';
+import type { CountItem, CountRecord, PendingCount } from '@/counts/types';
 import { CountsPage } from '@/pages/CountsPage';
 
 vi.mock('@/counts/api', () => ({
@@ -88,5 +88,32 @@ describe('weekly CountsPage', () => {
         screen.getAllByRole('button', { name: 'سجّل الجرد' }),
       ).toHaveLength(1);
     });
+  });
+
+  it('lists only the results of its own frequency', async () => {
+    const record = (
+      id: string,
+      frequency: 'daily' | 'weekly',
+    ): CountRecord => ({
+      id,
+      countedAt: '2026-12-16T10:00:00.000Z',
+      frequency,
+      createdAt: '2026-12-16T10:00:00.000Z',
+      note: `ملاحظة ${id}`,
+      itemCount: 1,
+      shortageValue: '0.00',
+      surplusValue: '0.00',
+      hasSurplus: false,
+      revisedDifference: '0.00',
+      compensatorSum: '0.00',
+      hasCompensator: false,
+    });
+    vi.mocked(listCounts).mockResolvedValue([
+      record('one', 'weekly'),
+      record('two', 'daily'),
+    ]);
+    show('weekly');
+    expect(await screen.findByText(/ملاحظة one/)).toBeInTheDocument();
+    expect(screen.queryByText(/ملاحظة two/)).not.toBeInTheDocument();
   });
 });

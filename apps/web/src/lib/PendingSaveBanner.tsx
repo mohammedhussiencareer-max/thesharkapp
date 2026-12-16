@@ -11,7 +11,7 @@ import {
   readSaveGuard,
   SaveGuardError,
   subscribeSaveGuard,
-  wasSentThisLoad,
+  wasStartedThisLoad,
   type GuardedOperation,
   type PendingSave,
 } from '@/lib/save-guard';
@@ -109,6 +109,18 @@ export function PendingSaveBanner({ onSettled }: { onSettled: () => void }) {
   const [failure, setFailure] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
   const [result, setResult] = useState<string | null>(null);
+  const recordKey =
+    state.kind === 'pending'
+      ? `${state.save.requestId} ${state.save.startedAt}`
+      : state.kind;
+  const [shownKey, setShownKey] = useState(recordKey);
+  if (shownKey !== recordKey) {
+    // Another save, or the page settled this one: the old answer is not about it.
+    setShownKey(recordKey);
+    setFailedId(null);
+    setFailure(null);
+    setAsking(false);
+  }
 
   function settled(requestId: string, text: string) {
     releaseRequest(requestId);
@@ -116,18 +128,32 @@ export function PendingSaveBanner({ onSettled }: { onSettled: () => void }) {
     setFailure(null);
     setAsking(false);
     setResult(text);
-    if (wasSentThisLoad(requestId)) onSettled();
+    if (wasStartedThisLoad(requestId)) onSettled();
   }
 
   async function retry(save: PendingSave) {
     const { label, explain } = operations[save.operation];
-    const fromThisPage = wasSentThisLoad(save.requestId);
+    const fromThisPage = wasStartedThisLoad(save.requestId);
     setRetrying(true);
     setResult(null);
     setFailure(null);
     setAsking(false);
     try {
       const { data, error } = await sendAgain(save);
+      if (error === null && readSaveGuard().kind !== 'empty') {
+        setFailure(
+          'الحفظ وصل للسيرفر، بس الجهاز رفض يمسح النسخة المعلّقة. اقفل البرنامج وافتحه.',
+        );
+        return;
+      }
+      if (
+        error === null &&
+        save.operation === 'set_order_disposition' &&
+        JSON.stringify(data ?? '').includes('not_activated')
+      ) {
+        settled(save.requestId, `${label}: ما اتسجلش. المخزون لسه ما اتفعّلش.`);
+        return;
+      }
       if (error === null) {
         const waiting =
           save.operation === 'record_count' &&

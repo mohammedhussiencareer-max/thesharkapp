@@ -1,7 +1,7 @@
 import type { Json } from '@/lib/database.types';
 import { isBaseUnit } from '@/items/types';
 import { fetchAllPages, maxPages, pageSize, PageCapError } from '@/lib/paged';
-import { guardSave, SaveGuardError } from '@/lib/save-guard';
+import { guardSave, readSaveGuard, SaveGuardError } from '@/lib/save-guard';
 import { supabase } from '@/lib/supabase';
 import {
   genericCountError,
@@ -308,11 +308,21 @@ export async function recordWeeklyCount(
   return sendCount(countPayload(draft, 'weekly'));
 }
 
-/** Resend the stored payload unchanged, including exact counted_qty strings and the pinned unit. */
+/**
+ * Resend the stored payload unchanged, including exact counted_qty strings and the pinned unit.
+ * The server stores the payload in its own text form. If the guard still holds
+ * this same request as the form sent it, that form is sent, so the guard does
+ * not take it for a different save.
+ */
 export async function recordStoredCount(
   payload: Json,
 ): Promise<CountWriteResult> {
-  return sendCount(payload);
+  const held = readSaveGuard();
+  const same =
+    held.kind === 'pending' &&
+    held.save.operation === 'record_count' &&
+    held.save.requestId === countRequestId(payload);
+  return sendCount(same ? (held.save.args.p_count as Json) : payload);
 }
 
 type PendingRow = {

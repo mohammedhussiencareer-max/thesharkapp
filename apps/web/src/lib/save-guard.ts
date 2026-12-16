@@ -67,6 +67,7 @@ export class SaveGuardError extends Error {
 
 let flight: symbol | null = null;
 const sentThisLoad = new Set<string>();
+const startedThisLoad = new Set<string>();
 const listeners = new Set<() => void>();
 let cached: { raw: string | null; state: SaveGuardState } = {
   raw: null,
@@ -127,9 +128,9 @@ export function isSaveInFlight(): boolean {
   return flight !== null;
 }
 
-/** Whether this page load sent the save, so a mounted form may still hold it. */
-export function wasSentThisLoad(requestId: string): boolean {
-  return sentThisLoad.has(requestId);
+/** Whether the save started in this page load, so a mounted form may still hold it. */
+export function wasStartedThisLoad(requestId: string): boolean {
+  return startedThisLoad.has(requestId);
 }
 
 export function subscribeSaveGuard(listener: () => void): () => void {
@@ -177,8 +178,8 @@ const storedNothingMessages: ReadonlySet<string> = new Set([
   'the waste document was already corrected',
 ]);
 
-function provesNothingStored(error: unknown, resend: boolean): boolean {
-  if (!resend) return isDefiniteRefusal(error);
+function provesNothingStored(error: unknown, sentBefore: boolean): boolean {
+  if (!sentBefore) return isDefiniteRefusal(error);
   if (isPayloadRefusal(error)) return true;
   const { code, message } = error as { code?: unknown; message?: unknown };
   return (
@@ -207,6 +208,9 @@ export async function guardSave<R extends { error: unknown }>(
   if (before.kind === 'unavailable') {
     throw new SaveGuardError(saveStorageMessage, !sentThisLoad.has(requestId));
   }
+  // The record can vanish while the page still holds the id. An earlier send
+  // of it is still unproved then.
+  const sentBefore = resend || sentThisLoad.has(requestId);
   const argsText = JSON.stringify(args);
   if (resend) {
     if (
@@ -240,12 +244,13 @@ export async function guardSave<R extends { error: unknown }>(
   const ticket = Symbol(requestId);
   flight = ticket;
   sentThisLoad.add(requestId);
+  if (!resend) startedThisLoad.add(requestId);
   emit();
   try {
     const result = await send();
     if (result.error === null || result.error === undefined) {
       clear(requestId);
-    } else if (provesNothingStored(result.error, resend)) {
+    } else if (provesNothingStored(result.error, sentBefore)) {
       clear(requestId);
     }
     return result;
@@ -259,6 +264,7 @@ export async function guardSave<R extends { error: unknown }>(
 export function resetSaveGuard(): void {
   flight = null;
   sentThisLoad.clear();
+  startedThisLoad.clear();
   try {
     window.localStorage.removeItem(saveGuardKey);
   } catch {

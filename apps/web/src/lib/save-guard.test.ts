@@ -106,6 +106,13 @@ describe('save guard', () => {
     expect(readSaveGuard()).toEqual({ kind: 'empty' });
   });
 
+  it('keeps the save when storage was emptied between two sends of one id', async () => {
+    await send(lost).catch(() => undefined);
+    window.localStorage.removeItem(saveGuardKey);
+    await send(refused('40001'));
+    expect(readSaveGuard().kind).toBe('pending');
+  });
+
   it('survives a restart and resends the same id and payload', async () => {
     await send(lost).catch(() => undefined);
     restart();

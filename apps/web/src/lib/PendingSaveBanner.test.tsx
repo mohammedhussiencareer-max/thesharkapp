@@ -123,6 +123,68 @@ describe('PendingSaveBanner', () => {
     expect(screen.getByRole('status')).toHaveTextContent('مستني مزامنة');
   });
 
+  it('does not remount a page when a save from before the restart is refused', async () => {
+    await loseSaveBeforeRestart();
+    rpc.mockResolvedValue({
+      data: null,
+      error: { code: '40001', message: 'conversion changed' },
+    });
+    const onSettled = show();
+    await press(retryName);
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'معامل التحويل اتغيّر',
+    );
+    expect(onSettled).not.toHaveBeenCalled();
+  });
+
+  it('says the save arrived when the stored copy cannot be removed', async () => {
+    await loseSaveBeforeRestart();
+    rpc.mockResolvedValue({ data: 'id', error: null });
+    show();
+    const remove = vi
+      .spyOn(Storage.prototype, 'removeItem')
+      .mockImplementation(() => {
+        throw new Error('read only');
+      });
+    await press(retryName);
+    expect(screen.getByRole('alert')).toHaveTextContent('الحفظ وصل للسيرفر');
+    expect(
+      screen.queryByRole('button', { name: discardName }),
+    ).not.toBeInTheDocument();
+    remove.mockRestore();
+  });
+
+  it('forgets the old answer when the next save is lost too', async () => {
+    await loseSaveBeforeRestart();
+    rpc.mockRejectedValue(new TypeError('Failed to fetch'));
+    show();
+    await press(retryName);
+    await press(discardName);
+    await act(async () => {
+      await guardSave('record_purchase', 'a', args, () =>
+        Promise.resolve({ error: null }),
+      );
+      await guardSave('record_purchase', 'b', args, () =>
+        Promise.reject(new TypeError('Failed to fetch')),
+      ).catch(() => undefined);
+    });
+    expect(screen.getByRole('button', { name: retryName })).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'راجعت، شيله' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('does not call a decision saved when the stock is not active', async () => {
+    await guardSave('set_order_disposition', 'd', { p_request_id: 'd' }, () =>
+      Promise.reject(new TypeError('Failed to fetch')),
+    ).catch(() => undefined);
+    rpc.mockResolvedValue({ data: { status: 'not_activated' }, error: null });
+    show();
+    await press(retryName);
+    expect(screen.getByRole('status')).toHaveTextContent('ما اتسجلش');
+  });
+
   it('explains a damaged save and drops it after confirmation', async () => {
     window.localStorage.setItem(saveGuardKey, '{');
     show();

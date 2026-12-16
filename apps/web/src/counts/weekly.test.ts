@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { listWeeklyItems, recordWeeklyCount } from '@/counts/api';
+import {
+  listWeeklyItems,
+  recordStoredCount,
+  recordWeeklyCount,
+} from '@/counts/api';
+import { readSaveGuard } from '@/lib/save-guard';
 
 const mocks = vi.hoisted(() => ({ schema: vi.fn() }));
 
@@ -63,5 +68,38 @@ describe('weekly counts api', () => {
         ],
       },
     });
+  });
+
+  it('finishes a lost count from its waiting card, in the form the server stored', async () => {
+    const rpc = vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    mocks.schema.mockReturnValue({ rpc });
+    await recordWeeklyCount({
+      requestId: 'w2',
+      countedAt: '2026-12-16T10:00:00.000Z',
+      note: null,
+      lines: [{ itemId: 'bag', countedQty: '5', expectedBaseUnit: 'piece' }],
+    }).catch(() => undefined);
+    expect(readSaveGuard().kind).toBe('pending');
+    rpc.mockResolvedValue({
+      data: { status: 'posted', count_id: 'saved' },
+      error: null,
+    });
+    await expect(
+      recordStoredCount({
+        note: null,
+        lines: [
+          {
+            item_id: 'bag',
+            counted_qty: '5.000000',
+            expected_base_unit: 'piece',
+          },
+        ],
+        frequency: 'weekly',
+        counted_at: '2026-12-16T10:00:00+00:00',
+        request_id: 'w2',
+      }),
+    ).resolves.toEqual({ status: 'posted', countId: 'saved' });
+    expect(rpc.mock.calls[1]).toEqual(rpc.mock.calls[0]);
+    expect(readSaveGuard().kind).toBe('empty');
   });
 });
