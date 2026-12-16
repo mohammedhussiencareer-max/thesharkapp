@@ -466,11 +466,14 @@ export function mapShiftDocument(document: {
   if (fieldId !== null && fieldId !== id) {
     throw new PosSyncError('shiftIdMismatch');
   }
+  // The POS fills closingTime with the opening time until the shift closes.
+  const isActive = requiredBool(field(fields, 'isActive'), 'isActive');
+  const closingTime = optionalTime(field(fields, 'closingTime'), 'closingTime');
   return {
     id,
     opened_at: requiredTime(field(fields, 'opening_time'), 'opening_time'),
-    closed_at: optionalTime(field(fields, 'closingTime'), 'closingTime'),
-    is_active: requiredBool(field(fields, 'isActive'), 'isActive'),
+    closed_at: isActive ? null : closingTime,
+    is_active: isActive,
     pos_update_time: requireUpdateTime(document.updateTime),
     drawer_cash_net: optionalMoney(
       field(fields, 'cash_payments_net'),

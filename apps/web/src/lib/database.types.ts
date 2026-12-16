@@ -2487,6 +2487,9 @@ isOneToOne: true
 "pos_qty":
 { Args: { "p_value": number }; Returns: number
                            },
+"pos_shift_is_abandoned":
+{ Args: { "p_at"?: string,"p_shift_id": string }; Returns: boolean
+                           },
 "pos_size_key":
 { Args: { "p_size_name": string }; Returns: Json
                            },
