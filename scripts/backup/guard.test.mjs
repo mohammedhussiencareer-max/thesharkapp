@@ -159,25 +159,25 @@ test('client version arguments split on the first equals sign', () => {
 });
 
 test('an archive from before the checkpoint migration is refused with a clear message', () => {
-  const current = {
-    metadata: {
-      migrationEntries: [
-        { version: '1', name: 'order_dispositions', hash: 'a'.repeat(32) },
-        { version: '2', name: 'replay_checkpoint', hash: 'b'.repeat(32) },
-      ],
-    },
-  };
-  assert.doesNotThrow(() => assertArchiveCurrent(current));
-  for (const old of [
-    {
+  const entry = { rows: 0, hash: 'a'.repeat(32) };
+  const tables = { 'app.owner': entry, 'app.replay_checkpoints': entry };
+  assert.doesNotThrow(() =>
+    assertArchiveCurrent({
       metadata: {
         migrationEntries: [
-          { version: '1', name: 'closed_period_kind', hash: 'a'.repeat(32) },
+          { version: '2', name: 'replay_checkpoint', hash: 'b'.repeat(32) },
         ],
       },
-    },
-    { metadata: { migrationEntries: [] } },
-    { metadata: { migrations: ['20261108090000'] } },
+      tables,
+    }),
+  );
+  // A backup of a restored project whose migration history is not repaired yet.
+  assert.doesNotThrow(() =>
+    assertArchiveCurrent({ metadata: { migrationEntries: [] }, tables }),
+  );
+  for (const old of [
+    { metadata: {}, tables: { 'app.owner': entry } },
+    { metadata: {}, tables: {} },
     { metadata: {} },
     {},
   ]) {

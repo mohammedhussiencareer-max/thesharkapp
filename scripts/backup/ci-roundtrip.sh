@@ -703,19 +703,19 @@ run_full() {
     env BACKUP_CONFIG_TOML="$work_dir/config-wrong-major.toml" "$here/restore.sh" "$archive" preserve
   assert_target_empty
   # An archive from before the checkpoint migration: the same archive with the
-  # migration entry removed, and its checksums made again so only the age fails.
+  # checkpoint table removed from its manifest, and its checksums made again so
+  # only the age fails.
   mkdir -p "$neg_dir/old-archive"
   tar -xzf "$archive" -C "$neg_dir/old-archive" --no-same-owner
   node -e '
     const fs = require("node:fs");
     const file = process.argv[1];
     const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
-    const before = manifest.metadata.migrationEntries.length;
-    manifest.metadata.migrationEntries = manifest.metadata.migrationEntries.filter((e) => e.name !== "replay_checkpoint");
-    if (manifest.metadata.migrationEntries.length !== before - 1) process.exit(1);
+    if (!Object.hasOwn(manifest.tables, "app.replay_checkpoints")) process.exit(1);
+    delete manifest.tables["app.replay_checkpoints"];
     fs.writeFileSync(file, JSON.stringify(manifest));
   ' "$neg_dir/old-archive/manifest.json" ||
-    fail ROUNDTRIP_SETUP "the manifest holds no replay_checkpoint migration entry"
+    fail ROUNDTRIP_SETUP "the manifest holds no app.replay_checkpoints table"
   (cd "$neg_dir/old-archive" && sha256sum db.dump manifest.json >SHA256SUMS &&
     tar -czf "$neg_dir/old-archive.tar.gz" db.dump manifest.json SHA256SUMS)
   expect_fail "an archive from before the checkpoint migration" "[ARCHIVE_TOO_OLD]" \

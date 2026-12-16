@@ -100,17 +100,15 @@ export function prepareRestore({ metadata, psql = runPsql }) {
   return plan;
 }
 
-// The first migration that an archive must hold: it adds the settlement
-// identity, the checkpoints and the audit function. An archive from before it
-// has none of these, and the restore audit would have nothing to run.
-export const CHECKPOINT_MIGRATION = 'replay_checkpoint';
+// A table of migration 20261108090000_replay_checkpoint, which also adds the
+// settlement identity and the audit function. An archive from before it has
+// none of these, and the restore audit would have nothing to run. The check
+// reads the archived tables and not the migration history: a restored project
+// has an empty history until it is repaired, and a backup of it is still good.
+export const CHECKPOINT_TABLE = 'app.replay_checkpoints';
 
 export function assertArchiveCurrent(manifest) {
-  const entries = manifest?.metadata?.migrationEntries;
-  const names = Array.isArray(entries)
-    ? entries.map((entry) => entry?.name)
-    : [];
-  if (!names.includes(CHECKPOINT_MIGRATION)) {
+  if (!Object.hasOwn(manifest?.tables ?? {}, CHECKPOINT_TABLE)) {
     throw new BackupError(
       'ARCHIVE_TOO_OLD',
       'this archive was taken before migration 20261108090000_replay_checkpoint, so it has no settlement or checkpoint tables and cannot be audited; it cannot be restored with this release. Take a new backup, or restore it with the release that wrote it',
