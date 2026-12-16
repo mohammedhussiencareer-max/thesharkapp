@@ -1,6 +1,7 @@
 import { isBaseUnit, isStockKind } from '@/items/types';
 import type { Json } from '@/lib/database.types';
 import { fetchAllPages, PageCapError } from '@/lib/paged';
+import { guardSave, SaveGuardError } from '@/lib/save-guard';
 import { supabase } from '@/lib/supabase';
 import {
   ConversionChangedError,
@@ -70,6 +71,7 @@ async function writeRpc(
   try {
     result = await call();
   } catch (error) {
+    if (error instanceof SaveGuardError) throw error;
     throw new Error(retrySafeMessage, { cause: error });
   }
   if (!result.error) return;
@@ -330,10 +332,11 @@ function purchasePayload(draft: PurchaseDraft): Json {
 }
 
 export async function recordPurchase(draft: PurchaseDraft): Promise<void> {
+  const args = { p_purchase: purchasePayload(draft) };
   await writeRpc(() =>
-    appDb().rpc('record_purchase', {
-      p_purchase: purchasePayload(draft),
-    }),
+    guardSave('record_purchase', draft.requestId, args, () =>
+      appDb().rpc('record_purchase', args),
+    ),
   );
 }
 
@@ -346,11 +349,14 @@ export async function recordOpeningStock(draft: OpeningDraft): Promise<void> {
     expected_base_unit: line.expectedBaseUnit,
     expected_factor: line.expectedFactor,
   }));
+  const args = {
+    p_request_id: draft.requestId,
+    p_occurred_at: draft.occurredAt,
+    p_lines: lines,
+  };
   await writeRpc(() =>
-    appDb().rpc('record_opening_stock', {
-      p_request_id: draft.requestId,
-      p_occurred_at: draft.occurredAt,
-      p_lines: lines,
-    }),
+    guardSave('record_opening_stock', draft.requestId, args, () =>
+      appDb().rpc('record_opening_stock', args),
+    ),
   );
 }

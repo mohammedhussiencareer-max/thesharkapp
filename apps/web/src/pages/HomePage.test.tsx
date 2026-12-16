@@ -56,6 +56,9 @@ describe('HomePage', () => {
       'href',
       '/counts',
     );
+    expect(
+      screen.getByRole('link', { name: 'الجرد الأسبوعي' }),
+    ).toHaveAttribute('href', '/counts/weekly');
     expect(screen.getByRole('link', { name: 'المصاريف' })).toHaveAttribute(
       'href',
       '/expenses',

@@ -121,6 +121,7 @@ const phrases: ReadonlyArray<readonly [string, string]> = [
     'معرّف الحفظ اتستخدم لسجل تاني',
   ],
   ['a POS sync is running', syncRunningMessage],
+  [alreadyCorrectedServerMessage, alreadyCorrectedMessage],
 ];
 
 export function mapWasteError(error: ServerError): string {

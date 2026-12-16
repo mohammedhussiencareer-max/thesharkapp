@@ -158,7 +158,15 @@ export function AppRoutes() {
         path="/counts"
         element={
           <RequireOwner>
-            <CountsPage />
+            <CountsPage key="daily" />
+          </RequireOwner>
+        }
+      />
+      <Route
+        path="/counts/weekly"
+        element={
+          <RequireOwner>
+            <CountsPage key="weekly" frequency="weekly" />
           </RequireOwner>
         }
       />
