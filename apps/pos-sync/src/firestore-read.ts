@@ -303,6 +303,204 @@ function isOneElement(value: unknown): value is readonly [unknown] {
   return Array.isArray(value) && value.length === 1;
 }
 
+function hasExactKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): boolean {
+  for (const key of required) {
+    if (!Object.hasOwn(value, key)) {
+      return false;
+    }
+  }
+  for (const key of Object.keys(value)) {
+    if (!required.includes(key) && !optional.includes(key)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isIntegerInRange(value: unknown, min: number, max: number): boolean {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= min &&
+    value <= max
+  );
+}
+
+function isFieldRef(value: unknown, expectedPath: string): boolean {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ['fieldPath']) &&
+    value.fieldPath === expectedPath
+  );
+}
+
+function isTimestampFieldFilter(
+  filter: unknown,
+  fieldPath: string,
+  op: 'GREATER_THAN_OR_EQUAL' | 'LESS_THAN',
+): boolean {
+  if (!isRecord(filter) || !hasExactKeys(filter, ['fieldFilter'])) {
+    return false;
+  }
+  const fieldFilter = filter.fieldFilter;
+  if (
+    !isRecord(fieldFilter) ||
+    !hasExactKeys(fieldFilter, ['field', 'op', 'value'])
+  ) {
+    return false;
+  }
+  return (
+    isFieldRef(fieldFilter.field, fieldPath) &&
+    fieldFilter.op === op &&
+    isRecord(fieldFilter.value) &&
+    hasExactKeys(fieldFilter.value, ['timestampValue']) &&
+    isRfc3339(fieldFilter.value.timestampValue)
+  );
+}
+
+function isSingleOrderBy(
+  value: unknown,
+  fieldPath: string,
+  direction: 'ASCENDING' | 'DESCENDING',
+): boolean {
+  if (!isOneElement(value)) {
+    return false;
+  }
+  const order = value[0];
+  return (
+    isRecord(order) &&
+    hasExactKeys(order, ['field', 'direction']) &&
+    isFieldRef(order.field, fieldPath) &&
+    order.direction === direction
+  );
+}
+
+function isOrdersStartAfterCursor(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, ['values', 'before'])) {
+    return false;
+  }
+  if (value.before !== false || !isOneElement(value.values)) {
+    return false;
+  }
+  const cursorValue = value.values[0];
+  if (
+    !isRecord(cursorValue) ||
+    !hasExactKeys(cursorValue, ['referenceValue']) ||
+    typeof cursorValue.referenceValue !== 'string'
+  ) {
+    return false;
+  }
+  try {
+    return (
+      splitDocumentName(cursorValue.referenceValue).collection === 'orders'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isShiftOpeningRange(query: Record<string, unknown>): boolean {
+  if (
+    !hasExactKeys(query, ['select', 'from', 'where', 'limit']) ||
+    !isIntegerInRange(query.limit, 1, 300) ||
+    !isRecord(query.where) ||
+    !hasExactKeys(query.where, ['compositeFilter'])
+  ) {
+    return false;
+  }
+  const composite = query.where.compositeFilter;
+  if (
+    !isRecord(composite) ||
+    !hasExactKeys(composite, ['op', 'filters']) ||
+    composite.op !== 'AND' ||
+    !Array.isArray(composite.filters) ||
+    composite.filters.length !== 2
+  ) {
+    return false;
+  }
+  return (
+    isTimestampFieldFilter(
+      composite.filters[0],
+      'opening_time',
+      'GREATER_THAN_OR_EQUAL',
+    ) &&
+    isTimestampFieldFilter(composite.filters[1], 'opening_time', 'LESS_THAN')
+  );
+}
+
+function isShiftsBeforeQuery(query: Record<string, unknown>): boolean {
+  return (
+    hasExactKeys(query, ['select', 'from', 'where', 'orderBy', 'limit']) &&
+    isIntegerInRange(query.limit, 1, 10) &&
+    isTimestampFieldFilter(query.where, 'opening_time', 'LESS_THAN') &&
+    isSingleOrderBy(query.orderBy, 'opening_time', 'DESCENDING')
+  );
+}
+
+function isShiftOpeningProbe(query: Record<string, unknown>): boolean {
+  return (
+    hasExactKeys(query, ['select', 'from', 'where', 'limit']) &&
+    query.limit === 1 &&
+    isTimestampFieldFilter(query.where, 'opening_time', 'GREATER_THAN_OR_EQUAL')
+  );
+}
+
+function isOrdersByShiftPagedQuery(query: Record<string, unknown>): boolean {
+  if (
+    !hasExactKeys(
+      query,
+      ['select', 'from', 'where', 'orderBy', 'limit'],
+      ['startAt'],
+    ) ||
+    !isIntegerInRange(query.limit, 1, 300) ||
+    !isSingleOrderBy(query.orderBy, '__name__', 'ASCENDING')
+  ) {
+    return false;
+  }
+  if (
+    Object.hasOwn(query, 'startAt') &&
+    !isOrdersStartAfterCursor(query.startAt)
+  ) {
+    return false;
+  }
+  if (!isRecord(query.where) || !hasExactKeys(query.where, ['fieldFilter'])) {
+    return false;
+  }
+  const fieldFilter = query.where.fieldFilter;
+  if (
+    !isRecord(fieldFilter) ||
+    !hasExactKeys(fieldFilter, ['field', 'op', 'value'])
+  ) {
+    return false;
+  }
+  return (
+    isFieldRef(fieldFilter.field, 'shiftId') &&
+    fieldFilter.op === 'EQUAL' &&
+    isRecord(fieldFilter.value) &&
+    hasExactKeys(fieldFilter.value, ['stringValue']) &&
+    typeof fieldFilter.value.stringValue === 'string' &&
+    isSafeDocumentId(fieldFilter.value.stringValue)
+  );
+}
+
+function assertShiftRunQuery(
+  query: Record<string, unknown>,
+): Extract<ReadTarget, { kind: 'query' }> {
+  if (isShiftOpeningProbe(query)) {
+    assertQueryProjection(query.select, ['__name__']);
+    return { kind: 'query', collection: 'custody_shifts', probe: true };
+  }
+  if (isShiftOpeningRange(query) || isShiftsBeforeQuery(query)) {
+    assertQueryProjection(query.select, FIRESTORE_FIELD_PATHS.custody_shifts);
+    return { kind: 'query', collection: 'custody_shifts', probe: false };
+  }
+  throw new PosSyncError('firestoreReadRefused');
+}
+
 function assertRunQueryBody(
   body: unknown,
 ): Extract<ReadTarget, { kind: 'query' }> {
@@ -314,16 +512,6 @@ function assertRunQueryBody(
     throw new PosSyncError('firestoreReadRefused');
   }
   const query = body.structuredQuery;
-  for (const key of Object.keys(query)) {
-    if (
-      key !== 'from' &&
-      key !== 'where' &&
-      key !== 'limit' &&
-      key !== 'select'
-    ) {
-      throw new PosSyncError('firestoreReadRefused');
-    }
-  }
   if (!isOneElement(query.from)) {
     throw new PosSyncError('firestoreReadRefused');
   }
@@ -336,23 +524,35 @@ function assertRunQueryBody(
   ) {
     throw new PosSyncError('firestoreReadRefused');
   }
+  if (from.collectionId === 'custody_shifts') {
+    return assertShiftRunQuery(query);
+  }
+  if (isOrdersByShiftPagedQuery(query)) {
+    assertQueryProjection(query.select, FIRESTORE_FIELD_PATHS.orders);
+    return { kind: 'query', collection: 'orders', probe: false };
+  }
+  for (const key of Object.keys(query)) {
+    if (
+      key !== 'from' &&
+      key !== 'where' &&
+      key !== 'limit' &&
+      key !== 'select'
+    ) {
+      throw new PosSyncError('firestoreReadRefused');
+    }
+  }
   if (query.where !== undefined) {
     assertFilter(query.where);
   }
-  if (
-    typeof query.limit !== 'number' ||
-    !Number.isInteger(query.limit) ||
-    query.limit < 1 ||
-    query.limit > 2000
-  ) {
+  if (!isIntegerInRange(query.limit, 1, 2000)) {
     throw new PosSyncError('firestoreReadRefused');
   }
-  const probe = from.collectionId === 'orders' && isTimestampProbe(query);
+  const probe = isTimestampProbe(query);
   assertQueryProjection(
     query.select,
-    probe ? ['__name__'] : FIRESTORE_FIELD_PATHS[from.collectionId],
+    probe ? ['__name__'] : FIRESTORE_FIELD_PATHS.orders,
   );
-  return { kind: 'query', collection: from.collectionId, probe };
+  return { kind: 'query', collection: 'orders', probe };
 }
 
 // The order existence check is the single lower-bound query with limit 1.
@@ -889,6 +1089,27 @@ export function createPosFirestore(
           fetchImpl,
         );
         return requireDocument(payload, 'custody_shifts');
+      } catch (error) {
+        if (PosSyncError.hasHttpStatus(error, 404)) {
+          return null;
+        }
+        throw error;
+      }
+    },
+    async getOrder(id) {
+      try {
+        const payload = await firestoreFetch(
+          'GET',
+          firestoreGetUrl('orders', id),
+          token,
+          undefined,
+          fetchImpl,
+        );
+        const document = requireDocument(payload, 'orders');
+        if (splitDocumentName(document.name).id !== id) {
+          throw new PosSyncError('firestoreInvalidResponse');
+        }
+        return document;
       } catch (error) {
         if (PosSyncError.hasHttpStatus(error, 404)) {
           return null;
