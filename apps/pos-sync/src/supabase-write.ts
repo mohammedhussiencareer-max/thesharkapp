@@ -1,3 +1,8 @@
+import {
+  assertExactOrigin,
+  assertOwnerToken,
+  assertPublishableKey,
+} from './credentials.ts';
 import { assertLocalSupabaseUrl } from './local-guard.ts';
 import { isRecord, isSafeDocumentId } from './decode.ts';
 import { compareId } from './hash.ts';
@@ -202,24 +207,84 @@ export function createSupabaseDb(
   if (serviceRoleKey.trim().length === 0) {
     throw new PosSyncError('supabaseKeyRequired');
   }
+  return createRpcDb({
+    baseUrl: supabaseUrl,
+    assertBase: assertLocalSupabaseUrl,
+    apikey: serviceRoleKey,
+    bearer: serviceRoleKey,
+    fetchImpl,
+    allowedRpc: RPC_NAMES,
+  });
+}
+
+// The seven calls of the period sync. The desktop program may call these and
+// nothing else.
+export const PERIOD_RPC_NAMES: ReadonlySet<string> = new Set([
+  'start_pos_sync_period',
+  'heartbeat_pos_sync_run',
+  'ingest_pos_sync_page',
+  'pos_sync_unknown_orders',
+  'pos_sync_disappeared_orders',
+  'apply_pos_sync_scope',
+  'finish_pos_sync_period',
+]);
+
+// The database client of the desktop program: the publishable key as `apikey`
+// and the signed-in owner's token as Authorization. Only the exact allowed
+// origin is used, a service-role or secret key is refused before any request,
+// and only the period calls exist.
+export function createOwnerDb(input: {
+  origin: string;
+  publishableKey: string;
+  accessToken: string;
+  fetchImpl?: FetchLike;
+}): PeriodDb {
+  assertExactOrigin(input.origin, input.origin);
+  assertPublishableKey(input.publishableKey);
+  assertOwnerToken(input.accessToken);
+  const allowedOrigin = input.origin;
+  return createRpcDb({
+    baseUrl: input.origin,
+    assertBase: (url) => {
+      assertExactOrigin(url, allowedOrigin);
+    },
+    apikey: input.publishableKey,
+    bearer: input.accessToken,
+    fetchImpl: input.fetchImpl ?? localFetch,
+    allowedRpc: PERIOD_RPC_NAMES,
+  });
+}
+
+type RpcConfig = {
+  baseUrl: string;
+  assertBase: (url: string) => void;
+  apikey: string;
+  bearer: string;
+  fetchImpl: FetchLike;
+  allowedRpc: ReadonlySet<string>;
+};
+
+function createRpcDb(config: RpcConfig): PosDb & AccountingDb & PeriodDb {
+  const supabaseUrl = config.baseUrl;
+  const fetchImpl = config.fetchImpl;
 
   async function rpc(
     name: string,
     body: unknown,
     timeoutMs: number | null = null,
   ): Promise<unknown> {
-    if (!RPC_NAMES.has(name)) {
+    if (!config.allowedRpc.has(name)) {
       throw unexpectedResponse();
     }
-    const url = rpcUrl(supabaseUrl, name);
+    const url = rpcUrl(supabaseUrl, name, config.assertBase);
     let response: Response;
     try {
       response = await fetchImpl(url, {
         method: 'POST',
         redirect: 'error',
         headers: {
-          apikey: serviceRoleKey,
-          Authorization: `Bearer ${serviceRoleKey}`,
+          apikey: config.apikey,
+          Authorization: `Bearer ${config.bearer}`,
           'Content-Type': 'application/json',
           'Content-Profile': 'app',
           Accept: 'application/json',
@@ -448,8 +513,12 @@ async function readBody(response: Response): Promise<string> {
   }
 }
 
-function rpcUrl(base: string, name: string): string {
-  assertLocalSupabaseUrl(base);
+function rpcUrl(
+  base: string,
+  name: string,
+  assertBase: (url: string) => void,
+): string {
+  assertBase(base);
   const url = new URL(`/rest/v1/rpc/${name}`, base);
   const baseUrl = new URL(base);
   if (

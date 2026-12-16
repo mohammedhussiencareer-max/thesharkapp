@@ -32,6 +32,8 @@ import type {
 import { messageFrom } from '@/items/errors';
 import type { Json } from '@/lib/database.types';
 import { pageShell, secondaryButton } from '@/lib/page-style';
+import { SyncUpdate } from '@/sync/SyncUpdate';
+import { useOnSyncData } from '@/sync/store';
 
 type Snapshot = {
   items: CountItem[];
@@ -143,6 +145,14 @@ export function CountsPage({
     setLoadError(null);
     setLoadId((value) => value + 1);
   }
+
+  // An update stored new sales, so a count may now be covered: read again, but
+  // never in the middle of a save.
+  useOnSyncData(() => {
+    if (saving) return;
+    setLoadError(null);
+    setLoadId((value) => value + 1);
+  });
 
   function reportedCountError(error: unknown): string {
     if (error instanceof Error && error.message.trim() !== '') {
@@ -341,6 +351,7 @@ export function CountsPage({
           {weekly ? 'افتح جرد كل يوم' : 'افتح جرد كل أسبوع'}
         </Link>
       </p>
+      <SyncUpdate refreshKey={loadId} />
       {weekly ? (
         <p>
           ضيف على الكمية اللي جوه الخلطات والعبوات المفتوحة، عشان متطلعش عجز.

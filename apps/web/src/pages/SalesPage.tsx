@@ -4,15 +4,15 @@ import { loadShiftStatuses } from '@/accounting/api';
 import { ProcessingPanel } from '@/accounting/ProcessingPanel';
 import type { ShiftAccountingStatus } from '@/accounting/types';
 import { genericCatalogError, messageFrom } from '@/items/errors';
-import { formatCairo } from '@/lib/cairo';
 import { pageShell, secondaryButton } from '@/lib/page-style';
 import { loadSalesHome } from '@/sales/api';
 import { ShiftList } from '@/sales/ShiftList';
 import type { ShiftSummary } from '@/sales/types';
+import { SyncUpdate } from '@/sync/SyncUpdate';
+import { useOnSyncData } from '@/sync/store';
 
 export function SalesPage() {
   const [shifts, setShifts] = useState<ShiftSummary[] | null>(null);
-  const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadId, setLoadId] = useState(0);
@@ -32,7 +32,6 @@ export function SalesPage() {
         const home = await loadSalesHome();
         if (cancelled || seq !== seqRef.current) return;
         setShifts(home.shifts);
-        setLastSyncAt(home.lastSyncAt);
         setLoadError(null);
       } catch (error) {
         if (cancelled || seq !== seqRef.current) return;
@@ -74,6 +73,9 @@ export function SalesPage() {
     setLoadId((value) => value + 1);
   }
 
+  // An update stored new sales: show them.
+  useOnSyncData(reload);
+
   return (
     <main className={pageShell}>
       <p>
@@ -82,7 +84,7 @@ export function SalesPage() {
         </Link>
       </p>
       <h1 className="text-2xl font-semibold">المبيعات</h1>
-      {lastSyncAt ? <p>آخر مزامنة {formatCairo(lastSyncAt)}</p> : null}
+      <SyncUpdate refreshKey={loadId} />
       <ProcessingPanel refreshKey={loadId} onShiftDataStale={reload} />
       {statusError ? <p>{statusError}</p> : null}
       <button className={secondaryButton} type="button" onClick={reload}>

@@ -9,6 +9,11 @@ vi.mock('@/sales/api', () => ({
   loadSalesHome: vi.fn(),
 }));
 
+// The last good update time is shown by the update section, not by the page.
+vi.mock('@/sync/api', () => ({
+  loadLastSyncAt: vi.fn(() => Promise.resolve('2026-10-21T11:00:00.000Z')),
+}));
+
 vi.mock('@/accounting/api', () => ({
   loadProcessingSummary: vi.fn(() =>
     Promise.resolve({
@@ -95,7 +100,7 @@ describe('SalesPage', () => {
     expect(
       await screen.findByText('صافي المبيعات 210.00 ج.م'),
     ).toBeInTheDocument();
-    expect(screen.getByText(/آخر مزامنة/)).toBeInTheDocument();
+    expect(await screen.findByText(/آخر مزامنة/)).toBeInTheDocument();
   });
 
   it('ignores a late response after a newer reload', async () => {
