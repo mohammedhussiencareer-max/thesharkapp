@@ -2615,6 +2615,9 @@ isOneToOne: true
 "pos_sync_unknown_orders":
 { Args: { "p_ids": (string)[],"p_run_id": number }; Returns: (string)[]
                            },
+"pos_sync_unsure_shift_ids":
+{ Args: Record<PropertyKey, never>; Returns: (string)[]
+                           },
 "pos_text_id":
 { Args: { "p_value": string,"p_what": string }; Returns: string
                            },

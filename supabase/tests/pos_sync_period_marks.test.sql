@@ -738,7 +738,6 @@ begin
     where
       s.born <= p_at
       and s.opened_at >= v_h
-      and s.opened_at <= p_at
   loop
     select * into v_cov from app.pos_sync_shift_covered (r.id);
 

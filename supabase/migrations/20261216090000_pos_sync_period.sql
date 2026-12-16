@@ -258,6 +258,62 @@ from
   authenticated,
   service_role;
 
+create function app.pos_sync_unsure_shift_ids () returns text[] language sql stable security definer
+set
+  search_path = '' as $$
+  select
+    coalesce(
+      pg_catalog.array_agg(
+        touched.id
+        order by
+          touched.id
+      ),
+      '{}'::text[]
+    )
+  from
+    (
+      select
+        presented.id,
+        pg_catalog.max(run.id) as run_id
+      from
+        app.pos_sync_runs run
+        cross join lateral pg_catalog.unnest(run.presented_shift_ids) as presented (id)
+        join app.pos_shifts shift on shift.id = presented.id
+      where
+        shift.opened_at >= app.pos_sync_history_start ()
+        and not exists (
+          select
+            1
+          from
+            app.pos_sync_complete_runs mark
+          where
+            mark.run_id = run.id
+        )
+      group by
+        presented.id
+    ) as touched
+  where
+    not exists (
+      select
+        1
+      from
+        app.pos_sync_complete_runs mark
+        join app.pos_sync_coverage cov on cov.run_id = mark.run_id
+      where
+        mark.run_id > touched.run_id
+        and cov.presented_shift_ids @> array[touched.id]
+    );
+$$;
+
+comment on function app.pos_sync_unsure_shift_ids () is 'Private. Shifts from the history start on that a run without the mark wrote and that no later complete run presented. Such a run may have stopped before the orders of the shift. The next run must read them again, however old they are. Empty before activation.';
+
+revoke all on function app.pos_sync_unsure_shift_ids ()
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 create function app.pos_sync_pick_from (p_full boolean, p_now timestamptz) returns timestamptz language plpgsql security definer
 set
   search_path = '' as $$
@@ -328,7 +384,21 @@ set
       'lease_until',
       run.lease_until,
       'open_shift_ids',
-      pg_catalog.to_jsonb(app.pos_sync_open_shift_ids ())
+      (
+      select
+        coalesce(
+          pg_catalog.jsonb_agg(
+            distinct again.id
+            order by
+              again.id
+          ),
+          '[]'::jsonb
+        )
+      from
+        pg_catalog.unnest(
+          app.pos_sync_open_shift_ids () || app.pos_sync_unsure_shift_ids ()
+        ) as again (id)
+    )
     )
   from
     app.pos_sync_runs run
@@ -497,6 +567,11 @@ set
                 where
                   o.ordered_at >= run.scope_from
                   and not o.missing_from_pos
+                union
+                select
+                  unsure.id
+                from
+                  pg_catalog.unnest(app.pos_sync_unsure_shift_ids ()) as unsure (id)
               ) as required (id)
             where
               required.id <> all (run.presented_shift_ids)
@@ -535,7 +610,7 @@ set
     );
 $$;
 
-comment on function app.pos_sync_shifts_ok (bigint) is 'Private. Every shift that must be presented was presented by this run: opened at or after the scope from, named by an order that is in scope and not missing, or open in the mirror (is_active or no close time). A shift that the POS no longer has is let go when the mirror holds no live order and no transaction of it.';
+comment on function app.pos_sync_shifts_ok (bigint) is 'Private. Every shift that must be presented was presented by this run: opened at or after the scope from, named by an order that is in scope and not missing, open in the mirror (is_active or no close time), or last written by a run without the mark. A shift that the POS no longer has is let go when the mirror holds no live order and no transaction of it.';
 
 revoke all on function app.pos_sync_shifts_ok (bigint)
 from
@@ -633,6 +708,8 @@ begin
   if not found
   or v_run.status <> 'ok'
   or v_run.finished_at is null
+  -- The server clock went back during the run. The run ends well, without a mark.
+  or v_run.finished_at < v_run.started_at
   or v_run.mode not in ('period', 'period_full') then
     return false;
   end if;
@@ -722,37 +799,77 @@ from
   authenticated,
   service_role;
 
-create function app.pos_sync_shift_covered (p_shift_id text) returns table (covered boolean, fresh_since timestamptz) language sql security definer
+-- Compares run ids, never the opening time of a shift with a run time: the
+-- first comes from the POS device and the second from this server.
+create index pos_sync_coverage_presented_shifts_idx on app.pos_sync_coverage using gin (presented_shift_ids);
+
+create function app.pos_sync_shift_covered (p_shift_id text) returns table (covered boolean, fresh_since timestamptz) language sql stable security definer
 set
   search_path = '' as $$
-  select
-    newest.run_id is not null,
-    newest.finished_at
-  from
-    (
+  with
+    seen as (
       select
-        1
-    ) as one
-    left join lateral (
+        pg_catalog.max(mark.run_id) as run_id
+      from
+        app.pos_sync_complete_runs mark
+        join app.pos_sync_coverage cov on cov.run_id = mark.run_id
+        join app.pos_shifts shift on shift.id = p_shift_id
+      where
+        cov.presented_shift_ids @> array[p_shift_id]
+        and app.pos_sync_history_start () is not null
+        and shift.opened_at >= app.pos_sync_history_start ()
+    ),
+    newest as (
       select
-        mark.run_id,
         mark.finished_at
       from
         app.pos_sync_complete_runs mark
-        join app.pos_shifts shift on shift.id = p_shift_id
-      where
-        app.pos_sync_history_start () is not null
-        and shift.opened_at >= app.pos_sync_history_start ()
-        and shift.opened_at <= mark.started_at
       order by
         mark.started_at desc,
         mark.run_id desc
       limit
         1
-    ) as newest on true;
+    ),
+    answer as (
+      select
+        seen.run_id is not null
+        -- A later run without the mark may have written the shift and stopped
+        -- before its orders.
+        and not exists (
+          select
+            1
+          from
+            app.pos_sync_runs later
+          where
+            later.id > seen.run_id
+            and later.presented_shift_ids @> array[p_shift_id]
+            and not exists (
+              select
+                1
+              from
+                app.pos_sync_complete_runs mark
+              where
+                mark.run_id = later.id
+            )
+        ) as covered
+      from
+        seen
+    )
+  select
+    answer.covered,
+    case
+      when answer.covered then (
+        select
+          newest.finished_at
+        from
+          newest
+      )
+    end
+  from
+    answer;
 $$;
 
-comment on function app.pos_sync_shift_covered (text) is 'Private. covered is true when the mirror has the shift, it opened at or after the history start and not after the start of the newest complete run. fresh_since is that run''s finish time, the freshness of every shift it covers. Both null/false when not covered. Not used yet.';
+comment on function app.pos_sync_shift_covered (text) is 'Private. covered is true when the shift opened at or after the history start, a complete run presented it, and no later run without the mark presented it again. fresh_since is the finish time of the newest complete run, the freshness of every shift that is covered; null when not covered. Not used yet.';
 
 revoke all on function app.pos_sync_shift_covered (text)
 from
@@ -967,7 +1084,7 @@ begin
 end;
 $$;
 
-comment on function app.start_pos_sync_period (uuid, boolean) is 'Starts a period sync run. The server chooses from (see pos_sync_pick_from) and scan_end (server time plus two days); the client sends neither. Returns {run_id, status, from, scan_end, full, lease_until, open_shift_ids}. The same p_client_start_id returns the same run with its present status and changes nothing. A running run whose lease has passed is marked failed with error abandoned first; a running run whose lease is alive refuses with 55P03; a running run without a lease keeps the 30 minute rule. p_full reads from the history start.';
+comment on function app.start_pos_sync_period (uuid, boolean) is 'Starts a period sync run. The server chooses from (see pos_sync_pick_from) and scan_end (server time plus two days); the client sends neither. Returns {run_id, status, from, scan_end, full, lease_until, open_shift_ids}; open_shift_ids are the shifts to read by id: open in the mirror, or last written by a run without the mark. The same p_client_start_id returns the same run with its present status and changes nothing. A running run whose lease has passed is marked failed with error abandoned first; a running run whose lease is alive refuses with 55P03; a running run without a lease keeps the 30 minute rule. p_full reads from the history start.';
 
 revoke all on function app.start_pos_sync_period (uuid, boolean)
 from

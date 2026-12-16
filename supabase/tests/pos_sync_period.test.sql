@@ -250,6 +250,7 @@ select
             ('app.pos_sync_now()'),
             ('app.pos_sync_history_start()'),
             ('app.pos_sync_open_shift_ids()'),
+            ('app.pos_sync_unsure_shift_ids()'),
             ('app.pos_sync_pick_from(boolean,timestamptz)'),
             ('app.pos_sync_start_reply(bigint)'),
             ('app.pos_sync_lock_run(bigint,boolean)'),
@@ -443,6 +444,46 @@ select
     '42501',
     'insufficient_privilege',
     'a signed-in user who is not the owner cannot send a heartbeat'
+  );
+
+select
+  throws_ok (
+    $$select app.ingest_pos_sync_page(1, '[]'::jsonb, '[]'::jsonb)$$,
+    '42501',
+    'insufficient_privilege',
+    'a signed-in user who is not the owner cannot send a page'
+  );
+
+select
+  throws_ok (
+    $$select app.pos_sync_unknown_orders(1, array['a'])$$,
+    '42501',
+    'insufficient_privilege',
+    'a signed-in user who is not the owner cannot ask for unknown orders'
+  );
+
+select
+  throws_ok (
+    $$select app.pos_sync_disappeared_orders(1)$$,
+    '42501',
+    'insufficient_privilege',
+    'a signed-in user who is not the owner cannot list disappeared orders'
+  );
+
+select
+  throws_ok (
+    $$select app.apply_pos_sync_scope(1, '{}'::text[], '{}'::text[])$$,
+    '42501',
+    'insufficient_privilege',
+    'a signed-in user who is not the owner cannot apply a scope'
+  );
+
+select
+  throws_ok (
+    $$select app.finish_pos_sync_period(1, 'ok', '{}'::jsonb, null)$$,
+    '42501',
+    'insufficient_privilege',
+    'a signed-in user who is not the owner cannot finish a run'
   );
 
 reset role;
