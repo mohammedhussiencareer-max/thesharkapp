@@ -100,6 +100,53 @@ export function prepareRestore({ metadata, psql = runPsql }) {
   return plan;
 }
 
+// The first migration that an archive must hold: it adds the settlement
+// identity, the checkpoints and the audit function. An archive from before it
+// has none of these, and the restore audit would have nothing to run.
+export const CHECKPOINT_MIGRATION = 'replay_checkpoint';
+
+export function assertArchiveCurrent(manifest) {
+  const entries = manifest?.metadata?.migrationEntries;
+  const names = Array.isArray(entries)
+    ? entries.map((entry) => entry?.name)
+    : [];
+  if (!names.includes(CHECKPOINT_MIGRATION)) {
+    throw new BackupError(
+      'ARCHIVE_TOO_OLD',
+      'this archive was taken before migration 20261108090000_replay_checkpoint, so it has no settlement or checkpoint tables and cannot be audited; it cannot be restored with this release. Take a new backup, or restore it with the release that wrote it',
+    );
+  }
+}
+
+// Runs the accounting audit on the restored database. The manifest compare
+// proves the restore copied the backup; it cannot prove the backup was sound.
+// A pair total or a cap total that was wrong when the backup was taken matches
+// its own manifest, and only this audit finds it. The message names the checks
+// and their counts, never a row.
+export function checkRestoredAccounting(psql = runPsql) {
+  const lines = rows(
+    psql({
+      sql: 'select check_name || chr(124) || count(*) from app.audit_accounting_state() group by check_name order by check_name;',
+      code: 'RESTORE_AUDIT_QUERY_FAILED',
+    }),
+  );
+  if (lines.length === 0) {
+    return;
+  }
+  const counts = lines.map((line) => {
+    const [name, count] = line.split('|');
+    return { name, count: Number(count) };
+  });
+  const total = counts.reduce((sum, entry) => sum + entry.count, 0);
+  throw new BackupError(
+    'RESTORE_AUDIT_FAILED',
+    `the restored accounting state fails its audit (${total} problem(s) in ${counts.length} check(s): ${counts
+      .map((entry) => `${entry.name}=${entry.count}`)
+      .join(
+        ', ',
+      )}); the backup already held wrong accounting data, so do not use this restore`,
+  );
+}
 export function majorArgs(args) {
   const [serverNum, ...tools] = args;
   const clientVersions = {};
@@ -116,7 +163,7 @@ export function majorArgs(args) {
 const USAGE =
   'usage: guard.mjs pinned-major | db-port | project-id | dump-target | restore-target | ' +
   'assert-major <server_version_num> [tool=version text]... | server-version | ' +
-  'role-check | target-empty | restore-prep <manifest.json>';
+  'role-check | target-empty | restore-prep <manifest.json> | archive-current <manifest.json> | restore-audit';
 
 if (isMain(import.meta.url)) {
   runCli(() => {
@@ -144,6 +191,16 @@ if (isMain(import.meta.url)) {
         return '';
       case 'target-empty':
         checkTargetEmpty();
+        return '';
+      case 'archive-current': {
+        if (!rest[0]) {
+          throw new BackupError('USAGE', USAGE);
+        }
+        assertArchiveCurrent(JSON.parse(readFileSync(rest[0], 'utf8')));
+        return '';
+      }
+      case 'restore-audit':
+        checkRestoredAccounting();
         return '';
       case 'restore-prep': {
         if (!rest[0]) {

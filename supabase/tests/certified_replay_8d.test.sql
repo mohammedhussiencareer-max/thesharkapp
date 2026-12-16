@@ -1,7 +1,7 @@
 begin;
 
 select
-  plan (70);
+  plan (72);
 
 -- ============================================================================
 -- Round 8d: Certified Replay Fixtures
@@ -6067,6 +6067,8 @@ declare
   v_total_ops integer := 0;
   v_mark bigint;
   v_cls jsonb;
+  v_audit_problems jsonb;
+  v_audit_seeds integer := 0;
 begin
   -- Drain any open rederive spans / pending work from earlier test groups
   -- before starting the isolated 40-seed differential loop.
@@ -6301,9 +6303,18 @@ begin
         raise exception 'DIFF FAIL seed=% op=% kind=% diff=%', v_seed, v_op, v_kind, v_diff_keys;
       end if;
     end loop;
+
+    select coalesce(jsonb_agg(to_jsonb(r)), '[]'::jsonb)
+    into v_audit_problems
+    from app.audit_accounting_state () r;
+    if v_audit_problems <> '[]'::jsonb then
+      raise exception 'F3 AUDIT FAIL after 7e seed=%: %', v_seed, v_audit_problems::text;
+    end if;
+    v_audit_seeds := v_audit_seeds + 1;
   end loop;
 
   insert into t_fix1_g11 values ('7e_diff', jsonb_build_object('seeds', 40, 'total_ops', v_total_ops));
+  insert into t_fix1_g11 values ('7e_audit', jsonb_build_object('audited_seeds', v_audit_seeds, 'problems', 0));
 end;
 $g11_7e$;
 
@@ -6350,6 +6361,8 @@ declare
   v_mark bigint;
   v_op integer;
   v_steps integer := 0;
+  v_audit_problems jsonb;
+  v_audit_seeds integer := 0;
 begin
   for v_seed in 41..44 loop
     v_f := ('8d000000-0000-4000-8000-00007e' || lpad(v_seed::text, 4, '0') || '01')::uuid;
@@ -6448,9 +6461,18 @@ begin
     perform pg_temp.gen_finish (v_seed, v_op, 'full_return', v_mark, v_f, v_r);
 
     v_steps := v_steps + v_op;
+
+    select coalesce(jsonb_agg(to_jsonb(r)), '[]'::jsonb)
+    into v_audit_problems
+    from app.audit_accounting_state () r;
+    if v_audit_problems <> '[]'::jsonb then
+      raise exception 'F3 AUDIT FAIL after 7e2 seed=%: %', v_seed, v_audit_problems::text;
+    end if;
+    v_audit_seeds := v_audit_seeds + 1;
   end loop;
 
   insert into t_fix1_g11 values ('7e2_scripted', jsonb_build_object('seeds', 4, 'steps', v_steps));
+  insert into t_fix1_g11 values ('7e2_audit', jsonb_build_object('audited_seeds', v_audit_seeds, 'problems', 0));
 end;
 $g11_7e2$;
 
@@ -6909,6 +6931,34 @@ select
     ),
     '{"seeds":40,"total_ops":480}'::jsonb,
     '[Fix1-7e-diff] 40-seed x 12-op differential test matches full vs resumed after every operation'
+  );
+
+select
+  is (
+    (
+      select
+        val
+      from
+        t_fix1_g11
+      where
+        k = '7e_audit'
+    ),
+    '{"audited_seeds":40,"problems":0}'::jsonb,
+    '[F3-7e-audit] app.audit_accounting_state() returns 0 problems at the end of all 40 seeded differential sequences'
+  );
+
+select
+  is (
+    (
+      select
+        val
+      from
+        t_fix1_g11
+      where
+        k = '7e2_audit'
+    ),
+    '{"audited_seeds":4,"problems":0}'::jsonb,
+    '[F3-7e2-audit] app.audit_accounting_state() returns 0 problems at the end of all 4 scripted differential sequences'
   );
 
 select

@@ -339,6 +339,32 @@ restore_archive() {
   "$here/restore.sh" "$@" 2>&3 >/dev/null
 }
 
+# expect_audit_refusal <label> <sql that corrupts one accounting total>
+# Needs the populated seed in the archive in $archive and an empty target after
+# a drop of schemas app and ledger_scratch.
+expect_audit_refusal() {
+  local label=$1 corrupt_sql=$2 pkg="$work_dir/audit-pkg"
+  sql 'drop schema app, ledger_scratch cascade'
+  assert_target_empty
+  restore_archive "$archive" preserve
+  sql "set session_replication_role = replica; $corrupt_sql"
+  rm -rf "$pkg"
+  mkdir -p "$pkg"
+  pg_dump --format=custom --no-owner --no-tablespaces --no-publications --no-subscriptions \
+    --schema=app --schema=ledger_scratch --exclude-table-data='ledger_scratch.*' \
+    --file="$pkg/db.dump" ||
+    fail ROUNDTRIP_SETUP "pg_dump of the corrupted data failed"
+  node_cli node "$here/manifest.mjs" build "$pkg/manifest.json" --skip-drift >/dev/null
+  (cd "$pkg" && sha256sum db.dump manifest.json >SHA256SUMS &&
+    tar -czf "$work_dir/audit-refusal.tar.gz" db.dump manifest.json SHA256SUMS)
+  sql 'drop schema app, ledger_scratch cascade'
+  assert_target_empty
+  expect_fail "the audit refuses $label although the manifest matches" "[RESTORE_AUDIT_FAILED]" \
+    "$here/restore.sh" "$work_dir/audit-refusal.tar.gz" preserve
+  sql 'drop schema app, ledger_scratch cascade'
+  assert_target_empty
+}
+
 run_restore_archive() {
   local archive=$1
   make_empty_project "$work_dir/stack-b"
@@ -676,6 +702,25 @@ run_full() {
   expect_fail "wrong major on restore" "[MAJOR_MISMATCH]" \
     env BACKUP_CONFIG_TOML="$work_dir/config-wrong-major.toml" "$here/restore.sh" "$archive" preserve
   assert_target_empty
+  # An archive from before the checkpoint migration: the same archive with the
+  # migration entry removed, and its checksums made again so only the age fails.
+  mkdir -p "$neg_dir/old-archive"
+  tar -xzf "$archive" -C "$neg_dir/old-archive" --no-same-owner
+  node -e '
+    const fs = require("node:fs");
+    const file = process.argv[1];
+    const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+    const before = manifest.metadata.migrationEntries.length;
+    manifest.metadata.migrationEntries = manifest.metadata.migrationEntries.filter((e) => e.name !== "replay_checkpoint");
+    if (manifest.metadata.migrationEntries.length !== before - 1) process.exit(1);
+    fs.writeFileSync(file, JSON.stringify(manifest));
+  ' "$neg_dir/old-archive/manifest.json" ||
+    fail ROUNDTRIP_SETUP "the manifest holds no replay_checkpoint migration entry"
+  (cd "$neg_dir/old-archive" && sha256sum db.dump manifest.json >SHA256SUMS &&
+    tar -czf "$neg_dir/old-archive.tar.gz" db.dump manifest.json SHA256SUMS)
+  expect_fail "an archive from before the checkpoint migration" "[ARCHIVE_TOO_OLD]" \
+    "$here/restore.sh" "$neg_dir/old-archive.tar.gz" preserve
+  assert_target_empty
 
   expect_fail "owner missing in the target (preserve)" "[OWNER_MISSING]" \
     "$here/restore.sh" "$archive" preserve
@@ -715,6 +760,17 @@ run_full() {
   node_cli node "$here/compare.mjs" --strict-sequences \
     "$archives/concurrent-x/manifest.json" "$work_dir/restored-concurrent.json" >/dev/null
   info "the restored manifest equals the manifest of the dump taken during writes"
+  # The manifest compare proves the restore copied the backup. It cannot prove
+  # the backup was sound: wrong accounting data gives a manifest that matches
+  # its own restore. Each case below restores the good archive, corrupts one
+  # total (foreign keys and triggers off for the corruption only), takes a new
+  # dump and manifest of the corrupted data, and restores that: the manifest
+  # matches, so only the audit stops it.
+  step "stack B: a backup of wrong accounting data matches its manifest and the audit refuses it"
+  expect_audit_refusal "a settlement pair total that is wrong" \
+    "update app.deficit_settlement_effects set posted_b = posted_b + 1 where id = (select min(id) from app.deficit_settlement_effects)"
+  expect_audit_refusal "a dependent cap total that is wrong" \
+    "update app.dependent_operation_class_amounts set posted_cap_amount = posted_cap_amount + 1 where ctid = (select ctid from app.dependent_operation_class_amounts limit 1)"
 
   info "round trip ok"
 }

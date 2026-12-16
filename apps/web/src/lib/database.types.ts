@@ -2979,6 +2979,11 @@ isOneToOne: true
 "assert_recompute_range":
 { Args: { "p_allow_negative": boolean,"p_scale": number,"p_value": number }; Returns: number
                            },
+"audit_accounting_state":
+{ Args: Record<PropertyKey, never>; Returns: {
+              "check_name": string,"expected": string,"found": string,"subject": string
+            }[]
+                           },
 "backdated_batch_is_closed":
 { Args: { "p_pending": Json }; Returns: boolean
                            },

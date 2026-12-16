@@ -54,6 +54,83 @@ export const SETTLEMENT_SCRATCH_TABLES = [
   'ledger_scratch.recompute_dep_class_target',
 ];
 
+// The other durable tables of migration 20261108090000_replay_checkpoint.sql:
+// checkpoints, the accounting queue, the closed-period sources, the activation
+// history, the accrual versions and the window watermark. Dumped with data by
+// pg_dump (--schema=app). The watermark is one row whose value must come back
+// from a restore unchanged: the restore must not run the migration again.
+// None of these tables carry auth.users FKs or owner audit columns.
+export const CHECKPOINT_DURABLE_TABLES = [
+  'app.accounting_accrual_versions',
+  'app.accounting_attempt_progress',
+  'app.accounting_queue_stats',
+  'app.accounting_window_watermark',
+  'app.accounting_work_queue',
+  'app.activation_history_bound',
+  'app.activation_history_input',
+  'app.activation_history_loaded',
+  'app.activation_history_posted',
+  'app.closed_period_sources',
+  'app.closed_span_orders',
+  'app.recognized_contribution',
+  'app.replay_checkpoint_anchors',
+  'app.replay_checkpoint_deficits',
+  'app.replay_checkpoint_invalidations',
+  'app.replay_checkpoints',
+  'app.replay_read_probe',
+];
+
+// The other scratch tables of the same migration (structure only).
+export const CHECKPOINT_SCRATCH_TABLES = [
+  'ledger_scratch.recompute_cover_pair',
+  'ledger_scratch.replay_restore_plan',
+  'ledger_scratch.replay_resume',
+];
+
+const CREATE_TABLE =
+  /^\s*create\s+(?:unlogged\s+)?table\s+(?:if\s+not\s+exists\s+)?((?:app|ledger_scratch)\.[a-z_0-9]+)/gim;
+
+// Every table in schema app or ledger_scratch that the SQL text creates.
+export function tablesCreatedBy(sql) {
+  return [
+    ...new Set([...String(sql).matchAll(CREATE_TABLE)].map((m) => m[1])),
+  ].sort();
+}
+
+// Problems between the tables a migration creates and the backup registry:
+// a table of the migration that is on no list, or on the wrong one (durable
+// tables live in app and are dumped with data, scratch tables live in
+// ledger_scratch and are dumped as structure), and a listed table that the
+// migration does not create. An empty array means the registry is complete.
+export function registryProblems(created, { durable, scratch }) {
+  const problems = [];
+  const createdSet = new Set(created);
+  const durableSet = new Set(durable);
+  const scratchSet = new Set(scratch);
+  for (const table of created) {
+    const inDurable = durableSet.has(table);
+    const inScratch = scratchSet.has(table);
+    if (!inDurable && !inScratch) {
+      problems.push(`${table} is created by the migration and is on no list`);
+    } else if (inDurable && inScratch) {
+      problems.push(`${table} is on both lists`);
+    } else if (inDurable && !table.startsWith(`${DUMP_SCHEMA}.`)) {
+      problems.push(
+        `${table} is on the durable list but is not in ${DUMP_SCHEMA}`,
+      );
+    } else if (inScratch && !table.startsWith(`${STRUCTURE_ONLY_SCHEMA}.`)) {
+      problems.push(
+        `${table} is on the scratch list but is not in ${STRUCTURE_ONLY_SCHEMA}`,
+      );
+    }
+  }
+  for (const table of [...durableSet, ...scratchSet]) {
+    if (!createdSet.has(table)) {
+      problems.push(`${table} is listed but the migration does not create it`);
+    }
+  }
+  return problems;
+}
 // Owner foreign keys to auth.users. Add a column here when a new table
 // references auth.users; never remove one while old archives may exist.
 export const OWNER_FK_COLUMNS = [

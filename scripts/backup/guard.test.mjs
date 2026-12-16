@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { READER_EXECUTE_ALLOWLIST } from './config.mjs';
 import {
+  assertArchiveCurrent,
+  checkRestoredAccounting,
   checkRole,
   checkTargetEmpty,
   majorArgs,
@@ -154,4 +156,59 @@ test('client version arguments split on the first equals sign', () => {
     },
   );
   assert.throws(() => majorArgs(['170004', 'nonsense']), { code: 'USAGE' });
+});
+
+test('an archive from before the checkpoint migration is refused with a clear message', () => {
+  const current = {
+    metadata: {
+      migrationEntries: [
+        { version: '1', name: 'order_dispositions', hash: 'a'.repeat(32) },
+        { version: '2', name: 'replay_checkpoint', hash: 'b'.repeat(32) },
+      ],
+    },
+  };
+  assert.doesNotThrow(() => assertArchiveCurrent(current));
+  for (const old of [
+    {
+      metadata: {
+        migrationEntries: [
+          { version: '1', name: 'closed_period_kind', hash: 'a'.repeat(32) },
+        ],
+      },
+    },
+    { metadata: { migrationEntries: [] } },
+    { metadata: { migrations: ['20261108090000'] } },
+    { metadata: {} },
+    {},
+  ]) {
+    assert.throws(() => assertArchiveCurrent(old), {
+      code: 'ARCHIVE_TOO_OLD',
+      message:
+        /taken before migration 20261108090000_replay_checkpoint.*take a new backup/i,
+    });
+  }
+});
+
+test('the restore audit passes on no row and fails with the checks and their counts, never a row', () => {
+  const calls = [];
+  assert.doesNotThrow(() =>
+    checkRestoredAccounting((call) => {
+      calls.push(call);
+      return '\n';
+    }),
+  );
+  assert.match(calls[0].sql, /app\.audit_accounting_state\(\)/);
+  assert.match(calls[0].sql, /group by check_name/);
+  assert.doesNotMatch(calls[0].sql, /\bsubject\b|\bexpected\b|\bfound\b/);
+  assert.throws(
+    () =>
+      checkRestoredAccounting(
+        () => 'dependent_heads_vs_classes|2\nsettlement_pairs_vs_events|1\n',
+      ),
+    {
+      code: 'RESTORE_AUDIT_FAILED',
+      message:
+        /3 problem\(s\) in 2 check\(s\): dependent_heads_vs_classes=2, settlement_pairs_vs_events=1/,
+    },
+  );
 });
