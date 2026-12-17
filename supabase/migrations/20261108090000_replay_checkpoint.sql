@@ -31,6 +31,9 @@ lock table app.pos_shifts in share mode;
 -- migration (80 tables: 72 in app, 8 in ledger_scratch). Every one of them is
 -- on exactly one list. A table on no list stops the install with the name of
 -- the table, so a new table can never slip through unclassified.
+-- OPTIONAL: three tables of the later migration 20261216090000_pos_sync_period
+-- are accepted when a project already holds them and are never required. They
+-- hold no accounting state, so they are not row-checked.
 --
 -- REFUSED: ledger, documents, requests and everything derived from them. One
 -- row means old accounting state, and the install stops with the table name.
@@ -139,6 +142,16 @@ declare
     'ledger_scratch.recompute_row',
     'ledger_scratch.recompute_seq'
   ];
+  -- Tables of the later migration 20261216090000_pos_sync_period.sql. A project
+  -- that applied it first holds them already; one that did not has none. They
+  -- are accepted when they exist and never required. They hold the metadata of
+  -- the POS period sync (a pinned test clock, complete runs, settled shifts)
+  -- and no accounting state.
+  v_optional_allowed text[] := array[
+    'app.pos_sync_clock',
+    'app.pos_sync_complete_runs',
+    'app.pos_sync_settled_shifts'
+  ];
   v_name text;
   v_found text;
   v_rows boolean;
@@ -154,7 +167,9 @@ begin
     nsp.nspname in ('app', 'ledger_scratch')
     and cls.relkind in ('r', 'p')
     and not (
-      nsp.nspname || '.' || cls.relname = any (v_refused || v_conditional || v_allowed)
+      nsp.nspname || '.' || cls.relname = any (
+        v_refused || v_conditional || v_allowed || v_optional_allowed
+      )
     );
 
   if v_found is not null then
@@ -187,7 +202,7 @@ begin
   end loop;
 
   -- The stock balance may hold rows only while every quantity and value is
-  -- zero and no deficit is recorded.
+  -- zero, no deficit is recorded, and no posting has ever set a cost or a time.
   if exists (
     select
       1
@@ -197,6 +212,8 @@ begin
       balance.on_hand_qty <> 0
       or balance.on_hand_value <> 0
       or balance.has_uncovered_deficit
+      or balance.avg_cost <> 0
+      or balance.last_occurred_at is not null
   ) then
     raise exception 'install guard: table app.item_balances holds a nonzero balance; this migration installs only on an empty ledger'
       using errcode = '55000';
@@ -221,7 +238,9 @@ begin
   end if;
 
   -- A work event is recorded by a trigger when a POS sync mirrors an order.
-  -- Only an event that no worker has claimed or processed is allowed.
+  -- Only an event that no worker has claimed or processed is allowed, and only
+  -- the cause that the trigger writes (pos_input): any other cause comes from
+  -- an owner decision or a rederive span, which need an activated ledger.
   if exists (
     select
       1
@@ -231,8 +250,9 @@ begin
       evt.processed_at is not null
       or evt.work_generation is not null
       or evt.span_id is not null
+      or evt.cause <> 'pos_input'
   ) then
-    raise exception 'install guard: table app.accounting_work_events holds an event that a worker has claimed; this migration installs only on an empty ledger'
+    raise exception 'install guard: table app.accounting_work_events holds an event that a worker has claimed or that is not a POS input; this migration installs only on an empty ledger'
       using errcode = '55000';
   end if;
 end;
@@ -9760,7 +9780,9 @@ begin
       v_bucket,
       v_type,
       app.closed_containing_shift (v_change),
-      v_type,
+      -- A manual waste row is not the waste document of the same name: the
+      -- audit and the waste writers read source_kind 'waste' as a document.
+      case when v_type = 'waste' then 'manual_waste' else v_type end,
       coalesce(v_elem ->> 'source_id', p_batch_id::text),
       null,
       null,
@@ -34231,27 +34253,38 @@ begin
     select
       sm.item_id,
       coalesce(sum(sm.quantity), 0::numeric(20, 6)) as sum_qty,
-      coalesce(sum(sm.total_cost), 0::numeric(14, 2)) as sum_val
+      coalesce(sum(sm.total_cost), 0::numeric(14, 2)) as sum_val,
+      max(sm.occurred_at) filter (where sm.movement_type <> 'cost_adjustment'::app.movement_type) as max_at
     from app.stock_movements sm
     group by sm.item_id
   )
+  -- last_occurred_at is where the next posting must start: every writer sets it
+  -- to the posted time (apply_outflow_movement, apply_inflow_movement), to the
+  -- greatest of itself and the latest movement (replay_execute) or to a count
+  -- time plus one microsecond (record_count). It is never behind the latest
+  -- movement that is not a cost adjustment, and a count may put it ahead.
   select
     'balance_vs_movements'::text,
     coalesce(ib.item_id, s.item_id)::text,
     pg_catalog.format(
-      'qty=%s, value=%s',
+      'qty=%s, value=%s, last_occurred_at>=%s',
       coalesce(s.sum_qty, 0::numeric(20, 6)),
-      coalesce(s.sum_val, 0::numeric(14, 2))
+      coalesce(s.sum_val, 0::numeric(14, 2)),
+      coalesce(s.max_at::text, 'none')
     ),
     case
       when ib.item_id is null then 'missing_balance_row'
-      else pg_catalog.format('qty=%s, value=%s', ib.on_hand_qty, ib.on_hand_value)
+      else pg_catalog.format(
+        'qty=%s, value=%s, last_occurred_at=%s',
+        ib.on_hand_qty, ib.on_hand_value, coalesce(ib.last_occurred_at::text, 'null')
+      )
     end
   from app.item_balances ib
   full join sums s on s.item_id = ib.item_id
   where ib.item_id is null
      or ib.on_hand_qty <> coalesce(s.sum_qty, 0::numeric(20, 6))
-     or ib.on_hand_value <> coalesce(s.sum_val, 0::numeric(14, 2));
+     or ib.on_hand_value <> coalesce(s.sum_val, 0::numeric(14, 2))
+     or (s.max_at is not null and (ib.last_occurred_at is null or ib.last_occurred_at < s.max_at));
 
   -- 2a. Settlement pairs against their events, event totals against deltas,
   --     event deltas against postings/splits, and cumulative deltas against effects.
@@ -34301,6 +34334,20 @@ begin
   left join latest_event le on le.settlement_id = p.id
   where p.event_no <> coalesce(es.max_event_no, 0)
      or p.event_no <> coalesce(es.event_count, 0)
+     or (
+       -- A pair that no event has touched is the inactive row that a writer inserts
+       -- first, and holds nothing.
+       p.event_no = 0
+       and (
+         p.settlement_kind <> 'inactive'
+         or p.settled_qty <> 0
+         or p.provisional_value <> 0
+         or p.inflow_value <> 0
+         or p.required_bucket is not null
+         or p.required_waste_reason is not null
+         or p.required_report_class is not null
+       )
+     )
      or (
        p.event_no > 0
        and row (
@@ -34695,6 +34742,13 @@ begin
     union all
 
     -- Non-dependent, non-settlement closed_period movements owned by order/waste
+    -- that recognize the source. Every such writer moves quantity of the source's
+    -- own item: post_closed_historical_order (-q), the Phase 3 addition of
+    -- apply_dependent_source_change (-q) and its unwind in unwind_source_effects
+    -- (+q). The value-only legs with quantity 0 and no economic kind that
+    -- propagate_replayed_sort_share writes (the sort_transfer pair and the child
+    -- consumption legs) pass the share of a replayed return on to other items and
+    -- recognize nothing at the source, so they are not part of the expectation.
     select
       src.source_kind,
       src.source_id,
@@ -34708,6 +34762,7 @@ begin
     where sm.movement_type = 'closed_period'::app.movement_type
       and sm.settlement_event_id is null
       and sm.dependent_operation_id is null
+      and sm.quantity <> 0
       and src.source_kind in ('order', 'waste')
   ),
   expected_rec as (
@@ -35081,6 +35136,134 @@ begin
    and c.bucket = t.bucket
   where coalesce(c.amount, 0::numeric(14, 2)) <> coalesce(t.class_amount, 0::numeric(14, 2));
 
+  -- 7b. recognized_contribution.quantity against the net quantity that the source
+  --     moved, per source and item. The next closed-period change of a source reads
+  --     this quantity to size a return or an addition. The buckets of one item move
+  --     quantity between them on a reclassification, so the sum over the buckets is
+  --     the invariant, and no bucket is ever negative.
+  return query
+  with ord_links as (
+    select distinct on (l.movement_id)
+      l.movement_id,
+      l.order_id
+    from app.order_cost_movement_links l
+    order by l.movement_id, l.order_id
+  ),
+  piece_src as (
+    select
+      pk.movement_id,
+      case
+        when pk.source_kind in ('order', 'waste') then pk.source_kind
+        else 'order'
+      end as source_kind,
+      case
+        when pk.source_kind in ('order', 'waste') then pk.source_id
+        else ol.order_id
+      end as source_id
+    from app.accounting_piece_keys pk
+    left join ord_links ol
+      on pk.source_kind not in ('order', 'waste')
+     and pk.movement_id is not null
+     and ol.movement_id = pk.movement_id
+    where pk.source_kind in ('order', 'waste')
+       or ol.order_id is not null
+  ),
+  qty_postings as (
+    -- Ordinary base outflows of the source
+    select
+      ps.source_kind,
+      ps.source_id,
+      sm.item_id,
+      -sm.quantity as quantity
+    from app.stock_movements sm
+    join piece_src ps on ps.movement_id = sm.id
+    where sm.movement_type in ('sale'::app.movement_type, 'waste'::app.movement_type)
+      and sm.reverses_movement_id is null
+      and sm.dependent_operation_id is null
+
+    union all
+
+    -- Reversals of those outflows (check 5 ties their splits to the reversal)
+    select
+      ps.source_kind,
+      ps.source_id,
+      rev.item_id,
+      -rev.quantity
+    from app.stock_movements rev
+    join piece_src ps on ps.movement_id = rev.reverses_movement_id
+    where rev.reverses_movement_id is not null
+
+    union all
+
+    -- The receipt of a closed-period return gives the returned quantity back
+    select
+      h.source_kind,
+      h.source_id,
+      sm.item_id,
+      -sm.quantity
+    from app.stock_movements sm
+    join app.dependent_operation_heads h on h.id = sm.dependent_operation_id
+    where sm.dependent_role = 'effective_receipt'
+      and h.source_kind in ('order', 'waste')
+
+    union all
+
+    -- Closed-period outflows of the source (see check 4: quantity <> 0)
+    select
+      src.source_kind,
+      src.source_id,
+      sm.item_id,
+      -sm.quantity
+    from app.stock_movements sm
+    join app.closed_period_sources src on src.movement_id = sm.id
+    where sm.movement_type = 'closed_period'::app.movement_type
+      and sm.settlement_event_id is null
+      and sm.dependent_operation_id is null
+      and sm.quantity <> 0
+      and src.source_kind in ('order', 'waste')
+  ),
+  expected_qty as (
+    select
+      p.source_kind,
+      p.source_id,
+      p.item_id,
+      coalesce(sum(p.quantity), 0::numeric(20, 6)) as quantity
+    from qty_postings p
+    group by p.source_kind, p.source_id, p.item_id
+  ),
+  stored_qty as (
+    select
+      rc.source_kind,
+      rc.source_id,
+      rc.item_id,
+      coalesce(sum(rc.quantity), 0::numeric(20, 6)) as quantity,
+      coalesce(min(rc.quantity), 0::numeric(20, 6)) as min_bucket_quantity
+    from app.recognized_contribution rc
+    where rc.source_kind in ('order', 'waste')
+    group by rc.source_kind, rc.source_id, rc.item_id
+  )
+  select
+    'movement_and_source_heads_vs_postings'::text,
+    pg_catalog.format(
+      'source_head_qty:%s:%s:%s',
+      coalesce(c.source_kind, e.source_kind),
+      coalesce(c.source_id, e.source_id),
+      coalesce(c.item_id, e.item_id)
+    ),
+    pg_catalog.format('quantity=%s, no negative bucket', coalesce(e.quantity, 0::numeric(20, 6))),
+    pg_catalog.format(
+      'quantity=%s, lowest bucket=%s',
+      coalesce(c.quantity, 0::numeric(20, 6)),
+      coalesce(c.min_bucket_quantity, 0::numeric(20, 6))
+    )
+  from stored_qty c
+  full join expected_qty e
+    on c.source_kind = e.source_kind
+   and c.source_id = e.source_id
+   and c.item_id = e.item_id
+  where coalesce(c.quantity, 0::numeric(20, 6)) <> coalesce(e.quantity, 0::numeric(20, 6))
+     or coalesce(c.min_bucket_quantity, 0::numeric(20, 6)) < 0;
+
   -- 8. Pieces coverage and zero legacy rows (F2).
   return query
   select
@@ -35201,7 +35384,10 @@ begin
       cp.has_uncovered_deficit as stored_has_def,
       exists (
         select 1 from app.replay_checkpoint_deficits d
-        where d.checkpoint_id = cp.id and d.qty_uncovered > 0
+        where d.checkpoint_id = cp.id
+          -- The same predicate as the digest above and as the writers
+          -- (a deficit is open while it holds quantity or value).
+          and (d.qty_uncovered > 0 or d.value_uncovered <> 0)
       ) as live_has_def,
       (
         select min(sm.id)

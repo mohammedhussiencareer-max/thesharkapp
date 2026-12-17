@@ -206,7 +206,7 @@ values
   (
     'app.item_balances',
     'pre_conditional',
-    'allowed only if every on_hand_qty = 0, on_hand_value = 0 and has_uncovered_deficit is false'
+    'allowed only if every on_hand_qty = 0, on_hand_value = 0, avg_cost = 0, has_uncovered_deficit is false and last_occurred_at is null'
   ),
   (
     'app.accounting_rederive_spans',
@@ -216,7 +216,7 @@ values
   (
     'app.accounting_work_events',
     'pre_conditional',
-    'trigger-recorded POS ingest events allowed only while no worker has claimed them (processed_at, work_generation and span_id null)'
+    'trigger-recorded POS ingest events allowed only while no worker has claimed them (processed_at, work_generation and span_id null, cause pos_input)'
   ),
   -- Pre-20261108090000 ALLOWED with reason (34 app + 8 ledger_scratch = 42 tables)
   (
@@ -645,7 +645,9 @@ values
     'created_in_20261108090000',
     'checkpoint migration scratch table'
   ),
-  -- Created after 20261108090000 (3 tables in 20261216090000_pos_sync_period.sql)
+  -- Created after 20261108090000 (3 tables in 20261216090000_pos_sync_period.sql).
+  -- The install guard accepts them when they exist (v_optional_allowed) and
+  -- never requires them; install_guard_8f.sh checks that the list is these three.
   (
     'app.pos_sync_clock',
     'created_after_20261108090000',

@@ -403,11 +403,11 @@ select
       ),
       jsonb_build_object(
         'id', 'order-seed-2', 'order_number', 1002, 'shift_id', 'shift-seed-1', 'status', 'complete',
-        'order_type', 'hall', 'payment_type', 'cash', 'ordered_at', '2026-11-10T15:00:00Z',
+        'order_type', 'takeaway', 'payment_type', 'cash', 'ordered_at', '2026-11-10T15:00:00Z',
         'subtotal', 90, 'discount', 0, 'tax', 0, 'service_tax', 0, 'delivery_fee', 0, 'total', 90,
         'financial_revision', 1, 'last_financial_operation_key', 'op-seed-2',
         'pos_update_time', '2026-11-10T15:00:00Z', 'content_hash', repeat('cd', 32),
-        'lines', jsonb_build_array(jsonb_build_object('line_id', 'line-seed-2', 'item_id', 'pos-seed-1', 'item_name', 'Seed item', 'size_name', null, 'quantity', 1, 'unit_price', 90, 'line_total', 90, 'options', '[]'::jsonb))
+        'lines', jsonb_build_array(jsonb_build_object('line_id', 'line-seed-2', 'item_id', 'pos-seed-1', 'item_name', 'Seed item', 'size_name', 'Large', 'quantity', 1, 'weighted_qty', 1.5, 'weighted_unit', 'kg', 'unit_price', 90, 'price_per_kg', 60, 'line_total', 90, 'options', '[]'::jsonb))
       ),
       jsonb_build_object(
         'id', 'order-seed-3', 'order_number', 1003, 'shift_id', 'shift-seed-2', 'status', 'canceled',
@@ -542,6 +542,19 @@ select
     )
   );
 
+-- A waste record that the owner voids later, after its period has closed.
+select
+  app.record_waste (
+    'b4c00000-0000-4000-8000-000000000414',
+    jsonb_build_object(
+      'occurred_at', '2026-11-12T12:00:00Z',
+      'reason_code', 'spoilage',
+      'lines', jsonb_build_array(
+        jsonb_build_object('item_id', 'b4c00000-0000-4000-8000-000000000001', 'quantity', '0.5', 'unit', 'kg')
+      )
+    )
+  );
+
 -- A movement posted after its period closed: the clock moves more than 35
 -- days past the day it belongs to, so it posts as a closed-period effect.
 select pg_temp.pin_time ('2026-12-25 12:00:00+00');
@@ -556,6 +569,49 @@ select
         jsonb_build_object('item_id', 'b4c00000-0000-4000-8000-000000000007', 'quantity', '4', 'unit', 'kg', 'amount_paid', '160.00', 'expected_base_unit', 'kg', 'expected_factor', '1')
       )
     )
+  );
+
+-- A closed-period return: the void takes back a waste record whose period has
+-- closed. It writes a dependent return head, its class amounts and the
+-- closed-period rows (the real writer, with its cap total).
+select
+  app.record_waste (
+    'b4c00000-0000-4000-8000-000000000415',
+    jsonb_build_object(
+      'predecessor_id', (select id::text from app.waste_documents where request_id = 'b4c00000-0000-4000-8000-000000000414'),
+      'lines', '[]'::jsonb
+    )
+  );
+
+-- Worker bookkeeping the restore must keep: one caught failed attempt, and an
+-- order parked after five failed attempts. The rows are written the way the
+-- failure recorder writes them, for the order's current generation.
+insert into
+  app.accounting_work_attempts (order_id, work_generation, attempt_id, kind, sqlstate, reason)
+select
+  ws.order_id, ws.work_generation, 'b4c00000-0000-4000-8000-000000000403', 'caught', 'XX000', 'error'
+from
+  app.accounting_work_state ws
+where
+  ws.order_id = 'order-seed-2'
+  and ws.work_generation >= 1;
+
+update app.accounting_work_state
+set
+  attempts = 5,
+  failed_at = '2026-12-24T00:00:00Z',
+  last_reason = 'error',
+  last_error_code = 'XX000'
+where
+  order_id = 'order-seed-2';
+
+-- An open shift (is_active, no close time), through the same sync as the rest.
+select
+  pg_temp.sync_pos (
+    jsonb_build_array(
+      jsonb_build_object('id', 'shift-seed-3', 'opened_at', '2026-12-25T08:00:00Z', 'closed_at', null, 'is_active', true, 'pos_update_time', '2026-12-25T08:00:00Z', 'transactions', '[]'::jsonb)
+    ),
+    '[]'::jsonb
   );
 
 -- The seed must hold what the restore test depends on, and the audit must
@@ -578,6 +634,14 @@ begin
         ('order_disposition_events', (select count(*) from app.order_disposition_events)),
         ('deficit_settlements', (select count(*) from app.deficit_settlements where settled_qty > 0)),
         ('closed_period movements', (select count(*) from app.stock_movements where movement_type = 'closed_period' and quantity <> 0)),
+        ('dependent_operation_heads', (select count(*) from app.dependent_operation_heads)),
+        ('dependent_operation_heads (return)', (select count(*) from app.dependent_operation_heads where operation_kind = 'return')),
+        ('dependent_operation_class_amounts', (select count(*) from app.dependent_operation_class_amounts)),
+        ('accounting_work_attempts', (select count(*) from app.accounting_work_attempts)),
+        ('parked accounting_work_state', (select count(*) from app.accounting_work_state where attempts = 5 and failed_at is not null)),
+        ('open pos_shifts', (select count(*) from app.pos_shifts where is_active and closed_at is null)),
+        ('takeaway orders', (select count(*) from app.pos_orders where order_type = 'takeaway')),
+        ('sized and weighted lines', (select count(*) from app.pos_order_lines where size_name is not null and weighted_unit is not null)),
         ('replay_checkpoints', (select count(*) from app.replay_checkpoints)),
         ('accounting_window_watermark', (select count(*) from app.accounting_window_watermark)),
         ('accounting_piece_keys', (select count(*) from app.accounting_piece_keys))

@@ -987,6 +987,48 @@ select
     '[F3-check2] corrupt deficit_settlement_events triggers ONLY settlement_pairs_vs_events'
   );
 
+-- Check 1b (round 8h): last_occurred_at behind the latest movement of the item
+select
+  is (
+    pg_temp.corrupt_and_audit (
+      $$
+      update app.item_balances
+      set last_occurred_at = last_occurred_at - interval '400 days'
+      where item_id = 'f3000000-0000-4000-8000-000000000001';
+    $$
+    ),
+    '["balance_vs_movements"]'::jsonb,
+    '[8h-check1b] last_occurred_at behind the latest movement triggers ONLY balance_vs_movements'
+  );
+
+-- Check 2c (round 8h): a pair that no event touched must be the empty inactive row
+select
+  is (
+    pg_temp.corrupt_and_audit (
+      $$
+      set local session_replication_role = replica;
+      alter table app.deficit_settlements drop constraint deficit_settlements_state_chk;
+      insert into app.deficit_settlements (
+        item_id, deficit_piece_id, inflow_piece_id, settlement_kind,
+        settled_qty, provisional_value, inflow_value, event_no
+      )
+      select p.item_id, p.deficit_piece_id, k.id, 'inactive', 0, 1.00, 0, 0
+      from app.deficit_settlements p
+      join app.accounting_piece_keys k
+        on k.item_id = p.item_id and k.id not in (p.deficit_piece_id, p.inflow_piece_id)
+      where not exists (
+        select 1 from app.deficit_settlements q
+        where q.deficit_piece_id = p.deficit_piece_id and q.inflow_piece_id = k.id
+      )
+      order by p.id, k.id
+      limit 1;
+      set local session_replication_role = origin;
+    $$
+    ),
+    '["settlement_pairs_vs_events"]'::jsonb,
+    '[8h-check2c] event_no 0 pair with a value triggers ONLY settlement_pairs_vs_events'
+  );
+
 -- Check 3: settlement_effects_conservation (A = B + C)
 select
   is (
@@ -1169,6 +1211,74 @@ select
     '[F3-check8b] corrupt recognized_contribution triggers ONLY movement_and_source_heads_vs_postings'
   );
 
+-- Check 8c (round 8h): recognized_contribution.quantity of a source. The amount stays right.
+select
+  is (
+    pg_temp.corrupt_and_audit (
+      $$
+      update app.recognized_contribution
+      set quantity = quantity * 2
+      where ctid = (
+        select ctid from app.recognized_contribution
+        where source_kind = 'order' and quantity > 0
+        order by source_kind, source_id, item_id, bucket
+        limit 1
+      );
+    $$
+    ),
+    '["movement_and_source_heads_vs_postings"]'::jsonb,
+    '[8h-check8c] doubled recognized_contribution.quantity of an order triggers ONLY movement_and_source_heads_vs_postings'
+  );
+
+select
+  is (
+    pg_temp.corrupt_and_audit (
+      $$
+      update app.recognized_contribution
+      set quantity = quantity / 2
+      where ctid = (
+        select ctid from app.recognized_contribution
+        where source_kind = 'waste' and quantity > 0
+        order by source_kind, source_id, item_id, bucket
+        limit 1
+      );
+    $$
+    ),
+    '["movement_and_source_heads_vs_postings"]'::jsonb,
+    '[8h-check8c] halved recognized_contribution.quantity of a waste document triggers ONLY movement_and_source_heads_vs_postings'
+  );
+
+-- A negative bucket that keeps the sum: one bucket gives a unit to a second, empty bucket.
+select
+  is (
+    pg_temp.corrupt_and_audit (
+      $$
+      do $inner$
+      declare
+        v_rc app.recognized_contribution;
+      begin
+        select * into strict v_rc
+        from app.recognized_contribution
+        where source_kind = 'order' and quantity > 0
+        order by source_kind, source_id, item_id, bucket
+        limit 1;
+
+        update app.recognized_contribution
+        set quantity = quantity + 1
+        where source_kind = v_rc.source_kind and source_id = v_rc.source_id
+          and item_id = v_rc.item_id and bucket = v_rc.bucket;
+
+        insert into app.recognized_contribution (source_kind, source_id, item_id, bucket, quantity, amount)
+        values (v_rc.source_kind, v_rc.source_id, v_rc.item_id,
+          case when v_rc.bucket = 'count' then 'waste' else 'count' end, -1, 0);
+      end;
+      $inner$;
+    $$
+    ),
+    '["movement_and_source_heads_vs_postings"]'::jsonb,
+    '[8h-check8c] a negative quantity bucket with a right sum triggers ONLY movement_and_source_heads_vs_postings'
+  );
+
 -- Check 9a: pieces_and_legacy_rows (missing piece on quantity movement)
 select
   is (
@@ -1182,7 +1292,8 @@ select
         '2026-12-26 12:00:00+00', 1, 0, 0, false
       );
       update app.item_balances
-      set on_hand_qty = on_hand_qty + 1
+      set on_hand_qty = on_hand_qty + 1,
+        last_occurred_at = greatest(last_occurred_at, '2026-12-26 12:00:00+00')
       where item_id = 'f3000000-0000-4000-8000-000000000003';
       set local session_replication_role = origin;
     $$

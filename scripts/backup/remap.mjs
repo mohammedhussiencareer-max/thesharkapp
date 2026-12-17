@@ -6,7 +6,7 @@ import {
   isMain,
   runCli,
 } from './config.mjs';
-import { runPsql } from './psql.mjs';
+import { runPsql, withoutTimeout } from './psql.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const REF = /^([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)$/;
@@ -125,7 +125,8 @@ export function applyRemap({ metadata, mode, newOwner, psql = runPsql }) {
   const plan = checkOwnerExists({ metadata, mode, newOwner, psql });
   const columns = remapColumnList(metadata);
   const vars = { old: plan.old, new: plan.next };
-  const ask = (sql) => lines(psql({ sql, vars, code: 'REMAP_FAILED' }));
+  const ask = (sql) =>
+    lines(psql({ sql: withoutTimeout(sql), vars, code: 'REMAP_FAILED' }));
 
   for (const column of columns) {
     const verdict = checkOwnerSubset(ask(distinctValuesSql(column)), plan.old);
@@ -141,7 +142,7 @@ export function applyRemap({ metadata, mode, newOwner, psql = runPsql }) {
   }
 
   psql({
-    sql: buildRemapSql(columns),
+    sql: withoutTimeout(buildRemapSql(columns)),
     vars,
     singleTransaction: true,
     code: 'REMAP_FAILED',

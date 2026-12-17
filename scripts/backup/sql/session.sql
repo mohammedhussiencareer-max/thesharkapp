@@ -8,4 +8,5 @@ set local search_path = '';
 set local intervalstyle = 'postgres';
 set local datestyle = 'ISO, MDY';
 set local bytea_output = 'hex';
-set local statement_timeout = '15min';
+-- The manifest hashes every table, which outlasts any fixed limit on a large ledger.
+set local statement_timeout = 0;

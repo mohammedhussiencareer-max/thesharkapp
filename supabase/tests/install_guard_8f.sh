@@ -87,6 +87,8 @@ list_of() {
 refused=$(list_of refused)
 conditional=$(list_of conditional)
 allowed=$(list_of allowed)
+optional=$(list_of optional_allowed)
+later_mig=20261216090000_pos_sync_period.sql
 
 # ---------------------------------------------------------------------------
 # The template: the state exactly before this migration.
@@ -215,6 +217,13 @@ if [ -z "$missing" ]; then ok "every table that exists before the migration is o
 stale=$(comm -23 <(printf '%s\n' "$listed") <(printf '%s\n' "$in_catalog") | tr '\n' ' ')
 if [ -z "$stale" ]; then ok "every listed table exists before the migration"; else not_ok "every listed table exists before the migration" "not in the catalog: $stale"; fi
 
+# The names that the pgTAP file classifies under category $1. The file is
+# formatted by prettier, so an entry spans lines: ( 'schema.table', 'category', ...
+tap_names() {
+  tr '\n' ' ' <"$tap" |
+    grep -o "( *'[a-z_]*\.[a-z_]*', *'$1'" |
+    sed "s/^( *'\([a-z_]*\.[a-z_]*\)'.*/\1/" | sort
+}
 # The pgTAP catalog test (install_guard_8f.test.sql) keeps its own copy of the
 # classification for the tables of the finished database. Its three "pre_"
 # categories must be the lists of the migration.
@@ -222,13 +231,34 @@ tap=$here/install_guard_8f.test.sql
 for pair in "pre_refused:$refused" "pre_conditional:$conditional" "pre_allowed:$allowed"; do
   cat=${pair%%:*}
   mine=$(printf '%s\n' "${pair#*:}" | sed '/^$/d' | sort)
-  theirs=$(sed -n "s/^[ ]*('\\([a-z_]*\\.[a-z_]*\\)', '$cat'.*/\\1/p" "$tap" | sort)
+  theirs=$(tap_names "$cat")
   if [ "$mine" = "$theirs" ]; then
     ok "the pgTAP classification of $cat is the migration list"
   else
     not_ok "the pgTAP classification of $cat is the migration list" "differs: $(comm -3 <(printf '%s\n' "$mine") <(printf '%s\n' "$theirs") | tr '\n\t' '  ')"
   fi
 done
+
+# The optional list holds the tables of the later migration, no more and no
+# fewer, and the pgTAP catalog calls them "created_after".
+later_tables=$(sed -n 's/^create table \(app\.[a-z_]*\) (.*/\1/p' "$mig_dir/$later_mig" | sort)
+mine=$(printf '%s\n' "$optional" | sed '/^$/d' | sort)
+theirs=$(tap_names created_after_20261108090000)
+if [ -n "$mine" ] && [ "$mine" = "$later_tables" ]; then
+  ok "the optional list is the set of tables that $later_mig creates"
+else
+  not_ok "the optional list is the set of tables that $later_mig creates" "optional: $(printf '%s' "$mine" | tr '\n' ' ') later: $(printf '%s' "$later_tables" | tr '\n' ' ')"
+fi
+if [ "$mine" = "$theirs" ]; then
+  ok "the pgTAP classification of created_after is the optional list"
+else
+  not_ok "the pgTAP classification of created_after is the optional list" "differs: $(comm -3 <(printf '%s\n' "$mine") <(printf '%s\n' "$theirs") | tr '\n\t' '  ')"
+fi
+if printf '%s\n' "$optional" | sed '/^$/d' | grep -Fxq -f <(printf '%s\n' "$listed"); then
+  not_ok "no optional table is also on a required list" "overlap"
+else
+  ok "no optional table is also on a required list"
+fi
 
 n_refused=$(printf '%s\n' "$refused" | sed '/^$/d' | wc -l | tr -d ' ')
 if [ "$n_refused" -ge 6 ]; then ok "the refused list holds $n_refused tables"; else not_ok "the refused list holds at least 6 tables" "$n_refused"; fi
@@ -288,6 +318,21 @@ fi
 pg "$case_db" -c "set session_replication_role = replica; insert into app.item_balances (item_id, on_hand_qty, on_hand_value, avg_cost, last_occurred_at, has_uncovered_deficit) values ('a8f00000-0000-4000-8000-0000000000a2', 0, 0, 0, null, false)"
 expect_installed "catalog, price, loss, recipe, mapping, expense, POS order with its unclaimed work event, trigger spans and a zero balance install"
 
+# A project that already applied the later migration holds its three tables
+# (and the objects it replaced). They are optional: accepted when present.
+new_case
+if ! pg "$case_db" -f - <"$mig_dir/$later_mig" >"$install_out" 2>&1; then
+  not_ok "the later migration $later_mig applies before this one" "$(grep -m 1 ERROR "$install_out")"
+else
+  held=$(pg "$case_db" -c "select count(*) from pg_tables where schemaname = 'app' and tablename in ('pos_sync_clock', 'pos_sync_complete_runs', 'pos_sync_settled_shifts')")
+  if [ "$held" = 3 ]; then ok "the later migration holds its three tables before this one installs"; else not_ok "the later migration holds its three tables before this one installs" "got $held"; fi
+  expect_installed "an empty ledger installs on top of the later migration (its three tables are optional)"
+fi
+new_case
+pg "$case_db" -f - >/dev/null <"$mig_dir/$later_mig"
+insert_row app.purchases
+expect_refused "a refused table still refuses when the later migration is applied" "table app.purchases holds rows"
+
 # ---------------------------------------------------------------------------
 # 3. Conditional tables: the nonzero or started shape is refused.
 # ---------------------------------------------------------------------------
@@ -300,6 +345,8 @@ balance_case() {
 balance_case "a nonzero quantity is refused" "1, 0, 0, null, false" "app.item_balances"
 balance_case "a nonzero value is refused" "0, 5, 0, null, false" "app.item_balances"
 balance_case "a recorded deficit flag is refused" "0, 0, 0, null, true" "app.item_balances"
+balance_case "a recorded average cost is refused" "0, 0, 5, null, false" "app.item_balances"
+balance_case "a recorded movement time is refused" "0, 0, 0, now(), false" "app.item_balances"
 
 span_case() {
   local label=$1 change=$2
@@ -316,12 +363,14 @@ event_case() {
   local label=$1 change=$2
   new_case
   insert_row app.accounting_work_events
-  pg "$case_db" -c "set session_replication_role = replica; update app.accounting_work_events set $change"
+  # The row is a POS input event first, so that only $change makes it refused.
+  pg "$case_db" -c "set session_replication_role = replica; update app.accounting_work_events set cause = 'pos_input'; update app.accounting_work_events set $change"
   expect_refused "$label" "app.accounting_work_events"
 }
 event_case "a processed work event is refused" "processed_at = now()"
 event_case "a claimed work event is refused" "work_generation = 1"
 event_case "a span work event is refused" "span_id = 1"
+event_case "a work event of another cause is refused" "cause = 'decision'"
 
 # ---------------------------------------------------------------------------
 # 4. Every refused table: one row in that table alone is refused, and the

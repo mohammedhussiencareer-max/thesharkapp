@@ -17,7 +17,7 @@ import {
   readPinnedMajor,
   runCli,
 } from './config.mjs';
-import { runPsql } from './psql.mjs';
+import { runPsql, withoutTimeout } from './psql.mjs';
 
 const roleSql = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -120,11 +120,15 @@ export function assertArchiveCurrent(manifest) {
 // proves the restore copied the backup; it cannot prove the backup was sound.
 // A pair total or a cap total that was wrong when the backup was taken matches
 // its own manifest, and only this audit finds it. The message names the checks
-// and their counts, never a row.
+// and their counts, never a row. The audit reads every ledger table and took
+// almost 12 minutes on the 110,000-order benchmark database, so the statement
+// runs with no timeout, in the same psql session as the query.
 export function checkRestoredAccounting(psql = runPsql) {
   const lines = rows(
     psql({
-      sql: 'select check_name || chr(124) || count(*) from app.audit_accounting_state() group by check_name order by check_name;',
+      sql: withoutTimeout(
+        'select check_name || chr(124) || count(*) from app.audit_accounting_state() group by check_name order by check_name;',
+      ),
       code: 'RESTORE_AUDIT_QUERY_FAILED',
     }),
   );
@@ -142,9 +146,23 @@ export function checkRestoredAccounting(psql = runPsql) {
       .map((entry) => `${entry.name}=${entry.count}`)
       .join(
         ', ',
-      )}); the backup already held wrong accounting data, so do not use this restore`,
+      )}); the backup already held wrong accounting data, so do not use this restore. The target holds the rejected restore: drop schemas app and ledger_scratch before retrying`,
   );
 }
+
+// A manifest that is not JSON is a bad archive, not a program fault.
+export function parseManifestText(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new BackupError('MANIFEST_INVALID', 'the manifest is not valid JSON');
+  }
+}
+
+function readManifestFile(path) {
+  return parseManifestText(readFileSync(path, 'utf8'));
+}
+
 export function majorArgs(args) {
   const [serverNum, ...tools] = args;
   const clientVersions = {};
@@ -194,7 +212,7 @@ if (isMain(import.meta.url)) {
         if (!rest[0]) {
           throw new BackupError('USAGE', USAGE);
         }
-        assertArchiveCurrent(JSON.parse(readFileSync(rest[0], 'utf8')));
+        assertArchiveCurrent(readManifestFile(rest[0]));
         return '';
       }
       case 'restore-audit':
@@ -204,7 +222,7 @@ if (isMain(import.meta.url)) {
         if (!rest[0]) {
           throw new BackupError('USAGE', USAGE);
         }
-        const manifest = JSON.parse(readFileSync(rest[0], 'utf8'));
+        const manifest = readManifestFile(rest[0]);
         if (!manifest.metadata?.ownerUuid) {
           throw new BackupError('MANIFEST_INVALID', 'manifest has no owner');
         }

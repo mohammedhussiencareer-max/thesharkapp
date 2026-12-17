@@ -343,11 +343,18 @@ restore_archive() {
 # Needs the populated seed in the archive in $archive and an empty target after
 # a drop of schemas app and ledger_scratch.
 expect_audit_refusal() {
-  local label=$1 corrupt_sql=$2 pkg="$work_dir/audit-pkg"
-  sql 'drop schema app, ledger_scratch cascade'
+  local label=$1 corrupt_sql=$2 pkg="$work_dir/audit-pkg" changed
+  # The schemas are not there on a first call after a clean drop, and a refused
+  # restore leaves them behind: both must work.
+  sql 'drop schema if exists app, ledger_scratch cascade'
   assert_target_empty
   restore_archive "$archive" preserve
-  sql "set session_replication_role = replica; $corrupt_sql"
+  # The corruption must change a row: a statement that matches nothing would
+  # leave a sound backup and the refusal below would then fail for no reason.
+  changed=$(psql -X -q -A -t -v ON_ERROR_STOP=1 \
+    -c "set session_replication_role = replica; $corrupt_sql returning 1" | grep -c '^1$' || true)
+  [ "${changed:-0}" -ge 1 ] ||
+    fail ROUNDTRIP_SETUP "the corruption for $label changed no row"
   rm -rf "$pkg"
   mkdir -p "$pkg"
   pg_dump --format=custom --no-owner --no-tablespaces --no-publications --no-subscriptions \
@@ -769,8 +776,9 @@ run_full() {
   step "stack B: a backup of wrong accounting data matches its manifest and the audit refuses it"
   expect_audit_refusal "a settlement pair total that is wrong" \
     "update app.deficit_settlement_effects set posted_b = posted_b + 1 where id = (select min(id) from app.deficit_settlement_effects)"
-  expect_audit_refusal "a dependent cap total that is wrong" \
-    "update app.dependent_operation_class_amounts set posted_cap_amount = posted_cap_amount + 1 where ctid = (select ctid from app.dependent_operation_class_amounts limit 1)"
+  # The cap total of a return (operation_kind = 'return'), not of a reclassification.
+  expect_audit_refusal "a dependent cap total of a return that is wrong" \
+    "update app.dependent_operation_class_amounts set posted_cap_amount = posted_cap_amount + 1 where ctid = (select d.ctid from app.dependent_operation_class_amounts d join app.dependent_operation_heads h on h.id = d.operation_id where h.operation_kind = 'return' order by d.operation_id, d.bucket limit 1)"
 
   info "round trip ok"
 }

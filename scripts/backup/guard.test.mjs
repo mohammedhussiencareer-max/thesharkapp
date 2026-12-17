@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { READER_EXECUTE_ALLOWLIST } from './config.mjs';
 import {
   assertArchiveCurrent,
@@ -7,6 +10,7 @@ import {
   checkRole,
   checkTargetEmpty,
   majorArgs,
+  parseManifestText,
   prepareRestore,
   readServerVersionNum,
 } from './guard.mjs';
@@ -199,6 +203,13 @@ test('the restore audit passes on no row and fails with the checks and their cou
   );
   assert.match(calls[0].sql, /app\.audit_accounting_state\(\)/);
   assert.match(calls[0].sql, /group by check_name/);
+  // No timeout, set in the same psql session before the audit query runs.
+  assert.match(calls[0].sql, /^set statement_timeout = 0;\n/);
+  assert.ok(
+    calls[0].sql.indexOf('set statement_timeout = 0') <
+      calls[0].sql.indexOf('audit_accounting_state'),
+  );
+  assert.equal(calls[0].code, 'RESTORE_AUDIT_QUERY_FAILED');
   assert.doesNotMatch(calls[0].sql, /\bsubject\b|\bexpected\b|\bfound\b/);
   assert.throws(
     () =>
@@ -208,7 +219,31 @@ test('the restore audit passes on no row and fails with the checks and their cou
     {
       code: 'RESTORE_AUDIT_FAILED',
       message:
-        /3 problem\(s\) in 2 check\(s\): dependent_heads_vs_classes=2, settlement_pairs_vs_events=1/,
+        /3 problem\(s\) in 2 check\(s\): dependent_heads_vs_classes=2, settlement_pairs_vs_events=1.*drop schemas app and ledger_scratch before retrying/,
     },
   );
+});
+
+test('every whole-table session of a dump or restore runs without a statement timeout', () => {
+  const dir = join(dirname(fileURLToPath(import.meta.url)), 'sql');
+  // The dump and manifest session, and the functional checks after a restore.
+  assert.match(
+    readFileSync(join(dir, 'session.sql'), 'utf8'),
+    /^set local statement_timeout = 0;$/m,
+  );
+  assert.doesNotMatch(
+    readFileSync(join(dir, 'session.sql'), 'utf8'),
+    /statement_timeout = '/,
+  );
+  assert.match(
+    readFileSync(join(dir, 'functional-checks.sql'), 'utf8'),
+    /^set\s+statement_timeout = 0;$/m,
+  );
+});
+
+test('a manifest that is not JSON is MANIFEST_INVALID, not an internal error', () => {
+  assert.deepEqual(parseManifestText('{"tables": {}}'), { tables: {} });
+  for (const text of ['', '{', 'not json']) {
+    assert.throws(() => parseManifestText(text), { code: 'MANIFEST_INVALID' });
+  }
 });
