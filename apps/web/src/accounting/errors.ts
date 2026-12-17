@@ -106,6 +106,10 @@ const activationRefusals: ReadonlyArray<readonly [string, string]> = [
   ['opening floor does not match', 'رصيد الافتتاح مش مطابق للحركة'],
   ['explicit zero item has movements', 'الصفر الصريح عليه حركات'],
   ['item base unit changed', 'وحدة الصنف اتغيرت'],
+  [
+    'stock start is before the restatement window',
+    'بداية المخزون أقدم من فترة الـ 35 يوم المسموحة',
+  ],
 ];
 
 function activationMessage(serverMessage: string): string {

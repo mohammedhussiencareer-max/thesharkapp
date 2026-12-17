@@ -17,7 +17,7 @@ import {
   readPinnedMajor,
   runCli,
 } from './config.mjs';
-import { runPsql } from './psql.mjs';
+import { runPsql, withoutTimeout } from './psql.mjs';
 
 const roleSql = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -100,6 +100,69 @@ export function prepareRestore({ metadata, psql = runPsql }) {
   return plan;
 }
 
+// A table of migration 20261108090000_replay_checkpoint, which also adds the
+// settlement identity and the audit function. An archive from before it has
+// none of these, and the restore audit would have nothing to run. The check
+// reads the archived tables and not the migration history: a restored project
+// has an empty history until it is repaired, and a backup of it is still good.
+export const CHECKPOINT_TABLE = 'app.replay_checkpoints';
+
+export function assertArchiveCurrent(manifest) {
+  if (!Object.hasOwn(manifest?.tables ?? {}, CHECKPOINT_TABLE)) {
+    throw new BackupError(
+      'ARCHIVE_TOO_OLD',
+      'this archive was taken before migration 20261108090000_replay_checkpoint, so it has no settlement or checkpoint tables and cannot be audited; it cannot be restored with this release. Take a new backup, or restore it with the release that wrote it',
+    );
+  }
+}
+
+// Runs the accounting audit on the restored database. The manifest compare
+// proves the restore copied the backup; it cannot prove the backup was sound.
+// A pair total or a cap total that was wrong when the backup was taken matches
+// its own manifest, and only this audit finds it. The message names the checks
+// and their counts, never a row. The audit reads every ledger table and took
+// almost 12 minutes on the 110,000-order benchmark database, so the statement
+// runs with no timeout, in the same psql session as the query.
+export function checkRestoredAccounting(psql = runPsql) {
+  const lines = rows(
+    psql({
+      sql: withoutTimeout(
+        'select check_name || chr(124) || count(*) from app.audit_accounting_state() group by check_name order by check_name;',
+      ),
+      code: 'RESTORE_AUDIT_QUERY_FAILED',
+    }),
+  );
+  if (lines.length === 0) {
+    return;
+  }
+  const counts = lines.map((line) => {
+    const [name, count] = line.split('|');
+    return { name, count: Number(count) };
+  });
+  const total = counts.reduce((sum, entry) => sum + entry.count, 0);
+  throw new BackupError(
+    'RESTORE_AUDIT_FAILED',
+    `the restored accounting state fails its audit (${total} problem(s) in ${counts.length} check(s): ${counts
+      .map((entry) => `${entry.name}=${entry.count}`)
+      .join(
+        ', ',
+      )}); the backup already held wrong accounting data, so do not use this restore. The target holds the rejected restore: drop schemas app and ledger_scratch before retrying`,
+  );
+}
+
+// A manifest that is not JSON is a bad archive, not a program fault.
+export function parseManifestText(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new BackupError('MANIFEST_INVALID', 'the manifest is not valid JSON');
+  }
+}
+
+function readManifestFile(path) {
+  return parseManifestText(readFileSync(path, 'utf8'));
+}
+
 export function majorArgs(args) {
   const [serverNum, ...tools] = args;
   const clientVersions = {};
@@ -116,7 +179,7 @@ export function majorArgs(args) {
 const USAGE =
   'usage: guard.mjs pinned-major | db-port | project-id | dump-target | restore-target | ' +
   'assert-major <server_version_num> [tool=version text]... | server-version | ' +
-  'role-check | target-empty | restore-prep <manifest.json>';
+  'role-check | target-empty | restore-prep <manifest.json> | archive-current <manifest.json> | restore-audit';
 
 if (isMain(import.meta.url)) {
   runCli(() => {
@@ -145,11 +208,21 @@ if (isMain(import.meta.url)) {
       case 'target-empty':
         checkTargetEmpty();
         return '';
+      case 'archive-current': {
+        if (!rest[0]) {
+          throw new BackupError('USAGE', USAGE);
+        }
+        assertArchiveCurrent(readManifestFile(rest[0]));
+        return '';
+      }
+      case 'restore-audit':
+        checkRestoredAccounting();
+        return '';
       case 'restore-prep': {
         if (!rest[0]) {
           throw new BackupError('USAGE', USAGE);
         }
-        const manifest = JSON.parse(readFileSync(rest[0], 'utf8'));
+        const manifest = readManifestFile(rest[0]);
         if (!manifest.metadata?.ownerUuid) {
           throw new BackupError('MANIFEST_INVALID', 'manifest has no owner');
         }

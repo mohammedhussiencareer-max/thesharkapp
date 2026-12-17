@@ -37,8 +37,15 @@ function codeOf(fn) {
 
 function fakePsql({ userExists = true, values = {} } = {}) {
   const calls = [];
-  const psql = ({ sql, vars, singleTransaction }) => {
-    calls.push({ sql, vars, singleTransaction: Boolean(singleTransaction) });
+  const psql = ({ sql: sent, vars, singleTransaction }) => {
+    // Every whole-table statement has the timeout switched off first.
+    const sql = sent.replace(/^set statement_timeout = 0;\n/, '');
+    calls.push({
+      sql,
+      vars,
+      singleTransaction: Boolean(singleTransaction),
+      untimed: sql !== sent,
+    });
     if (sql.startsWith('select exists')) {
       return userExists ? 't\n' : 'f\n';
     }
@@ -263,6 +270,10 @@ test('remap mode replaces the owner in one transaction after the subset check', 
     calls.slice(0, firstUpdate).every((c) => !c.sql.startsWith('update')),
   );
   assert.deepEqual(values['app.owner.user_id'], [NEW]);
+  // The owner lookup is one row; every scan and the rewrite run without a timeout.
+  assert.ok(
+    calls.every((c) => c.untimed === !c.sql.startsWith('select exists')),
+  );
 });
 
 test('a foreign value stops the remap before any update', () => {

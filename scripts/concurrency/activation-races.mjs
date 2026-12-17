@@ -10,6 +10,10 @@ const itemB = 'c9e00000-0000-4000-8000-000000000002';
 const itemC = 'c9e00000-0000-4000-8000-000000000003';
 const holdMs = 1.2;
 const minWaitMs = 700;
+let raceShiftOpened = '';
+let raceShiftClosed = '';
+let workerShiftOpened = '';
+let workerShiftClosed = '';
 
 function claims() {
   return `select set_config('request.jwt.claims', jsonb_build_object('sub', '${owner}', 'role', 'authenticated')::text, true);`;
@@ -40,10 +44,15 @@ async function containerName() {
     return process.env.E2E_SUPABASE_DB_CONTAINER;
   }
   const names = await dockerText(['ps', '--format', '{{.Names}}']);
-  const found = names
+  const lines = names
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find((line) => line.startsWith('supabase_db_'));
+    .filter((line) => line.length > 0);
+  const found =
+    lines.find((line) => line === 'supabase_db_thesharkapp') ??
+    (lines.filter((line) => line.startsWith('supabase_db_')).length === 1
+      ? lines.find((line) => line.startsWith('supabase_db_'))
+      : undefined);
   if (!found)
     throw new Error('the local supabase database container is not running');
   return found;
@@ -156,12 +165,61 @@ async function execOk(sql) {
 function shiftJson(stamp) {
   return JSON.stringify({
     id: 'race-shift',
-    opened_at: '2026-08-02T08:00:00Z',
-    closed_at: '2026-08-02T20:00:00Z',
+    opened_at: raceShiftOpened,
+    closed_at: raceShiftClosed,
     is_active: false,
     pos_update_time: stamp,
     transactions: [],
   }).replaceAll("'", "''");
+}
+
+async function dbClock() {
+  return (
+    await execOk(
+      `select to_char(pg_catalog.clock_timestamp() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');`,
+    )
+  ).trim();
+}
+
+function workerShiftJson(stamp) {
+  return JSON.stringify({
+    id: 'race-w-shift',
+    opened_at: workerShiftOpened,
+    closed_at: workerShiftClosed,
+    is_active: false,
+    pos_update_time: stamp,
+    transactions: [],
+  }).replaceAll("'", "''");
+}
+
+async function pinForwardMarks() {
+  const line = (
+    await execOk(`
+select
+  to_char((t.base + interval '2 seconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  || '|' ||
+  to_char((t.base + interval '2 minutes') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  || '|' ||
+  to_char((t.base + interval '3 minutes') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+from (
+  select greatest(
+    app.restatement_window_start() + interval '1 day',
+    coalesce(
+      (
+        select balance.last_occurred_at
+        from app.item_balances balance
+        where balance.item_id = '${itemA}'
+      ),
+      '-infinity'::timestamptz
+    ),
+    pg_catalog.clock_timestamp()
+  ) as base
+) t;
+`)
+  )
+    .trim()
+    .split('|');
+  return { early: line[0], mid: line[1], late: line[2] };
 }
 
 function movementSql(type, at) {
@@ -174,11 +232,12 @@ function movementSql(type, at) {
   )));`;
 }
 
-function countPayload(requestId, qty, countedAt) {
+function countPayload(requestId, qty, countedAt, raw = false) {
+  const at = raw ? countedAt : `'${countedAt}'`;
   return `jsonb_build_object(
     'request_id', '${requestId}',
     'frequency', 'daily',
-    'counted_at', '${countedAt}',
+    'counted_at', ${at},
     'lines', jsonb_build_array(jsonb_build_object(
       'item_id', '${itemA}',
       'counted_qty', '${qty}',
@@ -337,8 +396,8 @@ insert into app.pos_orders (
   id, shift_id, status, order_type, ordered_at, subtotal, discount, tax,
   service_tax, delivery_fee, total, pos_update_time, content_hash, missing_from_pos
 ) values (
-  '${orderId}', 'race-w-shift', 'complete', 'hall-race', '${at}',
-  0, 0, 0, 0, 0, 0, '${at}', rpad(md5('${orderId}'), 64, 'a'), false
+  '${orderId}', 'race-w-shift', 'complete', 'hall-race', ${at},
+  0, 0, 0, 0, 0, 0, ${at}, rpad(md5('${orderId}'), 64, 'a'), false
 );
 insert into app.pos_order_lines (
   order_id, line_id, item_id, item_name, quantity, options, line_total
@@ -432,6 +491,69 @@ select
 
 async function main() {
   container = await containerName();
+  // Derive every fixture timestamp from the database clock so the script does
+  // not depend on the calendar day on which it runs. Anchoring 15 days before
+  // Cairo midnight keeps the opening stock, purchases, dated losses, and early
+  // worker shift comfortably inside the 35-day restatement window (even across
+  // Cairo midnight or DST transitions) and strictly before today's timeline.
+  const baseLine = (
+    await execOk(`
+select
+  to_char((base + interval '8 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '9 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '1 day 8 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '1 day 9 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '1 day 10 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '5 days') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '6 days') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '9 days 8 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '9 days 20 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '9 days 10 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '9 days 11 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '9 days 12 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '9 days 21 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  || '|' ||
+  to_char((base + interval '9 days 22 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+from (
+  select (
+    (date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '15 days')
+    at time zone 'Africa/Cairo'
+  ) as base
+) t;
+`)
+  )
+    .trim()
+    .split('|');
+  const [
+    openingAAt,
+    openingBAt,
+    sale1At,
+    purchase1At,
+    sale2At,
+    loss1At,
+    loss2At,
+    wShiftOpen,
+    wShiftClose,
+    wOrder1At,
+    wOrder2At,
+    wDecisionAt,
+    wShiftUpdate1,
+    wShiftUpdate2,
+  ] = baseLine;
+  workerShiftOpened = wShiftOpen;
+  workerShiftClosed = wShiftClose;
   await execOk(`
 \\set VERBOSITY verbose
 begin;
@@ -444,14 +566,15 @@ insert into auth.users (
   'authenticated', 'authenticated', 'owner-race@theshark.test', '',
   '2026-01-01 00:00:00+00', '', '', '', ''
 ) on conflict (id) do nothing;
-insert into app.owner (user_id) values ('${owner}') on conflict (user_id) do nothing;
+insert into app.owner (user_id) values ('${owner}')
+on conflict (id) do update set user_id = excluded.user_id;
 create or replace function app.accounting_scaling_ready() returns boolean
 language sql stable security definer set search_path = '' as $$ select true; $$;
 ${claims()}
 insert into app.stock_items (id, name, kind, base_unit, count_frequency)
 values ('${itemA}', 'race fish a', 'seafood', 'kg', 'daily');
 select app.record_opening_stock(
-  '2026-08-01 08:00:00+00',
+  '${openingAAt}',
   jsonb_build_array(jsonb_build_object(
     'item_id', '${itemA}', 'quantity', '20', 'unit', 'kg',
     'unit_cost', '10', 'expected_base_unit', 'kg', 'expected_factor', '1'
@@ -496,7 +619,7 @@ commit;
 begin;
 ${claims()}
 select app.record_opening_stock(
-  '2026-08-01 09:00:00+00',
+  '${openingBAt}',
   jsonb_build_array(jsonb_build_object(
     'item_id', '${itemB}', 'quantity', '5', 'unit', 'kg',
     'unit_cost', '10', 'expected_base_unit', 'kg', 'expected_factor', '1'
@@ -539,7 +662,7 @@ commit;
 \\set VERBOSITY verbose
 begin;
 ${claims()}
-${movementSql('sale', '2026-08-02 08:00:00+00')}
+${movementSql('sale', sale1At)}
 commit;
 `,
   );
@@ -573,7 +696,7 @@ commit;
 \\set VERBOSITY verbose
 begin;
 ${claims()}
-${movementSql('purchase', '2026-08-02 09:00:00+00')}
+${movementSql('purchase', purchase1At)}
 select pg_sleep(${holdMs});
 commit;
 `,
@@ -581,7 +704,7 @@ commit;
 \\set VERBOSITY verbose
 begin;
 ${claims()}
-${movementSql('sale', '2026-08-02 10:00:00+00')}
+${movementSql('sale', sale2At)}
 commit;
 `,
   );
@@ -635,18 +758,53 @@ commit;
     'inventory is already activated',
   );
 
+  const timeline = (
+    await execOk(`
+select
+  to_char((t.base - interval '6 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  || '|' ||
+  to_char((t.base - interval '1 second') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  || '|' ||
+  to_char((t.base + interval '2 seconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  || '|' ||
+  to_char((t.base + interval '2 minutes') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  || '|' ||
+  to_char((t.base + interval '3 minutes') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+from (
+  select greatest(
+    app.restatement_window_start() + interval '1 day',
+    coalesce(
+      (
+        select balance.last_occurred_at
+        from app.item_balances balance
+        where balance.item_id = '${itemA}'
+      ),
+      '-infinity'::timestamptz
+    ),
+    pg_catalog.clock_timestamp()
+  ) as base
+) t;
+`)
+  )
+    .trim()
+    .split('|');
+  const [shiftOpen, shiftClose, purchasedAt, countAt1, countAt2] = timeline;
+  raceShiftOpened = shiftOpen;
+  raceShiftClosed = shiftClose;
+
   await execOk(`
 begin;
 ${claims()}
+${movementSql('purchase', purchasedAt)}
 insert into app.pos_shifts (id, opened_at, closed_at, is_active, pos_update_time)
 values (
   'race-shift',
-  '2026-08-02 08:00:00+00',
-  '2026-08-02 20:00:00+00',
+  '${shiftOpen}',
+  '${shiftClose}',
   false,
-  '2026-08-02 20:00:00+00'
+  '${shiftClose}'
 );
-select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000021', '19', '2026-08-03T10:00:00Z')});
+select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000021', '19', countAt1)});
 commit;
 `);
   await execOk(`
@@ -656,7 +814,7 @@ ${claims()}
 select app.start_pos_sync_run('recent') as run_id \\gset
 select app.ingest_pos_batch(
   :run_id,
-  jsonb_build_array('${shiftJson('2026-08-02T21:00:00Z')}'::jsonb),
+  jsonb_build_array('${shiftJson(await dbClock())}'::jsonb),
   '[]'::jsonb,
   '{"shift_ids":["race-shift"]}'::jsonb
 );
@@ -669,7 +827,7 @@ commit;
 \\set VERBOSITY verbose
 begin;
 ${claims()}
-select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000021', '19', '2026-08-03T10:00:00Z')});
+select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000021', '19', countAt1)});
 select pg_sleep(${holdMs});
 commit;
 `,
@@ -680,7 +838,7 @@ ${claims()}
 select app.start_pos_sync_run('recent') as run_id \\gset
 select app.ingest_pos_batch(
   :run_id,
-  jsonb_build_array('${shiftJson('2026-08-02T22:00:00Z')}'::jsonb),
+  jsonb_build_array('${shiftJson(await dbClock())}'::jsonb),
   '[]'::jsonb,
   '{"shift_ids":["race-shift"]}'::jsonb
 );
@@ -700,7 +858,7 @@ commit;
   await execOk(`
 begin;
 ${claims()}
-select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000022', '18', '2026-08-04T10:00:00Z')});
+select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000022', '18', countAt2)});
 commit;
 `);
   await execOk(`
@@ -710,7 +868,7 @@ ${claims()}
 select app.start_pos_sync_run('recent') as run_id \\gset
 select app.ingest_pos_batch(
   :run_id,
-  jsonb_build_array('${shiftJson('2026-08-02T23:00:00Z')}'::jsonb),
+  jsonb_build_array('${shiftJson(await dbClock())}'::jsonb),
   '[]'::jsonb,
   '{"shift_ids":["race-shift"]}'::jsonb
 );
@@ -726,7 +884,7 @@ ${claims()}
 select app.start_pos_sync_run('recent') as run_id \\gset
 select app.ingest_pos_batch(
   :run_id,
-  jsonb_build_array('${shiftJson('2026-08-02T23:30:00Z')}'::jsonb),
+  jsonb_build_array('${shiftJson(await dbClock())}'::jsonb),
   '[]'::jsonb,
   '{"shift_ids":["race-shift"]}'::jsonb
 );
@@ -738,7 +896,7 @@ commit;
 \\set VERBOSITY verbose
 begin;
 ${claims()}
-select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000022', '18', '2026-08-04T10:00:00Z')});
+select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000022', '18', countAt2)});
 commit;
 `,
   );
@@ -794,18 +952,18 @@ where completed_at is null;
 insert into app.pos_shifts (id, opened_at, closed_at, is_active, pos_update_time)
 values (
   'race-w-shift',
-  '2026-08-10 08:00:00+00',
-  '2026-08-10 20:00:00+00',
+  '${workerShiftOpened}',
+  '${workerShiftClosed}',
   false,
-  '2026-08-10 20:00:00+00'
+  '${workerShiftClosed}'
 );
 insert into app.pos_orders (
   id, shift_id, status, order_type, ordered_at, subtotal, discount, tax,
   service_tax, delivery_fee, total, pos_update_time, content_hash, missing_from_pos
 ) values
-  ('race-w1', 'race-w-shift', 'complete', 'hall-race', '2026-08-10 10:00:00+00', 0, 0, 0, 0, 0, 0, '2026-08-10 10:00:00+00', rpad(md5('race-w1'), 64, 'a'), false),
-  ('race-w2', 'race-w-shift', 'complete', 'hall-race', '2026-08-10 11:00:00+00', 0, 0, 0, 0, 0, 0, '2026-08-10 11:00:00+00', rpad(md5('race-w2'), 64, 'a'), false),
-  ('race-d1', 'race-w-shift', 'canceled', 'hall-race', '2026-08-10 12:00:00+00', 0, 0, 0, 0, 0, 0, '2026-08-10 12:00:00+00', rpad(md5('race-d1'), 64, 'c'), false);
+  ('race-w1', 'race-w-shift', 'complete', 'hall-race', '${wOrder1At}', 0, 0, 0, 0, 0, 0, '${wOrder1At}', rpad(md5('race-w1'), 64, 'a'), false),
+  ('race-w2', 'race-w-shift', 'complete', 'hall-race', '${wOrder2At}', 0, 0, 0, 0, 0, 0, '${wOrder2At}', rpad(md5('race-w2'), 64, 'a'), false),
+  ('race-d1', 'race-w-shift', 'canceled', 'hall-race', '${wDecisionAt}', 0, 0, 0, 0, 0, 0, '${wDecisionAt}', rpad(md5('race-d1'), 64, 'c'), false);
 insert into app.pos_order_lines (
   order_id, line_id, item_id, item_name, quantity, options, line_total
 ) values
@@ -831,14 +989,7 @@ ${claims()}
 select app.start_pos_sync_run('recent') as run_id \\gset
 select app.ingest_pos_batch(
   :run_id,
-  jsonb_build_array('${JSON.stringify({
-    id: 'race-w-shift',
-    opened_at: '2026-08-10T08:00:00Z',
-    closed_at: '2026-08-10T20:00:00Z',
-    is_active: false,
-    pos_update_time: '2026-08-10T21:00:00Z',
-    transactions: [],
-  }).replaceAll("'", "''")}'::jsonb),
+  jsonb_build_array('${workerShiftJson(wShiftUpdate1)}'::jsonb),
   '[]'::jsonb,
   '{"shift_ids":["race-w-shift"]}'::jsonb
 );
@@ -870,14 +1021,7 @@ ${claims()}
 select app.start_pos_sync_run('recent') as run_id \\gset
 select app.ingest_pos_batch(
   :run_id,
-  jsonb_build_array('${JSON.stringify({
-    id: 'race-w-shift',
-    opened_at: '2026-08-10T08:00:00Z',
-    closed_at: '2026-08-10T20:00:00Z',
-    is_active: false,
-    pos_update_time: '2026-08-10T22:00:00Z',
-    transactions: [],
-  }).replaceAll("'", "''")}'::jsonb),
+  jsonb_build_array('${workerShiftJson(wShiftUpdate2)}'::jsonb),
   '[]'::jsonb,
   '{"shift_ids":["race-w-shift"]}'::jsonb
 );
@@ -901,13 +1045,18 @@ commit;
   }
   await checkLedger('ingest holds, worker waits', secondHead.orderId);
 
+  await drain();
   const countedFirst = await countedTarget();
+  const firstMarks = await pinForwardMarks();
+  const saleAtFirst = firstMarks.early;
+  const countedAtFirst = firstMarks.mid;
   await execOk(`
 begin;
 ${claims()}
-select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000023', countedFirst, '2026-08-11T10:00:00Z')});
+select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000025', countedFirst, countedAtFirst)});
 commit;
 `);
+  const stampFirst = await dbClock();
   await execOk(`
 begin;
 ${claims()}
@@ -915,15 +1064,8 @@ select app.start_pos_sync_run('recent') as run_id \\gset
 select app.ingest_pos_batch(
   :run_id,
   jsonb_build_array(
-    '${shiftJson('2026-08-11T11:00:00Z')}'::jsonb,
-    '${JSON.stringify({
-      id: 'race-w-shift',
-      opened_at: '2026-08-10T08:00:00Z',
-      closed_at: '2026-08-10T20:00:00Z',
-      is_active: false,
-      pos_update_time: '2026-08-11T11:00:00Z',
-      transactions: [],
-    }).replaceAll("'", "''")}'::jsonb
+    '${shiftJson(stampFirst)}'::jsonb,
+    '${workerShiftJson(stampFirst)}'::jsonb
   ),
   '[]'::jsonb,
   '{"shift_ids":["race-shift","race-w-shift"]}'::jsonb
@@ -931,14 +1073,14 @@ select app.ingest_pos_batch(
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
 commit;
 `);
-  const countOrder = await queueDeductible('race-c1', '2026-08-10 09:30:00+00');
+  const countOrder = await queueDeductible('race-c1', `'${saleAtFirst}'`);
   const workerHoldsCount = await race(
     workerSql(countOrder.orderId, countOrder.generation, true),
     `
 \\set VERBOSITY verbose
 begin;
 ${claims()}
-select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000023', countedFirst, '2026-08-11T10:00:00Z')});
+select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000025', countedFirst, countedAtFirst)});
 commit;
 `,
   );
@@ -953,17 +1095,22 @@ commit;
   await assertCountRace(
     'worker holds, record_count posting waits',
     countOrder.orderId,
-    'c9e00000-0000-4000-8000-000000000023',
+    'c9e00000-0000-4000-8000-000000000025',
     countedFirst,
   );
 
+  await drain();
   const countedSecond = await countedTarget();
+  const secondMarks = await pinForwardMarks();
+  const countedAtSecond = secondMarks.mid;
+  const saleAtSecond = secondMarks.late;
   await execOk(`
 begin;
 ${claims()}
-select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000024', countedSecond, '2026-08-12T10:00:00Z')});
+select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000026', countedSecond, countedAtSecond)});
 commit;
 `);
+  const stampSecond = await dbClock();
   await execOk(`
 begin;
 ${claims()}
@@ -971,15 +1118,8 @@ select app.start_pos_sync_run('recent') as run_id \\gset
 select app.ingest_pos_batch(
   :run_id,
   jsonb_build_array(
-    '${shiftJson('2026-08-12T11:00:00Z')}'::jsonb,
-    '${JSON.stringify({
-      id: 'race-w-shift',
-      opened_at: '2026-08-10T08:00:00Z',
-      closed_at: '2026-08-10T20:00:00Z',
-      is_active: false,
-      pos_update_time: '2026-08-12T11:00:00Z',
-      transactions: [],
-    }).replaceAll("'", "''")}'::jsonb
+    '${shiftJson(stampSecond)}'::jsonb,
+    '${workerShiftJson(stampSecond)}'::jsonb
   ),
   '[]'::jsonb,
   '{"shift_ids":["race-shift","race-w-shift"]}'::jsonb
@@ -987,16 +1127,14 @@ select app.ingest_pos_batch(
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
 commit;
 `);
-  const reverseOrder = await queueDeductible(
-    'race-c2',
-    '2026-08-10 09:15:00+00',
-  );
+  await drain();
+  const reverseOrder = await queueDeductible('race-c2', `'${saleAtSecond}'`);
   const countHoldsWorker = await race(
     `
 \\set VERBOSITY verbose
 begin;
 ${claims()}
-select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000024', countedSecond, '2026-08-12T10:00:00Z')});
+select app.record_count(${countPayload('c9e00000-0000-4000-8000-000000000026', countedSecond, countedAtSecond)});
 select pg_sleep(${holdMs});
 commit;
 `,
@@ -1016,20 +1154,18 @@ commit;
     reverseOrder.orderId,
     reverseOrder.generation,
   );
+  const countedAfterReverseSale = (
+    await execOk(`select trim_scale('${countedSecond}'::numeric - 1)::text;`)
+  ).trim();
   await assertCountRace(
     'record_count posting holds, worker waits',
     reverseOrder.orderId,
-    'c9e00000-0000-4000-8000-000000000024',
-    countedSecond,
+    'c9e00000-0000-4000-8000-000000000026',
+    countedAfterReverseSale,
   );
 
   const lossHoldsWorker = await race(
-    lossSql(
-      'c9e00000-0000-4000-8000-000000000202',
-      '0.01',
-      '2026-08-06 00:00:00+00',
-      true,
-    ),
+    lossSql('c9e00000-0000-4000-8000-000000000202', '0.01', loss1At, true),
     workerSql(null, null, false),
   );
   add(
@@ -1046,12 +1182,7 @@ commit;
 
   const workerHoldsLoss = await race(
     workerSql(null, null, true),
-    lossSql(
-      'c9e00000-0000-4000-8000-000000000203',
-      '0',
-      '2026-08-07 00:00:00+00',
-      false,
-    ),
+    lossSql('c9e00000-0000-4000-8000-000000000203', '0', loss2At, false),
   );
   add(
     'worker holds, dated loss waits',

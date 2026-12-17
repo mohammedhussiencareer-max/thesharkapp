@@ -5,20 +5,29 @@ import { test } from 'node:test';
 import {
   assertMajors,
   BackupError,
+  CHECKPOINT_DURABLE_TABLES,
+  CHECKPOINT_SCRATCH_TABLES,
   checkDumpTarget,
   checkRestoreTarget,
   clientMajor,
   diagnosticsAllowed,
+  DUMP_SCHEMA,
   FORBIDDEN_EXTENSIONS,
   FORBIDDEN_USAGE_SCHEMAS,
   formatError,
   isLoopbackAddress,
+  OWNER_COLUMNS,
   parseDbPort,
   parsePinnedMajor,
   PLATFORM_EXTENSIONS,
+  registryProblems,
   repoRoot,
   RESTORE_CONFIRM,
   serverMajor,
+  SETTLEMENT_DURABLE_TABLES,
+  SETTLEMENT_SCRATCH_TABLES,
+  STRUCTURE_ONLY_SCHEMA,
+  tablesCreatedBy,
 } from './config.mjs';
 import { sanitizeStderr } from './sanitize.mjs';
 
@@ -510,4 +519,190 @@ test('sanitizeStderr keeps only error lines and masks hosts and values', () => {
   assert.ok(!out.includes('select 1'));
   assert.ok(out.includes('DETAIL:  Key (<redacted>)=(<redacted>) already'));
   assert.ok(out.includes('ERROR:  duplicate key'));
+});
+
+test('settlement-identity durable and scratch tables are registered for backup without owner remap columns', () => {
+  assert.equal(SETTLEMENT_DURABLE_TABLES.length, 17);
+  assert.ok(
+    SETTLEMENT_DURABLE_TABLES.includes('app.dependent_operation_class_amounts'),
+  );
+  assert.equal(SETTLEMENT_SCRATCH_TABLES.length, 6);
+
+  for (const table of SETTLEMENT_DURABLE_TABLES) {
+    assert.ok(
+      table.startsWith(`${DUMP_SCHEMA}.`),
+      `${table} must live in schema ${DUMP_SCHEMA} for pg_dump and manifest coverage`,
+    );
+    assert.ok(
+      !OWNER_COLUMNS.some((col) => col.startsWith(`${table}.`)),
+      `${table} must not introduce owner-remap columns`,
+    );
+  }
+
+  for (const table of SETTLEMENT_SCRATCH_TABLES) {
+    assert.ok(
+      table.startsWith(`${STRUCTURE_ONLY_SCHEMA}.`),
+      `${table} must live in schema ${STRUCTURE_ONLY_SCHEMA} for structure-only dump coverage`,
+    );
+  }
+
+  const migration = readFileSync(
+    join(
+      repoRoot,
+      'supabase',
+      'migrations',
+      '20261108090000_replay_checkpoint.sql',
+    ),
+    'utf8',
+  );
+  for (const table of [
+    ...SETTLEMENT_DURABLE_TABLES,
+    ...SETTLEMENT_SCRATCH_TABLES,
+  ]) {
+    assert.ok(
+      migration.includes(`create table ${table}`),
+      `migration must define ${table}`,
+    );
+  }
+});
+
+test('20261108090000_replay_checkpoint.sql revokes backup_reader helper grants inside the install transaction before accounting_scaling_ready and commit', () => {
+  const migration = readFileSync(
+    join(
+      repoRoot,
+      'supabase',
+      'migrations',
+      '20261108090000_replay_checkpoint.sql',
+    ),
+    'utf8',
+  );
+  const grantsPos = migration.indexOf('do $posting_helper_grants$');
+  const readyPos = migration.indexOf(
+    'create or replace function app.accounting_scaling_ready ()',
+  );
+  const commitMatches = [...migration.matchAll(/^\s*commit;\s*$/gm)];
+  assert.ok(grantsPos > 0, 'posting_helper_grants block must exist');
+  assert.ok(readyPos > 0, 'accounting_scaling_ready function must exist');
+  assert.equal(
+    commitMatches.length,
+    1,
+    'migration must have exactly one top-level commit;',
+  );
+  const commitPos = commitMatches[0].index;
+  assert.ok(
+    grantsPos < readyPos,
+    'posting_helper_grants must execute before accounting_scaling_ready() is enabled',
+  );
+  assert.ok(
+    readyPos < commitPos,
+    'accounting_scaling_ready() must be defined before commit;',
+  );
+  const trailing = migration
+    .slice(commitPos + commitMatches[0][0].length)
+    .trim();
+  assert.equal(
+    trailing,
+    '',
+    'no SQL statements may execute after the install transaction commit;',
+  );
+});
+
+const registry = {
+  durable: [...SETTLEMENT_DURABLE_TABLES, ...CHECKPOINT_DURABLE_TABLES],
+  scratch: [...SETTLEMENT_SCRATCH_TABLES, ...CHECKPOINT_SCRATCH_TABLES],
+};
+const checkpointMigration = () =>
+  readFileSync(
+    join(
+      repoRoot,
+      'supabase',
+      'migrations',
+      '20261108090000_replay_checkpoint.sql',
+    ),
+    'utf8',
+  );
+
+test('every table that the checkpoint migration creates is in the right backup list', () => {
+  const created = tablesCreatedBy(checkpointMigration());
+  assert.ok(created.length >= 43, `only ${created.length} tables were found`);
+  assert.deepEqual(registryProblems(created, registry), []);
+  // The two registries are disjoint and together hold exactly the tables of
+  // the migration, which includes the window watermark with its value.
+  assert.equal(
+    registry.durable.length + registry.scratch.length,
+    created.length,
+  );
+  assert.ok(registry.durable.includes('app.accounting_window_watermark'));
+  for (const table of CHECKPOINT_DURABLE_TABLES) {
+    assert.ok(
+      !OWNER_COLUMNS.some((col) => col.startsWith(`${table}.`)),
+      `${table} must not introduce owner-remap columns`,
+    );
+  }
+});
+
+test('a table of the migration that is missing from the backup lists fails the registry check', () => {
+  const created = tablesCreatedBy(checkpointMigration());
+  const withoutWatermark = {
+    ...registry,
+    durable: registry.durable.filter(
+      (table) => table !== 'app.accounting_window_watermark',
+    ),
+  };
+  assert.deepEqual(registryProblems(created, withoutWatermark), [
+    'app.accounting_window_watermark is created by the migration and is on no list',
+  ]);
+  const withoutScratch = {
+    ...registry,
+    scratch: registry.scratch.filter(
+      (table) => table !== 'ledger_scratch.replay_resume',
+    ),
+  };
+  assert.deepEqual(registryProblems(created, withoutScratch), [
+    'ledger_scratch.replay_resume is created by the migration and is on no list',
+  ]);
+});
+
+test('a new table in a migration is found by the registry check, and a table on the wrong list or a stale entry fails it', () => {
+  const sql = `${checkpointMigration()}\ncreate table app.f4_new_table (id int);\ncreate unlogged table ledger_scratch.f4_new_scratch (id int);\n`;
+  const created = tablesCreatedBy(sql);
+  assert.deepEqual(registryProblems(created, registry), [
+    'app.f4_new_table is created by the migration and is on no list',
+    'ledger_scratch.f4_new_scratch is created by the migration and is on no list',
+  ]);
+  const swapped = {
+    durable: [...registry.durable, 'ledger_scratch.replay_resume'],
+    scratch: registry.scratch.filter(
+      (table) => table !== 'ledger_scratch.replay_resume',
+    ),
+  };
+  assert.deepEqual(
+    registryProblems(tablesCreatedBy(checkpointMigration()), swapped),
+    ['ledger_scratch.replay_resume is on the durable list but is not in app'],
+  );
+  const stale = {
+    ...registry,
+    durable: [...registry.durable, 'app.dropped_long_ago'],
+  };
+  assert.deepEqual(
+    registryProblems(tablesCreatedBy(checkpointMigration()), stale),
+    ['app.dropped_long_ago is listed but the migration does not create it'],
+  );
+});
+
+test('the install guard comes before every change in the migration', () => {
+  const migration = checkpointMigration();
+  const guard = migration.indexOf('do $install_guard$');
+  const firstAlter = migration.indexOf('alter table app.stock_movements');
+  assert.ok(guard > 0, 'the install guard must exist');
+  assert.ok(
+    guard < firstAlter,
+    'the install guard must run before the first change',
+  );
+  const before = migration.slice(0, guard);
+  assert.deepEqual(
+    [...before.matchAll(/^\s*(create|alter|drop|insert|update|delete)\b/gim)],
+    [],
+    'nothing but locks may precede the install guard',
+  );
 });

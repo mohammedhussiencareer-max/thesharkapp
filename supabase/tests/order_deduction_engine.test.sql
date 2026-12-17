@@ -3,6 +3,9 @@
 begin;
 
 select
+  set_config('app.test_clock', '2026-11-15 12:00:00+00', true);
+
+select
   no_plan ();
 
 insert into
@@ -902,33 +905,30 @@ select
   );
 
 select
-  is (
-    pg_temp.state_of (
-      $$insert into app.inventory_activation (
-          id, stock_started_at, request_id, opening_manifest_hash
-        ) values (2, now(), 'a5400000-0000-4000-8000-0000000000e2', repeat('a', 32))$$
-    ),
+  throws_ok (
+    $$insert into app.inventory_activation (
+        id, stock_started_at, request_id, opening_manifest_hash
+      ) values (2, now(), 'a5400000-0000-4000-8000-0000000000e2', repeat('a', 32))$$,
     '23514',
+    'new row for relation "inventory_activation" violates check constraint "inventory_activation_id_check"',
     'only the singleton id is allowed'
   );
 
 select
-  is (
-    pg_temp.state_of (
-      $$insert into app.inventory_activation (
-          stock_started_at, request_id, opening_manifest_hash
-        ) values (now(), 'a5400000-0000-4000-8000-0000000000e2', repeat('a', 32))$$
-    ),
+  throws_ok (
+    $$insert into app.inventory_activation (
+        stock_started_at, request_id, opening_manifest_hash
+      ) values (now(), 'a5400000-0000-4000-8000-0000000000e2', repeat('a', 32))$$,
     '23505',
+    'duplicate key value violates unique constraint "inventory_activation_pkey"',
     'a second activation row is refused'
   );
 
 select
-  is (
-    pg_temp.state_of (
-      $$update app.inventory_activation set stock_started_at = now()$$
-    ),
+  throws_ok (
+    $$update app.inventory_activation set stock_started_at = now()$$,
     '55000',
+    'app.inventory_activation is append-only; UPDATE is not allowed',
     'the activation row cannot be updated'
   );
 
@@ -4058,8 +4058,41 @@ select
   is_empty (
     $$select l.movement_id from app.order_cost_movement_links l
       join app.stock_movements m on m.id = l.movement_id
-      where m.source_type <> 'engine' or m.movement_type not in ('sale', 'waste')$$,
-    'links point only at engine sale and prepared-waste movements'
+      where (
+        (m.source_type = 'engine' and m.movement_type in ('sale', 'waste'))
+        or (
+          m.source_type = 'closed_period'
+          and m.movement_type = 'closed_period'
+          and m.item_id = l.item_id
+          and m.dependent_mode = 'original_key'
+          and m.dependent_role in ('reclass_out', 'reclass_in')
+          and m.quantity = 0
+          and (m.closed_bucket, m.closed_economic_kind) in (('cogs', 'sale'), ('waste', 'waste'))
+          and exists (
+            select 1
+            from app.dependent_operation_heads h
+            where h.id = m.dependent_operation_id
+              and h.operation_kind = 'reclassification'
+              and h.source_kind = 'order'
+              and h.source_id = l.order_id
+              and h.item_id = l.item_id
+          )
+          and (
+            select
+              count(*) = 2
+              and count(distinct sib.dependent_role) = 2
+              and coalesce(sum(sib.total_cost), 0) = 0
+            from app.order_cost_movement_links sl
+            join app.stock_movements sib on sib.id = sl.movement_id
+            where sl.application_id = l.application_id
+              and sl.order_id = l.order_id
+              and sl.item_id = l.item_id
+              and sib.dependent_operation_id = m.dependent_operation_id
+              and sib.dependent_role in ('reclass_out', 'reclass_in')
+          )
+        )
+      ) is not true$$,
+    'links point only at engine sale and prepared-waste movements or matched zero-net paired reclassification legs for the same order and item'
   );
 
 -- ---------------------------------------------------------------------------
@@ -4382,11 +4415,10 @@ select
   );
 
 select
-  is (
-    pg_temp.state_of (
-      $$update app.accounting_work_events set processed_at = now() where processed_at is not null$$
-    ),
+  throws_ok (
+    $$update app.accounting_work_events set processed_at = now() where processed_at is not null$$,
     '55000',
+    'app.accounting_work_events identity columns are immutable',
     'a processed event keeps its processed time'
   );
 
@@ -4739,8 +4771,8 @@ select
     $$select count(*) filter (where items = array['a5400000-0000-4000-8000-00000000000c']::uuid[]),
              count(*) filter (where items = array['a5400000-0000-4000-8000-00000000000d']::uuid[])
       from public.p54_replay_log$$,
-    $$values (3::bigint, 3::bigint)$$,
-    'each item is replayed once to retire and twice to post'
+    $$values (2::bigint, 2::bigint)$$,
+    'each item is valued and confirmed once across coupled retirement and reposting'
   );
 
 select
@@ -4916,7 +4948,7 @@ select
     $$insert into app.inventory_activation (stock_started_at, request_id, opening_manifest_hash)
       values (now(), gen_random_uuid(), repeat('a', 32))$$,
     '42501',
-    null::text,
+    'permission denied for table inventory_activation',
     'no API role can write the activation row'
   );
 

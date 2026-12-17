@@ -101,6 +101,9 @@ describe('runPosSync accounting drain', () => {
         async recordAccountingRecomputeTimeout() {
           throw new Error('must not be called');
         },
+        async recoverAccountingAttempt() {
+          return 'absent';
+        },
       },
     });
     expect(events).toEqual(['start', 'ingest', 'finish:ok', 'drain']);
@@ -131,6 +134,9 @@ describe('runPosSync accounting drain', () => {
         async recordAccountingRecomputeTimeout() {
           throw new Error('must not be called');
         },
+        async recoverAccountingAttempt() {
+          return 'absent';
+        },
       },
     });
     expect(events).toEqual(['start', 'ingest', 'finish:ok']);
@@ -155,6 +161,9 @@ describe('runPosSync accounting drain', () => {
         async recordAccountingRecomputeTimeout(attemptId, orderId, generation) {
           reported.push([attemptId, orderId, generation]);
           return 'recorded';
+        },
+        async recoverAccountingAttempt() {
+          return 'absent';
         },
       },
     });
@@ -190,6 +199,9 @@ describe('runPosSync accounting drain', () => {
         async recordAccountingRecomputeTimeout() {
           throw new Error('must not be called');
         },
+        async recoverAccountingAttempt() {
+          return 'absent';
+        },
       },
       logger: (line) => {
         if (line.startsWith('accounting drain')) {
@@ -217,6 +229,9 @@ describe('runPosSync accounting drain', () => {
           throw new Error('must not be called');
         },
         async recordAccountingRecomputeTimeout() {
+          throw new Error('must not be called');
+        },
+        async recoverAccountingAttempt() {
           throw new Error('must not be called');
         },
       },
@@ -271,6 +286,9 @@ describe('runPosSync accounting drain', () => {
           },
           async recordAccountingRecomputeTimeout() {
             throw new Error('must not be called');
+          },
+          async recoverAccountingAttempt() {
+            return 'absent';
           },
         },
       }),
