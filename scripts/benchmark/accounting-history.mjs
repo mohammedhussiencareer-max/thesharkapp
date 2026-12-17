@@ -203,6 +203,81 @@ values (1, '${anchor}')
 on conflict (id) do nothing;`;
 }
 
+function setupOwnerBodySql(anchor) {
+  return `insert into auth.users (
+  instance_id, id, aud, role, email, encrypted_password,
+  email_confirmed_at, confirmation_token, recovery_token,
+  email_change_token_new, email_change
+) values (
+  '00000000-0000-0000-0000-000000000000',
+  '${owner}',
+  'authenticated',
+  'authenticated',
+  'owner-bench@theshark.test',
+  '',
+  '2026-01-01 00:00:00+00',
+  '', '', '', ''
+) on conflict (id) do nothing;
+insert into app.owner (user_id)
+select '${owner}'
+where not exists (
+  select 1 from app.owner owner_row where owner_row.user_id = '${owner}'
+);
+${persistBuildAnchorSql(anchor)}`;
+}
+
+function setupOwnerSql(anchor) {
+  return `
+begin;
+${setupOwnerBodySql(anchor)}
+commit;
+`;
+}
+
+// Local-database-only benchmark helper. Sets app.accounting_window_watermark
+// back to the starting window of a separate synthetic history whose stock items
+// are disjoint from every previously built history.
+//
+// Why this is safe ONLY here and NEVER in the product:
+// - This script only targets the local Supabase Docker container resolved by
+//   containerName(), running as the local database owner.
+// - Each benchmark history uses its own synthetic stock_item IDs and never
+//   rewrites or reopens any prior history's closed periods; inside each single
+//   history the clock only moves forward, and by the end of the history the
+//   watermark advances back to today's window.
+// - In production, app.accounting_window_watermark must stay strictly monotonic
+//   so a regressed server clock can never reopen closed accounting periods.
+function rewindWatermarkForSeparateHistorySql(anchor, days) {
+  return `
+begin;
+do $$
+declare
+  v_target timestamptz := app.restatement_window_start(${openingAt(anchor, days)});
+begin
+  if not exists (
+    select 1
+    from pg_catalog.pg_roles role
+    join pg_catalog.pg_database db on db.datdba = role.oid
+    where db.datname = pg_catalog.current_database()
+      and role.rolname = session_user::text
+  ) then
+    raise exception 'watermark rewind requires the local database owner';
+  end if;
+  if pg_catalog.inet_client_addr() is not null
+    and not (pg_catalog.inet_client_addr() <<= inet '127.0.0.0/8'
+      or pg_catalog.inet_client_addr() <<= inet '::1/128') then
+    raise exception 'watermark rewind is allowed only on a local database';
+  end if;
+  update app.accounting_window_watermark
+  set window_start = least(window_start, v_target),
+    updated_at = pg_catalog.clock_timestamp()
+  where id = 1;
+end
+$$;
+commit;
+`;
+}
+
 function setupSql(anchor) {
   const agedSales = histories
     .map(
@@ -249,28 +324,9 @@ $$;`,
     .join('\n');
   return `
 begin;
-insert into auth.users (
-  instance_id, id, aud, role, email, encrypted_password,
-  email_confirmed_at, confirmation_token, recovery_token,
-  email_change_token_new, email_change
-) values (
-  '00000000-0000-0000-0000-000000000000',
-  '${owner}',
-  'authenticated',
-  'authenticated',
-  'owner-bench@theshark.test',
-  '',
-  '2026-01-01 00:00:00+00',
-  '', '', '', ''
-) on conflict (id) do nothing;
-insert into app.owner (user_id)
-select '${owner}'
-where not exists (
-  select 1 from app.owner owner_row where owner_row.user_id = '${owner}'
-);
+${setupOwnerBodySql(anchor)}
 ${claims()}
 ${agedSales}
-${persistBuildAnchorSql(anchor)}
 commit;
 `;
 }
@@ -286,6 +342,12 @@ begin;
 set statement_timeout = 0;
 set lock_timeout = 0;
 ${claims()}
+-- Pin before any ledger write so opening stock opens on day 0 of this history.
+select set_config(
+  'app.test_clock',
+  (${openingAt(anchor, history.days)})::text,
+  true
+);
 insert into app.stock_items (id, name, kind, base_unit, count_frequency)
 values ('${history.item}', 'bench ${history.name}', 'seafood', 'kg', 'daily');
 select app.set_item_loss(
@@ -2436,16 +2498,39 @@ async function run() {
     hasExistingFixtures,
   });
   process.stderr.write(`cairo day ${anchor}\n`);
-  await psqlCaptured(setupSql(anchor));
   let sortFailed = false;
   if (plan.runSorts) {
-    for (const history of sortHistories) {
+    // Create the owner and build anchor without posting real-clock deficits,
+    // then build sort histories from oldest (2-year) to newest (35-day) so the
+    // accounting window watermark only moves forward without any reset.
+    await psqlCaptured(setupOwnerSql(anchor));
+    const failedSortBuilds = new Set();
+    for (const history of [...sortHistories].reverse()) {
       process.stderr.write(`\nbuilding ${history.name}\n`);
       try {
-        const haveCatalog = await sortCatalogReady(history);
-        if (!haveCatalog) {
-          await psqlCaptured(sortBuildSql(history, anchor));
-        } else if (!(await sortSuffixReady(history))) {
+        if (!(await sortCatalogReady(history))) {
+          await psqlCaptured(sortHistorySql(history, anchor));
+        }
+      } catch (error) {
+        sortFailed = true;
+        failedSortBuilds.add(history.name);
+        rows.push({
+          name: history.name,
+          kind: 'sort-traversal',
+          error: String(error.message ?? error)
+            .replace(/\s+/g, ' ')
+            .slice(0, 500),
+        });
+        writeResults(rows);
+        process.stderr.write(`${history.name} failed: ${error.message}\n`);
+      }
+    }
+    await psqlCaptured(setupSql(anchor));
+    for (const history of sortHistories) {
+      if (failedSortBuilds.has(history.name)) continue;
+      process.stderr.write(`\nmeasuring ${history.name}\n`);
+      try {
+        if (!(await sortSuffixReady(history))) {
           await psqlCaptured(sortSuffixSql(history, anchor));
         }
         const measured = await psqlCaptured(sortMeasureSql(history, anchor));
@@ -2476,6 +2561,8 @@ async function run() {
       sortFailed = true;
       process.stderr.write(`${sortBuffersNote(rows)}\n`);
     }
+  } else {
+    await psqlCaptured(setupSql(anchor));
   }
   if (sortOnly) {
     const sortNote = sortBuffersNote(rows);
@@ -2488,7 +2575,12 @@ async function run() {
     try {
       if (history.name !== skipBuild) {
         const haveCatalog = resume && (await catalogReady(history));
-        if (!haveCatalog) await psqlCaptured(historySql(history, anchor));
+        if (!haveCatalog) {
+          await psqlCaptured(
+            rewindWatermarkForSeparateHistorySql(anchor, history.days),
+          );
+          await psqlCaptured(historySql(history, anchor));
+        }
         const already = haveCatalog ? await postedReceipts(history) : 0;
         const orders = history.days * history.perDay;
         const remaining = orders - (Number.isFinite(already) ? already : 0);
@@ -2582,7 +2674,9 @@ if (
 
 export {
   BENCH_META_SCHEMA,
+  setupOwnerSql,
   setupSql,
+  rewindWatermarkForSeparateHistorySql,
   historySql,
   postSql,
   persistBuildAnchorSql,

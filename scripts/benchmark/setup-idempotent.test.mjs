@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   BENCH_META_SCHEMA,
   setupSql,
+  rewindWatermarkForSeparateHistorySql,
   historySql,
   postSql,
   persistBuildAnchorSql,
@@ -793,7 +794,10 @@ test('sort build interruption between history commit and suffix commit is resuma
   const catalog = await psql(
     `select exists (select from app.stock_items where id = '${history.mixed}')`,
   );
-  if (catalog === 'f') await psql(sortHistorySql(history, anchor));
+  if (catalog === 'f') {
+    await psql(rewindWatermarkForSeparateHistorySql(anchor, history.days));
+    await psql(sortHistorySql(history, anchor));
+  }
   await assert.rejects(
     () => psql(sortMeasureSql(history, anchor).replace('commit;', 'rollback;')),
     /required committed sort suffix fixture is missing or incomplete/,
@@ -832,7 +836,10 @@ test('sort acceptance checks the committed suffix and reports the cut used by th
   const catalog = await psql(
     `select exists (select from app.stock_items where id = '${history.mixed}')`,
   );
-  if (catalog === 'f') await psql(sortBuildSql(history, anchor));
+  if (catalog === 'f') {
+    await psql(rewindWatermarkForSeparateHistorySql(anchor, history.days));
+    await psql(sortBuildSql(history, anchor));
+  }
 
   async function measure(fixture, clockOffset = null) {
     let sql = sortMeasureSql(fixture, anchor).replace('commit;', 'rollback;');
@@ -894,7 +901,10 @@ test('order day-end stop rolls back the last order with its count so resume writ
   const catalog = await psql(
     `select exists (select from app.stock_items where id = '${history.item}')`,
   );
-  if (catalog === 'f') await psql(historySql(history, anchor));
+  if (catalog === 'f') {
+    await psql(rewindWatermarkForSeparateHistorySql(anchor, history.days));
+    await psql(historySql(history, anchor));
+  }
 
   // Fail inside post_day_count on day 1's last order; order 2 must roll back with the count.
   const interruptedSql = postSql(history, anchor, {
@@ -978,7 +988,12 @@ test('sort build resumed after Cairo midnight reuses the persisted build anchor'
     const catalog = await psql(
       `select exists (select from app.stock_items where id = '${history.mixed}')`,
     );
-    if (catalog === 'f') await psql(sortBuildSql(history, prevDayAnchor));
+    if (catalog === 'f') {
+      await psql(
+        rewindWatermarkForSeparateHistorySql(prevDayAnchor, history.days),
+      );
+      await psql(sortBuildSql(history, prevDayAnchor));
+    }
 
     const persistedAnchor = await psql(
       `select anchor from ${BENCH_META_SCHEMA}.bench_build_state where id = 1;`,
@@ -1042,7 +1057,12 @@ test('resume metadata tables are not in public and deny API-role read and write 
   const catalog = await psql(
     `select exists (select from app.stock_items where id = '${history.mixed}')`,
   );
-  if (catalog === 'f') await psql(sortBuildSql(history, prevDayAnchor));
+  if (catalog === 'f') {
+    await psql(
+      rewindWatermarkForSeparateHistorySql(prevDayAnchor, history.days),
+    );
+    await psql(sortBuildSql(history, prevDayAnchor));
+  }
 
   // Verify public schema has no benchmark metadata tables and that API roles
   // cannot read or write bench_build_state, bench_sort_results, or
