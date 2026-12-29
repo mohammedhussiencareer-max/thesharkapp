@@ -1888,6 +1888,7 @@ create table app.source_classification_intervals (
   waste_reason text null,
   report_class text null,
   operation_id bigint null references app.dependent_operation_heads (id) on delete restrict,
+  ended_movement_id bigint null,
   constraint source_classification_intervals_range_chk check (
     (
       effective_to_at is null
@@ -1908,6 +1909,8 @@ create table app.source_classification_intervals (
 );
 
 comment on table app.source_classification_intervals is 'Time-and-position classification intervals for an accounting source and item.';
+
+comment on column app.source_classification_intervals.ended_movement_id is 'Null while the interval belongs to the current entry of the source. When everything recognized was taken back and the source is posted again, the newest movement id before that posting: movements up to it keep reading this interval, later ones never see it.';
 
 create index source_classification_intervals_scope_idx on app.source_classification_intervals (
   source_kind,
@@ -4000,7 +4003,8 @@ create function app.ensure_source_class_interval (
   p_bucket text,
   p_waste_reason text,
   p_report_class text,
-  p_operation_id bigint default null
+  p_operation_id bigint,
+  p_movement_id bigint
 ) returns void language plpgsql security definer
 set
   search_path = ''
@@ -4018,11 +4022,34 @@ begin
     return;
   end if;
 
+  -- A posting for a source with nothing recognized any more is a new entry of that
+  -- source. The intervals so far belong to the movements before it: they keep them,
+  -- and the new entry starts with its own, also when it is dated earlier.
+  if p_movement_id is not null
+  and coalesce(
+    (
+      select sum(c.quantity)
+      from app.recognized_contribution c
+      where c.source_kind = p_source_kind
+        and c.source_id = p_source_id
+        and c.item_id = p_item_id
+    ),
+    0
+  ) = 0 then
+    update app.source_classification_intervals
+    set ended_movement_id = p_movement_id - 1
+    where source_kind = p_source_kind
+      and source_id = p_source_id
+      and item_id = p_item_id
+      and ended_movement_id is null;
+  end if;
+
   select i.* into v_open
   from app.source_classification_intervals i
   where i.source_kind = p_source_kind
     and i.source_id = p_source_id
     and i.item_id = p_item_id
+    and i.ended_movement_id is null
     and i.effective_to_at is null
   order by i.effective_from_at desc, i.effective_from_pos desc, i.id desc
   limit 1;
@@ -4081,7 +4108,8 @@ create function app.resolve_source_class (
   p_pos bigint,
   p_fallback_bucket text,
   p_fallback_reason text,
-  p_fallback_report text
+  p_fallback_report text,
+  p_movement_id bigint
 ) returns table (bucket text, waste_reason text, report_class text) language plpgsql stable security definer
 set
   search_path = ''
@@ -4095,6 +4123,15 @@ begin
     where i.source_kind = p_source_kind
       and i.source_id = p_source_id
       and i.item_id = p_item_id
+      -- The entry that p_movement_id belongs to; without a movement the current one.
+      and i.ended_movement_id is not distinct from (
+        select min(own.ended_movement_id)
+        from app.source_classification_intervals own
+        where own.source_kind = p_source_kind
+          and own.source_id = p_source_id
+          and own.item_id = p_item_id
+          and own.ended_movement_id >= p_movement_id
+      )
       and (
         p_at is null
         or (i.effective_from_at, i.effective_from_pos) <= (p_at, coalesce(p_pos, 9223372036854775807::bigint))
@@ -4263,6 +4300,7 @@ app.ensure_source_class_interval (
   text,
   text,
   text,
+  bigint,
   bigint
 ),
 app.resolve_source_class (
@@ -4273,7 +4311,8 @@ app.resolve_source_class (
   bigint,
   text,
   text,
-  text
+  text,
+  bigint
 ),
 app.add_recompute_source_diff (text, text, uuid, text, text, text, numeric),
 app.compute_dependent_return_vector (numeric, numeric, jsonb)
@@ -8222,7 +8261,8 @@ begin
       v_inflow.event_position,
       v_def_meta.init_bucket,
       v_def_meta.init_reason,
-      v_def_meta.init_report
+      v_def_meta.init_report,
+      v_pair.deficit_movement_id
     ) rc;
 
     v_bucket := app.closed_sort_cover_bucket (
@@ -11421,7 +11461,7 @@ begin
       );
 
       perform app.ensure_source_class_interval (
-        'order', p_order_id, v_item, v_change, v_hist_move, 'cogs', null, null, null
+        'order', p_order_id, v_item, v_change, v_hist_move, 'cogs', null, null, null, v_hist_move
       );
       perform app.adjust_recognized_class (
         'order', p_order_id, v_item, 'cogs', null, null, v_qty, -v_total, v_hist_run.id, v_change
@@ -16960,7 +17000,8 @@ begin
               from app.resolve_source_class (
                 v_pend_eff.source_kind, v_pend_eff.source_id, v_pend_d.item_id,
                 p_occurred_at, coalesce(v_inflow_event_pos, p_movement_id),
-                v_pend_d.initial_bucket, v_pend_d.initial_waste_reason, v_pend_d.initial_report_class
+                v_pend_d.initial_bucket, v_pend_d.initial_waste_reason, v_pend_d.initial_report_class,
+                v_pend_d.movement_id
               ) c;
 
               perform app.add_recompute_source_diff (
@@ -17036,7 +17077,8 @@ begin
       cross join lateral app.resolve_source_class (
         de.source_kind, de.source_id, d.item_id,
         p_occurred_at, coalesce(v_inflow_event_pos, p_movement_id),
-        d.initial_bucket, d.initial_waste_reason, d.initial_report_class
+        d.initial_bucket, d.initial_waste_reason, d.initial_report_class,
+        d.movement_id
       ) cls
       where cp.inflow_movement_id = p_movement_id
         and cp.settlement_kind = 'fifo'
@@ -17849,6 +17891,7 @@ begin
     null,
     null,
     null,
+    null,
     null
   ) rc;
 
@@ -17981,6 +18024,7 @@ begin
         where i.source_kind = p_source_kind
           and i.source_id = p_source_id
           and i.item_id = p_item_id
+          and i.ended_movement_id is null
           and i.effective_to_at is null
         order by i.effective_from_at desc, i.effective_from_pos desc, i.id desc
         limit 1;
@@ -18355,6 +18399,7 @@ begin
       where i.source_kind = p_source_kind
         and i.source_id = p_source_id
         and i.item_id = p_item_id
+        and i.ended_movement_id is null
         and i.effective_to_at is null
       order by i.effective_from_at desc, i.effective_from_pos desc, i.id desc
       limit 1;
@@ -18417,7 +18462,7 @@ begin
       perform app.ensure_source_class_interval (
         p_source_kind, p_source_id, p_item_id,
         v_change, v_op_event,
-        p_target_bucket, p_target_reason, p_target_report, v_op_id
+        p_target_bucket, p_target_reason, p_target_report, v_op_id, null
       );
 
       v_reclass_event := v_op_event;
@@ -18650,7 +18695,7 @@ begin
     perform app.ensure_source_class_interval (
       p_source_kind, p_source_id, p_item_id,
       v_change, v_add_event,
-      p_target_bucket, p_target_reason, p_target_report, null
+      p_target_bucket, p_target_reason, p_target_report, null, v_move
     );
 
     perform app.adjust_recognized_class (
@@ -19258,7 +19303,8 @@ begin
   where sci.source_kind = p_source_kind
     and sci.source_id = p_source_id
     and sci.item_id = any (p_item_ids)
-    -- An older generation keeps the class of what it booked.
+    -- An older entry of the source keeps the class of what it booked.
+    and sci.ended_movement_id is null
     and not exists (
       select 1
       from app.dependent_operation_heads h
@@ -22070,6 +22116,24 @@ begin
           and (
             v_prev_app.occurred_at < app.restatement_window_start ()
             or v_any_live_closed
+            -- The clock of the POS can run ahead of this server. Then a decision
+            -- can stand on the day before the order: that day closes first, and
+            -- from then on the decision can only be corrected, not taken back.
+            or (
+              coalesce(pg_catalog.array_length(v_live_phys_ids, 1), 0) > 0
+              and exists (
+                select
+                  1
+                from
+                  app.dependent_operation_heads h
+                where
+                  h.source_kind = 'order'
+                  and h.source_id = p_order_id
+                  and h.cancelled_at is null
+                  and h.economic_at < app.restatement_window_start ()
+                  and app.effect_follows_base (h.item_id, app.dependent_first_movement (h.id), v_live_phys_ids)
+              )
+            )
             or (
               coalesce(pg_catalog.array_length(v_live_phys_ids, 1), 0) = 0
               and exists (
@@ -31627,7 +31691,8 @@ begin
       from app.resolve_source_class (
         v_def_src_kind, v_def_src_id, p_deficit.item_id,
         p_inflow.occurred_at, p_inflow.event_position,
-        p_deficit.initial_bucket, p_deficit.initial_waste_reason, p_deficit.initial_report_class
+        p_deficit.initial_bucket, p_deficit.initial_waste_reason, p_deficit.initial_report_class,
+        p_deficit.movement_id
       ) c;
     else
       v_bucket := app.closed_sort_cover_bucket (p_deficit.movement_id, p_deficit.initial_bucket);
@@ -34198,7 +34263,7 @@ begin
         perform app.ensure_source_class_interval (
           v_ctx.source_kind, v_ctx.source_id, v_posted.item_id,
           v_posted.occurred_at, coalesce(v_posted.event_position, v_posted.id),
-          v_bucket, v_reason, v_report, null
+          v_bucket, v_reason, v_report, null, v_posted.id
         );
 
         perform app.adjust_recognized_class (

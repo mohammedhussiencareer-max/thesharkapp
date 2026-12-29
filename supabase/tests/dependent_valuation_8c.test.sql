@@ -14340,10 +14340,10 @@ select
               'app.adjust_recognized_class(text,text,uuid,text,text,text,numeric,numeric,bigint,timestamp with time zone)'::regprocedure
             ),
             (
-              'app.ensure_source_class_interval(text,text,uuid,timestamp with time zone,bigint,text,text,text,bigint)'::regprocedure
+              'app.ensure_source_class_interval(text,text,uuid,timestamp with time zone,bigint,text,text,text,bigint,bigint)'::regprocedure
             ),
             (
-              'app.resolve_source_class(text,text,uuid,timestamp with time zone,bigint,text,text,text)'::regprocedure
+              'app.resolve_source_class(text,text,uuid,timestamp with time zone,bigint,text,text,text,bigint)'::regprocedure
             ),
             (
               'app.add_recompute_source_diff(text,text,uuid,text,text,text,numeric)'::regprocedure
@@ -14393,10 +14393,10 @@ select
                     'app.adjust_recognized_class(text,text,uuid,text,text,text,numeric,numeric,bigint,timestamp with time zone)'::regprocedure
                   ),
                   (
-                    'app.ensure_source_class_interval(text,text,uuid,timestamp with time zone,bigint,text,text,text,bigint)'::regprocedure
+                    'app.ensure_source_class_interval(text,text,uuid,timestamp with time zone,bigint,text,text,text,bigint,bigint)'::regprocedure
                   ),
                   (
-                    'app.resolve_source_class(text,text,uuid,timestamp with time zone,bigint,text,text,text)'::regprocedure
+                    'app.resolve_source_class(text,text,uuid,timestamp with time zone,bigint,text,text,text,bigint)'::regprocedure
                   ),
                   (
                     'app.add_recompute_source_diff(text,text,uuid,text,text,text,numeric)'::regprocedure
