@@ -3032,6 +3032,9 @@ isOneToOne: true
 "closed_required_value":
 { Args: { "p_recognized_amount": number,"p_recognized_qty": number,"p_required_qty": number,"p_unit": number }; Returns: number
                            },
+"closed_sort_cover_bucket":
+{ Args: { "p_bucket": string,"p_deficit_movement_id": number }; Returns: string
+                           },
 "closed_sort_state":
 { Args: { "p_at": string,"p_item_id": string }; Returns: {
               "has_uncovered_deficit": boolean,"on_hand_qty": number,"on_hand_value": number
@@ -3062,6 +3065,11 @@ isOneToOne: true
                            },
 "costing_timestamptz_text":
 { Args: { "p_at": string }; Returns: string
+                           },
+"count_net_quantities":
+{ Args: { "p_from": string,"p_item_id": string,"p_to": string }; Returns: {
+              "inflow": number,"outflow": number
+            }[]
                            },
 "count_sync_scope_covered":
 { Args: { "p_counted_at": string }; Returns: boolean
@@ -3113,11 +3121,17 @@ isOneToOne: true
 "delete_unit_conversion":
 { Args: { "p_expected_base_unit": string,"p_expected_factor": number,"p_item_id": string,"p_unit": string }; Returns: undefined
                            },
+"dependent_bucket_weights":
+{ Args: { "p_change": string,"p_doc_at": string,"p_item_id": string }; Returns: (number)[]
+                           },
 "dependent_current_date_event_position":
 { Args: { "p_item_id": string,"p_occurred_at": string,"p_run_id": number }; Returns: number
                            },
 "dependent_current_date_piece_position":
 { Args: { "p_op_rank": number,"p_slot": number }; Returns: number
+                           },
+"dependent_first_movement":
+{ Args: { "p_operation_id": number }; Returns: number
                            },
 "dependent_op_publish_order":
 { Args: Record<PropertyKey, never>; Returns: {
@@ -3146,6 +3160,9 @@ isOneToOne: true
                            },
 "economic_on_hand_as_of":
 { Args: { "p_at": string,"p_item_id": string }; Returns: number
+                           },
+"effect_follows_base":
+{ Args: { "p_effect_id": number,"p_item_id": string,"p_retired_ids": (number)[] }; Returns: boolean
                            },
 "engine_outflow_lines":
 { Args: { "p_event_position": number,"p_keep_application_id": number,"p_movement_type": string,"p_occurred_at": string,"p_requirements": Json,"p_shift_id": string,"p_source_id": string }; Returns: Json
@@ -3670,12 +3687,6 @@ isOneToOne: true
 "profit_bucket":
 { Args: { "p_type": Database["app"]['Enums']["movement_type"] }; Returns: string
                            },
-"propagate_replayed_sort_share":
-{ Args: { "p_cause": string,"p_change": string,"p_depth": number,"p_doc_at": string,"p_item_id": string,"p_run_id": number,"p_shift": string,"p_sort": number,"p_source_id": string,"p_source_kind": string,"p_visited": (string)[] }; Returns: undefined
-                           },
-"propagate_replayed_sort_share_internal":
-{ Args: { "p_batch_id"?: string,"p_cause": string,"p_change": string,"p_dependent_operation_id": number,"p_depth": number,"p_doc_at": string,"p_event_position": number,"p_item_id": string,"p_piece_position": number,"p_run_id": number,"p_shift": string,"p_sort": number,"p_source_id": string,"p_source_kind": string,"p_visited": (string)[] }; Returns: undefined
-                           },
 "publish_replayed_dependents":
 { Args: { "p_cause": string }; Returns: undefined
                            },
@@ -4077,7 +4088,7 @@ isOneToOne: true
 { Args: { "p_text": string }; Returns: boolean
                            },
 "unwind_source_effects":
-{ Args: { "p_item_ids": (string)[],"p_retire_batch": string,"p_source_id": string,"p_source_kind": string,"p_waste_chain"?: string }; Returns: undefined
+{ Args: { "p_item_ids": (string)[],"p_retire_batch": string,"p_retired_ids": (number)[],"p_source_id": string,"p_source_kind": string,"p_waste_chain": string }; Returns: undefined
                            },
 "update_recipe":
 { Args: { "p_active": boolean,"p_expected_active": boolean,"p_expected_name": string,"p_name": string,"p_recipe_id": string,"p_request_id": string }; Returns: Json
