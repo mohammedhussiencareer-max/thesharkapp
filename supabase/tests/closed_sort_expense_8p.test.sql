@@ -329,6 +329,16 @@ $$;
 
 -- Opening of A and B is 200 of the total: pg_temp.gap () counts them on both sides.
 -- ---- 1. The size was wasted, the cover arrives, the waste turns out to be a mistake
+create function pg_temp.waste_days (p_item text) returns text language sql as $$
+  select string_agg(to_char(d.day, 'MM-DD') || ' ' || d.amount, ', ' order by d.day)
+  from (
+    select (coalesce(t.occurred_at, sm.occurred_at) at time zone 'Africa/Cairo')::date as day, -sum(sm.total_cost) as amount
+    from app.stock_movements sm left join app.stock_movements t on t.id = sm.adjusts_movement_id
+    where sm.item_id = pg_temp.id (p_item) and coalesce(sm.posting_bucket, sm.closed_bucket, app.profit_bucket(coalesce(t.movement_type, sm.movement_type))) = 'waste'
+    group by 1
+  ) d where d.amount <> 0;
+$$;
+
 savepoint s;
 
 do $$
@@ -533,6 +543,109 @@ select
     '[weights] sale, waste, count and sort weigh the same whatever was saved first'
   );
 
+-- The span is open at its start and closed at its end. In a running walk the count
+-- weighs what the walk requires, not what the ledger still holds.
+create temp table t_span (n int, name text, o numeric, i numeric) on
+commit
+drop;
+
+do $$
+declare v_rows jsonb := '[]'; v_c record;
+begin
+  begin
+    perform pg_temp.at('2026-11-09 16:00:00+00');
+    perform pg_temp.count('2026-11-09 15:00:00+00', '{"A": 8}');
+    select a.count_id, a.line_no into strict v_c from app.stock_count_anchors a where a.item_id = pg_temp.id ('A') order by a.counted_at desc limit 1;
+
+    for v_c in
+      select v_c.count_id, v_c.line_no, s.* from (values
+        (1, 'from the instant of the count', '2026-11-09 15:00:00+00'::timestamptz, '2026-11-09 16:00:00+00'::timestamptz, null::numeric),
+        (2, 'to the instant of the count', '2026-11-09 14:00:00+00', '2026-11-09 15:00:00+00', null),
+        (3, 'the walk requires a larger shortage', '2026-11-09 14:00:00+00', '2026-11-09 16:00:00+00', -3),
+        (4, 'the walk requires a surplus', '2026-11-09 14:00:00+00', '2026-11-09 16:00:00+00', 1),
+        (5, 'the walk requires nothing', '2026-11-09 14:00:00+00', '2026-11-09 16:00:00+00', 0),
+        (6, 'the walk is over', '2026-11-09 14:00:00+00', '2026-11-09 16:00:00+00', null)
+      ) s (n, name, lo, hi, required)
+      order by s.n
+    loop
+      delete from ledger_scratch.recompute_anchor;
+      if v_c.required is not null then
+        insert into ledger_scratch.recompute_anchor (anchor_ord, count_id, line_no, item_id, counted_at, actual_qty, required_qty)
+        values (1, v_c.count_id, v_c.line_no, pg_temp.id ('A'), '2026-11-09 15:00:00+00', 8, v_c.required);
+      end if;
+      perform set_config('app.replay_in_walk', case when v_c.required is null then '' else '1' end, true);
+      v_rows := v_rows || (select jsonb_build_object('n', v_c.n, 'name', v_c.name, 'o', q.outflow, 'i', q.inflow)
+        from app.count_net_quantities (pg_temp.id ('A'), v_c.lo, v_c.hi) q);
+    end loop;
+    raise exception using errcode = 'P0R01', message = 'undo';
+  exception when sqlstate 'P0R01' then null;
+  end;
+  insert into t_span select r.* from jsonb_populate_recordset (null::t_span, v_rows) r;
+end;
+$$;
+
+select
+  is (
+    (
+      select
+        string_agg(
+          format(
+            '%s %s/%s',
+            t.name,
+            t.o::numeric(20, 2),
+            t.i::numeric(20, 2)
+          ),
+          '; '
+          order by
+            t.n
+        )
+      from
+        t_span t
+    ),
+    'from the instant of the count 0.00/0.00; to the instant of the count 2.00/0.00; the walk requires a larger shortage 3.00/0.00; the walk requires a surplus 0.00/1.00; the walk requires nothing 0.00/0.00; the walk is over 2.00/0.00',
+    '[weights] what one count of the span weighs, at both ends and in a running walk'
+  );
+
+-- An entry of two items: an effect on one of them is compared with the rows of that item.
+create temp table t_follow (res text) on
+commit
+drop;
+
+do $$
+declare v_a bigint; v_between bigint; v_b bigint; v_res text;
+begin
+  begin
+    perform pg_temp.at('2026-11-09 16:00:00+00');
+    perform pg_temp.waste('2026-11-09 10:00:00+00', 'A', 1);
+    select max(id) into v_a from app.stock_movements where item_id = pg_temp.id ('A');
+    perform pg_temp.waste('2026-11-09 11:00:00+00', 'B', 1);
+    select max(id) into v_between from app.stock_movements where item_id = pg_temp.id ('B');
+    perform pg_temp.waste('2026-11-09 12:00:00+00', 'B', 1);
+    select max(id) into v_b from app.stock_movements where item_id = pg_temp.id ('B');
+    v_res := format('older %s, itself %s, newer %s, other item %s',
+      app.effect_follows_base (pg_temp.id ('B'), v_between, array[v_a, v_b]),
+      app.effect_follows_base (pg_temp.id ('B'), v_b, array[v_a, v_b]),
+      app.effect_follows_base (pg_temp.id ('B'), v_b + 1, array[v_a, v_b]),
+      app.effect_follows_base (pg_temp.id ('A'), v_between, array[v_a, v_b]));
+    raise exception using errcode = 'P0R01', message = 'undo';
+  exception when sqlstate 'P0R01' then null;
+  end;
+  insert into t_follow values (v_res);
+end;
+$$;
+
+select
+  is (
+    (
+      select
+        f.res
+      from
+        t_follow f
+    ),
+    'older f, itself f, newer t, other item t',
+    '[weights] an effect belongs to a retired entry only when it is newer than the rows of its own item'
+  );
+
 -- ---- 4. Another delivery takes the place of the cover, at another price
 do $$
 declare v_way text; v_doc text; v_rows jsonb := '[]'; v_row jsonb;
@@ -597,16 +710,6 @@ begin
   v_doc := pg_temp.correct(v_doc, '2026-11-11 11:00:00+00', '{"A": 2, "B": 1}');
   create temp table t_doc on commit drop as select v_doc as id;
 end;
-$$;
-
-create function pg_temp.waste_days (p_item text) returns text language sql as $$
-  select string_agg(to_char(d.day, 'MM-DD') || ' ' || d.amount, ', ' order by d.day)
-  from (
-    select (coalesce(t.occurred_at, sm.occurred_at) at time zone 'Africa/Cairo')::date as day, -sum(sm.total_cost) as amount
-    from app.stock_movements sm left join app.stock_movements t on t.id = sm.adjusts_movement_id
-    where sm.item_id = pg_temp.id (p_item) and coalesce(sm.posting_bucket, sm.closed_bucket, app.profit_bucket(coalesce(t.movement_type, sm.movement_type))) = 'waste'
-    group by 1
-  ) d where d.amount <> 0;
 $$;
 
 select
@@ -710,6 +813,357 @@ select
     '[aged waste, removed] a second walk writes nothing'
   );
 
+rollback to savepoint d;
+
+do $$
+begin
+  perform pg_temp.at('2026-12-14 12:00:00+00');
+  update t_doc set id = pg_temp.correct(id, '2026-11-11 11:00:00+00', '{"A": 2, "B": 3}');
+end;
+$$;
+
+select
+  is (
+    pg_temp.waste_days ('B') || ' | ' || pg_temp.stock () || ' | ' || pg_temp.gap () || ' ' || pg_temp.r0_both_noop () || ' ' || (
+      select
+        count(*)
+      from
+        app.audit_accounting_state ()
+    ),
+    '11-09 10.00, 11-10 -10.00, 11-11 30.00 | M 10.00/100.00 A 8.00/80.00 B 7.00/70.00 | 0.00 true 0',
+    '[aged waste, more] a larger quantity stands on the day of the living entry'
+  );
+
+rollback to savepoint s;
+
+-- The same with a changed reason in the first life: that change is an effect of the
+-- entry that was given back, not of the one that is moved now.
+create function pg_temp.reason (
+  p_doc text,
+  p_at timestamptz,
+  p_lines jsonb,
+  p_reason text
+) returns text language sql as $$
+  select set_config('app.t_change_chosen', '', true);
+  select app.record_waste (gen_random_uuid (), jsonb_strip_nulls(jsonb_build_object('predecessor_id', p_doc, 'occurred_at', p_at, 'reason_code', p_reason, 'explanation', case when p_reason = 'other' then 'x' end,
+    'lines', (select jsonb_agg(jsonb_build_object('item_id', pg_temp.id (e.key), 'quantity', e.value #>> '{}', 'unit', 'kg') order by e.key) from jsonb_each(p_lines) e)))) ->> 'document_id';
+$$;
+
+create function pg_temp.reasons (p_item text) returns text language sql as $$
+  select string_agg(format('%s %s', c.waste_reason, c.amount), ', ' order by c.waste_reason)
+  from (
+    select r.waste_reason, sum(r.amount) as amount
+    from app.recognized_class_amounts r
+    where r.item_id = pg_temp.id (p_item) group by 1
+  ) c where c.amount <> 0;
+$$;
+
+do $$
+declare v_doc text;
+begin
+  perform pg_temp.at('2026-11-09 12:00:00+00');
+  v_doc := pg_temp.reason(null, '2026-11-08 12:00:00+00', '{"A": 2}', 'spoilage');
+  v_doc := pg_temp.reason(v_doc, '2026-10-02 12:00:00+00', '{"A": 2, "B": 1}', 'spoilage');
+  perform pg_temp.at('2026-11-09 13:00:00+00');
+  v_doc := pg_temp.reason(v_doc, '2026-10-02 12:00:00+00', '{"A": 2, "B": 1}', 'other');
+  perform pg_temp.at('2026-11-10 12:00:00+00');
+  v_doc := pg_temp.reason(v_doc, '2026-11-10 11:00:00+00', '{"A": 2}', 'other');
+  perform pg_temp.at('2026-11-11 12:00:00+00');
+  v_doc := pg_temp.reason(v_doc, '2026-11-11 11:00:00+00', '{"A": 2, "B": 1}', 'other');
+  perform pg_temp.at('2026-12-14 12:00:00+00');
+  v_doc := pg_temp.reason(v_doc, '2026-11-12 11:00:00+00', '{"A": 2, "B": 1}', 'other');
+end;
+$$;
+
+select
+  is (
+    pg_temp.waste_days ('B') || ' | ' || pg_temp.reasons ('B'),
+    '11-09 10.00, 11-10 -10.00, 11-12 10.00 | other 10.00',
+    '[aged reason] the living entry moves, the closed days keep what they had'
+  );
+
+select
+  is (
+    pg_temp.gap () || ' ' || pg_temp.r0_both_noop () || ' ' || (
+      select
+        count(*)
+      from
+        app.audit_accounting_state ()
+    ),
+    '0.00 true 0',
+    '[aged reason] every pound is accounted for, a second walk writes nothing, the audit is quiet'
+  );
+
+rollback to savepoint s;
+
+-- The same with an order of the POS. The return of its first life is no return of the
+-- order that is moved, opened again or enlarged now.
+create function pg_temp.sync_pos (
+  p_shifts jsonb,
+  p_orders jsonb,
+  p_scope jsonb default null
+) returns bigint language plpgsql as $$
+declare
+  v_run_id bigint;
+begin
+  v_run_id := app.start_pos_sync_run (
+    case
+      when p_scope is not null then 'window35'
+      else 'recent'
+    end
+  );
+  perform app.ingest_pos_batch (v_run_id, p_shifts, p_orders, p_scope);
+  perform app.finish_pos_sync_run (v_run_id, 'ok', '{}'::jsonb, '');
+  update app.pos_sync_runs r
+  set
+    started_at = greatest(
+      r.started_at,
+      clock_timestamp(),
+      coalesce(
+        (select max(cr.prepared_at) from app.stock_count_requests cr),
+        r.started_at
+      ) + interval '1 second',
+      coalesce(
+        (select max(s.close_recorded_at) from app.pos_shifts s),
+        r.started_at
+      ) + interval '1 second'
+    ),
+    finished_at = greatest(
+      r.finished_at,
+      clock_timestamp(),
+      coalesce(
+        (select max(cr.prepared_at) from app.stock_count_requests cr),
+        r.finished_at
+      ) + interval '1 second',
+      coalesce(
+        (select max(s.close_recorded_at) from app.pos_shifts s),
+        r.finished_at
+      ) + interval '1 second'
+    )
+  where
+    r.id = v_run_id;
+  return v_run_id;
+end;
+$$;
+
+create function pg_temp.drain_accounting () returns void language plpgsql as $$
+declare
+  v_res jsonb;
+  v_head jsonb;
+  v_i integer := 0;
+begin
+  loop
+    v_i := v_i + 1;
+    perform set_config('app.t_change_chosen', '', true);
+    exit when v_i > 60;
+    if exists (
+      select 1 from app.accounting_rederive_spans where completed_at is null
+    ) then
+      v_res := app.run_accounting_work (gen_random_uuid (), 1, null, null);
+      continue;
+    end if;
+    v_head := app.accounting_next_work () -> 'head';
+    exit when v_head is null;
+    v_res := app.run_accounting_work (
+      gen_random_uuid (),
+      1,
+      v_head ->> 'order_id',
+      (v_head ->> 'work_generation')::integer
+    );
+    if v_res ->> 'status' in ('empty', 'busy', 'sync_running', 'not_activated') then
+      exit;
+    end if;
+  end loop;
+end;
+$$;
+
+create function pg_temp.map_item (
+  p_pos_item_id text,
+  p_stock_item_id uuid,
+  p_qty_per_basis text default '1'
+) returns void language plpgsql as $$
+declare
+  v_tok text;
+  v_change_id bigint;
+begin
+  insert into app.costing_changes (request_id, kind, payload, result)
+  values (gen_random_uuid (), 'owner', '{}'::jsonb, '{}'::jsonb)
+  returning id into v_change_id;
+
+  if not exists (
+    select 1
+    from app.item_loss_versions
+    where item_id = p_stock_item_id
+      and superseded_change_id is null
+  ) then
+    insert into app.item_loss_versions (effective_from, created_change_id, item_id, loss_pct)
+    values ('2000-01-01 00:00:00+00', v_change_id, p_stock_item_id, 0);
+  end if;
+
+  v_tok := app.pos_base_schedule (p_pos_item_id, '["none"]'::jsonb) ->> 'token';
+  perform app.set_pos_option_policy (
+    gen_random_uuid (),
+    p_pos_item_id,
+    '["none"]'::jsonb,
+    '2026-01-01 00:00:00+00',
+    null,
+    'none_expected',
+    v_tok,
+    '8p'
+  );
+
+  v_tok := app.packaging_base_schedule (p_pos_item_id, '["none"]'::jsonb) ->> 'token';
+  perform app.set_base_packaging (
+    gen_random_uuid (),
+    p_pos_item_id,
+    '["none"]'::jsonb,
+    '2026-01-01 00:00:00+00',
+    null,
+    '{"none": true}'::jsonb,
+    v_tok,
+    '8p'
+  );
+
+  v_tok := app.pos_base_schedule (p_pos_item_id, '["none"]'::jsonb) ->> 'token';
+  perform app.set_pos_base_mapping (
+    gen_random_uuid (),
+    p_pos_item_id,
+    '["none"]'::jsonb,
+    '2026-01-01 00:00:00+00',
+    null,
+    jsonb_build_object(
+      'stock_item_id', p_stock_item_id::text,
+      'quantity_per_basis', p_qty_per_basis,
+      'unit', 'kg'
+    ),
+    v_tok,
+    '8p'
+  );
+
+  if jsonb_array_length(
+    coalesce(app.packaging_order_type_schedule ('hall') -> 'entries', '[]'::jsonb)
+  ) = 0 then
+    v_tok := app.packaging_order_type_schedule ('hall') ->> 'token';
+    perform app.set_order_type_packaging (
+      gen_random_uuid (),
+      'hall',
+      '2026-01-01 00:00:00+00',
+      null,
+      '{"none": true}'::jsonb,
+      v_tok,
+      '8p'
+    );
+  end if;
+end;
+$$;
+
+-- One order of the POS as it stands now. p_lines: {"A": 2, "B": 1}, or an order that is open again.
+create function pg_temp.sell (
+  p_at timestamptz,
+  p_lines jsonb,
+  p_revision integer,
+  p_status text default 'complete'
+) returns void language plpgsql as $$
+begin
+  perform set_config('app.t_change_chosen', '', true);
+  perform pg_temp.sync_pos (
+    jsonb_build_array(jsonb_build_object('id', 'shift-8p', 'opened_at', '2026-10-02T08:00:00Z', 'closed_at', '2026-10-02T22:00:00Z', 'is_active', false,
+      'pos_update_time', '2026-10-02T22:00:00Z', 'transactions', '[]'::jsonb)),
+    jsonb_build_array(jsonb_build_object('id', 'order-8p', 'order_number', 8001, 'shift_id', 'shift-8p', 'status', p_status, 'order_type', 'hall', 'payment_type', 'cash',
+      'ordered_at', p_at, 'subtotal', 100, 'discount', 0, 'tax', 0, 'service_tax', 0, 'delivery_fee', 0, 'total', 100,
+      'financial_revision', p_revision, 'last_financial_operation_key', 'op-' || p_revision, 'pos_update_time', current_setting('app.test_clock')::timestamptz,
+      'content_hash', repeat(substr(md5(p_revision::text), 1, 2), 32),
+      'lines', (select jsonb_agg(jsonb_build_object('line_id', 'l-' || e.key, 'item_id', 'dish-' || e.key, 'item_name', 'dish-' || e.key, 'size_name', null, 'quantity', e.value,
+        'unit_price', 0, 'line_total', 0, 'options', '[]'::jsonb) order by e.key) from jsonb_each(p_lines) e))),
+    null
+  );
+  perform pg_temp.drain_accounting ();
+end;
+$$;
+
+create function pg_temp.cost_days (p_item text) returns text language sql as $$
+  select string_agg(to_char(d.day, 'MM-DD') || ' ' || d.amount, ', ' order by d.day)
+  from (
+    select (coalesce(t.occurred_at, sm.occurred_at) at time zone 'Africa/Cairo')::date as day, -sum(sm.total_cost) as amount
+    from app.stock_movements sm left join app.stock_movements t on t.id = sm.adjusts_movement_id
+    where sm.item_id = pg_temp.id (p_item) and coalesce(sm.posting_bucket, sm.closed_bucket, app.profit_bucket(coalesce(t.movement_type, sm.movement_type))) = 'cogs'
+    group by 1
+  ) d where d.amount <> 0;
+$$;
+
+create temp table t_order (way text, res text) on
+commit
+drop;
+
+do $$
+declare v_way text; v_res text;
+begin
+  perform pg_temp.map_item ('dish-A', pg_temp.id ('A'));
+  perform pg_temp.map_item ('dish-B', pg_temp.id ('B'));
+  foreach v_way in array array['as it was', 'moved', 'open again', 'more'] loop
+    begin
+      perform pg_temp.at('2026-11-09 12:00:00+00');
+      perform pg_temp.sell('2026-11-08 12:00:00+00', '{"A": 2}', 1);
+      perform pg_temp.sell('2026-10-02 12:00:00+00', '{"A": 2, "B": 1}', 2);
+      perform pg_temp.at('2026-11-10 12:00:00+00');
+      perform pg_temp.sell('2026-11-10 11:00:00+00', '{"A": 2}', 3);
+      perform pg_temp.at('2026-11-11 12:00:00+00');
+      perform pg_temp.sell('2026-11-11 11:00:00+00', '{"A": 2, "B": 1}', 4);
+      if v_way <> 'as it was' then
+        perform pg_temp.at('2026-12-14 12:00:00+00');
+        perform pg_temp.sell(case when v_way = 'moved' then '2026-11-12 11:00:00+00' else '2026-11-11 11:00:00+00' end::timestamptz,
+          case when v_way = 'more' then '{"A": 2, "B": 3}' else '{"A": 2, "B": 1}' end::jsonb, 5, case when v_way = 'open again' then 'active' else 'complete' end);
+      end if;
+      v_res := format('B %s | %s | gap %s, quiet %s, audit %s', pg_temp.cost_days ('B'), pg_temp.stock (), pg_temp.gap (), pg_temp.r0_both_noop (),
+        (select count(*) from app.audit_accounting_state ()));
+      raise exception using errcode = 'P0R01', message = 'undo';
+    exception when sqlstate 'P0R01' then null;
+    end;
+    insert into t_order values (v_way, v_res);
+  end loop;
+end;
+$$;
+
+select
+  is (
+    (
+      select
+        o.res
+      from
+        t_order o
+      where
+        o.way = e.way
+    ),
+    e.res || ' | gap 0.00, quiet t, audit 0',
+    '[aged order] ' || e.way
+  )
+from
+  (
+    values
+      (
+        1,
+        'as it was',
+        'B 11-09 10.00, 11-10 -10.00, 11-11 10.00 | M 10.00/100.00 A 8.00/80.00 B 9.00/90.00'
+      ),
+      (
+        2,
+        'moved',
+        'B 11-09 10.00, 11-10 -10.00, 11-12 10.00 | M 10.00/100.00 A 8.00/80.00 B 9.00/90.00'
+      ),
+      (
+        3,
+        'open again',
+        'B 11-09 10.00, 11-10 -10.00 | M 10.00/100.00 A 10.00/100.00 B 10.00/100.00'
+      ),
+      (
+        4,
+        'more',
+        'B 11-09 10.00, 11-10 -10.00, 11-11 30.00 | M 10.00/100.00 A 8.00/80.00 B 7.00/70.00'
+      )
+  ) e (n, way, res)
+order by
+  e.n;
+
 rollback to savepoint s;
 
 -- ---- 6. A shortage of a closed day is booked once
@@ -774,6 +1228,36 @@ select
     pg_temp.count ('2026-10-02 10:00:00+00', '{"B": 9}'),
     'posted',
     '[old count] another item can be counted at that instant'
+  );
+
+-- A count of a closed day that finds what the book says leaves nothing to book.
+select
+  is (
+    pg_temp.count ('2026-10-02 10:00:00+00', '{"M": 10}'),
+    'posted',
+    '[old count, no difference] the count of a closed day is posted'
+  );
+
+select
+  throws_ok (
+    $$select pg_temp.count('2026-10-02 10:00:00+00', '{"M": 9}')$$,
+    'P0001',
+    'back-dated movement not supported yet',
+    '[old count, no difference] another count of that instant is refused'
+  );
+
+select
+  is (
+    pg_temp.count ('2026-11-09 08:00:00+00', '{"M": 9}'),
+    'posted',
+    '[old count, no difference] a late count of a day between is an ordinary count'
+  );
+
+select
+  is (
+    pg_temp.bal (pg_temp.id ('M')),
+    '9.000000/90.00/10.000000',
+    '[old count, no difference] that books its shortage'
   );
 
 select

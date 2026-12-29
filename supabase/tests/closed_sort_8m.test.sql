@@ -365,6 +365,69 @@ select
     '[S0, C0] the same after the day of the sort entry closed'
   );
 
+-- The same shortage taken by other closed entries: the difference of the later
+-- purchase stays in the class of the entry. Only a closed sort gives it to the cost of goods.
+create function pg_temp.play_costs (p_steps jsonb) returns text language plpgsql as $$
+declare
+  v_step jsonb;
+  v_state text;
+begin
+  begin
+    for v_step in select value from jsonb_array_elements(p_steps) loop
+      perform pg_temp.enter (v_step);
+    end loop;
+    select pg_temp.balances () || ' ' || string_agg(k || '=' || coalesce((
+      select -sum(sm.total_cost) from app.stock_movements sm
+      left join app.stock_movements target on target.id = sm.adjusts_movement_id
+      where coalesce(sm.posting_bucket, sm.closed_bucket, app.profit_bucket (coalesce(target.movement_type, sm.movement_type))) = k
+    ), 0)::numeric(14, 2), ' ' order by k) || ' ' || coalesce(pg_temp.fault (), 'sound')
+    into v_state
+    from unnest(array['cogs', 'waste', 'count']) k;
+    raise exception 'undo' using errcode = 'ZZ001';
+  exception when sqlstate 'ZZ001' then null;
+  end;
+  return v_state;
+end;
+$$;
+
+select
+  is (
+    pg_temp.play_costs (
+      '[
+    ["sort", "2026-11-09 12:00:00+00", "2026-10-02T10:00:00Z", {"L": "5"}, "5"],
+    ["waste", "2026-11-09 13:00:00+00", "2026-11-08T10:00:00Z", "M", "10"],
+    ["purchase", "2026-11-10 12:00:00+00", "2026-11-10T10:00:00Z", "M", "5", "150"]
+  ]'
+    ),
+    'M=0.00/0.00 L=5.00/50.00 S=0.00/0.00 cogs=100.00 count=0.00 waste=100.00 sound',
+    '[S0] the closed sort was short of 5: 150 - 50 is cost of goods'
+  );
+
+select
+  is (
+    pg_temp.play_costs (
+      '[
+    ["waste", "2026-11-09 12:00:00+00", "2026-10-02T10:00:00Z", "M", "15"],
+    ["purchase", "2026-11-10 12:00:00+00", "2026-11-10T10:00:00Z", "M", "5", "150"]
+  ]'
+    ),
+    'M=0.00/0.00 L=0.00/0.00 S=0.00/0.00 cogs=0.00 count=0.00 waste=250.00 sound',
+    '[S0] a closed waste that was short of 5 stays waste: 100 + 150'
+  );
+
+select
+  is (
+    pg_temp.play_costs (
+      '[
+    ["waste", "2026-11-09 12:00:00+00", "2026-11-08T10:00:00Z", "M", "8"],
+    ["count", "2026-11-09 13:00:00+00", "2026-10-02T10:00:00Z", "M", "3"],
+    ["purchase", "2026-11-10 12:00:00+00", "2026-11-10T10:00:00Z", "M", "5", "150"]
+  ]'
+    ),
+    'M=0.00/0.00 L=0.00/0.00 S=0.00/0.00 cogs=0.00 count=170.00 waste=80.00 sound',
+    '[S0] a closed count that was short of 5 stays a count difference: 20 + 150'
+  );
+
 -- Any mix of entries around closed and open sorts. A refused entry is skipped.
 create temp table shape (
   kind text primary key,
