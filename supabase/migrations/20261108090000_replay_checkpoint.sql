@@ -11829,7 +11829,9 @@ begin
     if pg_catalog.pg_relation_size('ledger_scratch.recompute_anchor'::regclass) > 0 then
       delete from ledger_scratch.recompute_anchor where anchor_ord is not null;
     end if;
-    if pg_catalog.pg_relation_size('ledger_scratch.replay_resume'::regclass) > 262144 then
+    -- Kept small: with fresh statistics the planner reads this table through its
+    -- key, and then every dead row costs one read.
+    if pg_catalog.pg_relation_size('ledger_scratch.replay_resume'::regclass) > 32768 then
       begin
         lock table ledger_scratch.replay_resume in access exclusive mode nowait;
         truncate ledger_scratch.replay_resume;

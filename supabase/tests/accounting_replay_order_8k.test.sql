@@ -2065,6 +2065,59 @@ select
     '[8k-FIX6-4-bloat-guard] resumed replay with 1500 historical + 1 new anchor stays < 500 buffers under large durable-table growth and dead-tuple bloat'
   );
 
+-- The same budget with fresh statistics. The planner then reads replay_resume
+-- through its key, and every dead row that was left in the table costs one read.
+-- So replay_prepare_tables must empty that table before it grows.
+analyze ledger_scratch.replay_resume;
+
+analyze ledger_scratch.recompute_bal;
+
+truncate t8k_fix6_4_bloat;
+
+do $measure_8k_stats$
+declare
+  v_plan text := '';
+  v_line text;
+begin
+  for v_line in execute
+    $ex$
+    explain (analyze, buffers)
+    select app.replay_execute (
+      array['8f000000-0000-4000-8000-000000f64001'::uuid],
+      '[]'::jsonb,
+      gen_random_uuid (),
+      false
+    )
+    $ex$
+  loop
+    v_plan := v_plan || v_line || e'\n';
+  end loop;
+
+  insert into t8k_fix6_4_bloat (replay_buf, anchors_loaded, resumed)
+  values (
+    app.replay_plan_shared_buffers (v_plan),
+    (select count(*) from ledger_scratch.recompute_anchor where item_id = '8f000000-0000-4000-8000-000000f64001'),
+    exists (
+      select 1 from ledger_scratch.replay_resume
+      where item_id = '8f000000-0000-4000-8000-000000f64001'
+        and checkpoint_id is not null
+    )
+  );
+end;
+$measure_8k_stats$;
+
+select
+  is (
+    (
+      select
+        jsonb_build_array(resumed, anchors_loaded, replay_buf < 500)
+      from
+        t8k_fix6_4_bloat
+    ),
+    '[true, 1, true]'::jsonb,
+    '[8k-FIX6-4-bloat-guard] the same resumed replay stays < 500 buffers when the work tables have fresh statistics'
+  );
+
 -- The walk marker is given back on every way out of the walk.
 select
   ok (
