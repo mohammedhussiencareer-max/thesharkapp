@@ -1255,7 +1255,7 @@ select
     $$select on_hand_qty, on_hand_value, avg_cost
       from app.item_balances
       where item_id = '10000000-0000-4000-8000-000000000012'$$,
-    $$values (1.000000::numeric(20,6), 100.34::numeric(14,2), 100.333333::numeric(20,6))$$,
+    $$values (1.000000::numeric(20,6), 100.34::numeric(14,2), 100.340000::numeric(20,6))$$,
     'Rounding: piaster remainder stays on on_hand_value (100.34 = 301.00 - 160.53 - 40.13)'
   );
 

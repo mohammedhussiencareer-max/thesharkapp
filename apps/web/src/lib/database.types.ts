@@ -285,17 +285,23 @@ isOneToOne: false
                   ]
                 },"closed_period_sources": {
                   Row: {
-                    "closed_cause_id": string,"movement_id": number,"reason_code": string | null,"report_class": string | null,"source_id": string,"source_kind": string,"unwinds_movement_id": number | null,"waste_chain_id": string | null
+                    "closed_cause_id": string,"dependent_operation_id": number | null,"movement_id": number,"reason_code": string | null,"report_class": string | null,"source_id": string,"source_kind": string,"unwinds_movement_id": number | null,"waste_chain_id": string | null
                   }
                   ComputedFields: never
                   Insert: {
-                    "closed_cause_id": string,"movement_id": number,"reason_code"?: string | null,"report_class"?: string | null,"source_id": string,"source_kind": string,"unwinds_movement_id"?: number | null,"waste_chain_id"?: string | null
+                    "closed_cause_id": string,"dependent_operation_id"?: number | null,"movement_id": number,"reason_code"?: string | null,"report_class"?: string | null,"source_id": string,"source_kind": string,"unwinds_movement_id"?: number | null,"waste_chain_id"?: string | null
                   }
                   Update: {
-                    "closed_cause_id"?: string,"movement_id"?: number,"reason_code"?: string | null,"report_class"?: string | null,"source_id"?: string,"source_kind"?: string,"unwinds_movement_id"?: number | null,"waste_chain_id"?: string | null
+                    "closed_cause_id"?: string,"dependent_operation_id"?: number | null,"movement_id"?: number,"reason_code"?: string | null,"report_class"?: string | null,"source_id"?: string,"source_kind"?: string,"unwinds_movement_id"?: number | null,"waste_chain_id"?: string | null
                   }
                   Relationships: [
                     {
+      foreignKeyName: "closed_period_sources_dependent_operation_id_fkey"
+      columns: ["dependent_operation_id"]
+isOneToOne: false
+      referencedRelation: "dependent_operation_heads"
+      referencedColumns: ["id"]
+    },{
       foreignKeyName: "closed_period_sources_movement_id_fkey"
       columns: ["movement_id"]
 isOneToOne: true
@@ -2955,6 +2961,9 @@ isOneToOne: true
 "assert_accounting_window_watermark":
 { Args: { "p_window_start": string }; Returns: string
                            },
+"assert_c0_write_allowed":
+{ Args: { "p_context": string,"p_occurred_at": string }; Returns: undefined
+                           },
 "assert_count_barrier":
 { Args: { "p_item_ids": (string)[],"p_occurred_at": (string)[],"p_set": (string)[] }; Returns: undefined
                            },
@@ -3101,6 +3110,17 @@ isOneToOne: true
 "delete_unit_conversion":
 { Args: { "p_expected_base_unit": string,"p_expected_factor": number,"p_item_id": string,"p_unit": string }; Returns: undefined
                            },
+"dependent_current_date_event_position":
+{ Args: { "p_item_id": string,"p_occurred_at": string,"p_run_id": number }; Returns: number
+                           },
+"dependent_current_date_piece_position":
+{ Args: { "p_op_rank": number,"p_slot": number }; Returns: number
+                           },
+"dependent_op_publish_order":
+{ Args: Record<PropertyKey, never>; Returns: {
+              "consumed_events": (number)[],"economic_at": string,"event_position": number,"is_mutable": boolean,"item_id": string,"new_basis_qty": number,"new_cap_allocation": number,"new_effective_receipt": number,"new_held_effect": number,"new_reclass_value": number,"new_signed_source": number,"op_rank": number,"operation_id": number,"operation_kind": string,"piece_position": number,"post_at_t_change": boolean,"receipt_movement_id": number,"source_id": string,"source_kind": string
+            }[]
+                           },
 "disposition_class_of":
 { Args: { "p_ctx": Json,"p_total": number }; Returns: string
                            },
@@ -3226,6 +3246,9 @@ isOneToOne: true
 "invalidate_checkpoints_from":
 { Args: { "p_at": string,"p_item_id": string,"p_reason": string }; Returns: undefined
                            },
+"is_authorized_historical_run":
+{ Args: Record<PropertyKey, never>; Returns: boolean
+                           },
 "is_owner":
 { Args: Record<PropertyKey, never>; Returns: boolean
                            },
@@ -3292,7 +3315,7 @@ isOneToOne: true
 { Args: { "p_revision_id": number }; Returns: undefined
                            },
 "open_accounting_posting":
-{ Args: { "p_cause": string,"p_entry": string,"p_report_class"?: string,"p_source_id"?: string,"p_source_kind"?: string,"p_waste_reason"?: string }; Returns: string
+{ Args: { "p_cause": string,"p_entry": string,"p_historical_authorized"?: boolean,"p_report_class"?: string,"p_source_id"?: string,"p_source_kind"?: string,"p_waste_reason"?: string }; Returns: string
                            },
 "opening_activation_review":
 { Args: { "p_after_id"?: string,"p_limit"?: number }; Returns: Json
@@ -3647,6 +3670,9 @@ isOneToOne: true
 "propagate_replayed_sort_share":
 { Args: { "p_cause": string,"p_change": string,"p_depth": number,"p_doc_at": string,"p_item_id": string,"p_run_id": number,"p_shift": string,"p_sort": number,"p_source_id": string,"p_source_kind": string,"p_visited": (string)[] }; Returns: undefined
                            },
+"propagate_replayed_sort_share_internal":
+{ Args: { "p_cause": string,"p_change": string,"p_dependent_operation_id": number,"p_depth": number,"p_doc_at": string,"p_event_position": number,"p_item_id": string,"p_piece_position": number,"p_run_id": number,"p_shift": string,"p_sort": number,"p_source_id": string,"p_source_kind": string,"p_visited": (string)[] }; Returns: undefined
+                           },
 "publish_replayed_dependents":
 { Args: { "p_cause": string }; Returns: undefined
                            },
@@ -3781,6 +3807,9 @@ isOneToOne: true
 "replay_certify_cut_before":
 { Args: { "p_before_at": string,"p_item_ids": (string)[] }; Returns: undefined
                            },
+"replay_check_resumed_conservation":
+{ Args: { "p_base_on_hand_qty": number,"p_base_on_hand_value": number,"p_cut_occurred_at": string,"p_item_id": string,"p_max_movement_id": number,"p_on_hand_qty": number,"p_on_hand_value": number,"p_probe_enabled": boolean }; Returns: string
+                           },
 "replay_checkpoint_digest":
 { Args: { "p_anchor_count": number,"p_avg_cost": number,"p_cost_known": boolean,"p_cut_occurred_at": string,"p_has_uncovered_deficit": boolean,"p_item_id": string,"p_max_movement_id": number,"p_on_hand_qty": number,"p_on_hand_value": number }; Returns: string
                            },
@@ -3803,6 +3832,9 @@ isOneToOne: true
                            },
 "replay_keeps_certified_piece":
 { Args: { "p_at": string,"p_item": string }; Returns: boolean
+                           },
+"replay_load_item_suffix":
+{ Args: { "p_before_sort_at": string,"p_cut_before_at": string,"p_cut_occurred_at": string,"p_item_id": string,"p_max_movement_id": number }; Returns: undefined
                            },
 "replay_note_probe_ms":
 { Args: Record<PropertyKey, never>; Returns: undefined

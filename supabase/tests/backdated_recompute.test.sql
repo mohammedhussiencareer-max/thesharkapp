@@ -1483,7 +1483,7 @@ select
     $$values (
       2::numeric(20, 6),
       266.67::numeric(14, 2),
-      round(400::numeric / 3, 6)::numeric(20, 6)
+      round(266.67::numeric / 2, 6)::numeric(20, 6)
     )$$,
     'same-instant count, purchase, and sale land at 2 / 266.67'
   );
@@ -1815,7 +1815,7 @@ select
     $$values (
       18::numeric(20, 6),
       (3900::numeric - round(3900::numeric / 19, 2))::numeric(14, 2),
-      round(3900::numeric / 19, 6)::numeric(20, 6),
+      round((3900::numeric - round(3900::numeric / 19, 2)) / 18, 6)::numeric(20, 6),
       -100.00::numeric(14, 2),
       -round(3900::numeric / 19, 2)::numeric(14, 2)
     )$$,

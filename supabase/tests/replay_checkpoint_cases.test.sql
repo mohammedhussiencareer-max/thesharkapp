@@ -351,32 +351,100 @@ select
     'cap overflow lands in COGS when the other buckets are empty'
   );
 
--- A negative on-hand value is not pulled up to zero.
+-- Under V0, a negative on-hand value with matching open deficit (-5/-50, uncovered 50)
+-- stays pinned at -sum(uncovered) = -50: a zero-quantity -10 correction holds 0 on stock
+-- (neither pulled up to 0 nor pushed to -60) and spills -10 to COGS.
+with
+  m as (
+    insert into
+      app.stock_movements (
+        batch_id,
+        item_id,
+        movement_type,
+        occurred_at,
+        quantity,
+        unit_cost,
+        total_cost,
+        is_provisional
+      )
+    values
+      (
+        'c5200000-0000-4000-8000-000000000031',
+        'c5200000-0000-4000-8000-000000000003',
+        'sale',
+        '2026-09-01 08:00:00+00',
+        -5,
+        10,
+        -50,
+        true
+      )
+    returning
+      id
+  )
 insert into
-  app.item_balances (item_id, on_hand_qty, on_hand_value, avg_cost)
+  app.provisional_deficits (
+    movement_id,
+    item_id,
+    qty_uncovered,
+    provisional_unit_cost,
+    value_uncovered
+  )
+select
+  m.id,
+  'c5200000-0000-4000-8000-000000000003',
+  5,
+  10,
+  50
+from
+  m;
+
+insert into
+  app.item_balances (
+    item_id,
+    on_hand_qty,
+    on_hand_value,
+    avg_cost,
+    has_uncovered_deficit
+  )
 values
   (
     'c5200000-0000-4000-8000-000000000003',
     -5,
     -50,
-    0
+    10,
+    true
   );
 
 select
   is (
-    (
-      app.closed_allocation (
-        'c5200000-0000-4000-8000-000000000003',
-        null,
-        -10,
-        0,
-        0,
-        '2026-09-01 08:00:00+00',
-        '2026-11-14 08:00:00+00'
-      ) ->> 'held'
-    )::numeric,
-    -10::numeric,
-    'a provisional negative value is not capped up to zero'
+    jsonb_build_object(
+      'held',
+      (
+        app.closed_allocation (
+          'c5200000-0000-4000-8000-000000000003',
+          null,
+          -10,
+          0,
+          0,
+          '2026-09-01 08:00:00+00',
+          '2026-11-14 08:00:00+00'
+        ) ->> 'held'
+      )::numeric,
+      'cogs',
+      (
+        app.closed_allocation (
+          'c5200000-0000-4000-8000-000000000003',
+          null,
+          -10,
+          0,
+          0,
+          '2026-09-01 08:00:00+00',
+          '2026-11-14 08:00:00+00'
+        ) ->> 'cogs'
+      )::numeric
+    ),
+    jsonb_build_object('held', 0, 'cogs', -10),
+    'under V0 a zero-quantity correction on negative stock holds 0 (keeps -sum(uncovered)) and spills -10 to COGS'
   );
 
 select
@@ -461,6 +529,38 @@ select
   );
 
 -- An old closed shift does not receive a cause posted now.
+-- Seed positive stock on hand so inventory-only closed corrections are held on stock under V0.
+insert into
+  app.stock_movements (
+    batch_id,
+    item_id,
+    movement_type,
+    occurred_at,
+    quantity,
+    unit_cost,
+    total_cost
+  )
+values
+  (
+    'c5200000-0000-4000-8000-000000000041',
+    'c5200000-0000-4000-8000-000000000004',
+    'purchase',
+    '2026-08-01 08:00:00+00',
+    10,
+    10,
+    100
+  );
+
+insert into
+  app.item_balances (item_id, on_hand_qty, on_hand_value, avg_cost)
+values
+  (
+    'c5200000-0000-4000-8000-000000000004',
+    10,
+    100,
+    10
+  );
+
 insert into
   app.pos_shifts (
     id,

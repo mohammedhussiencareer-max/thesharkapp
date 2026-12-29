@@ -6030,7 +6030,12 @@ select
     )
   );
 
--- Backdate Day 42 purchase 5@1 (5/5) between partial and full returns (A=+495, stock 0/216, waste 6/-111).
+-- Backdate Day 42 purchase 5@1 (5/5) between partial and full returns.
+-- Under V0: Day 41 partial return 4/256 cancels D1 4/40 (Q6 P-V = 40-256 = -216 -> H=K=-216,
+-- COGS +216), leaving stock -5/-500 (D2 5/500). Day 42 buy 5@1 settles D2 (A=+495 -> waste 6/-111)
+-- and leaves stock 0/0.00 (no +216 residual). Day 43 full void has receipt 0, F=-111 which caps
+-- at W=0 -> H=0, K=+111 (COGS -111), closing stock at 6/0.00. Conservation: purchases 105 =
+-- stock 0 + waste 0 + COGS (216 - 111 = 105).
 select
   pg_temp.buy (
     '8c000000-0000-4000-8000-00000000011a',
@@ -6042,8 +6047,8 @@ select
 select
   is (
     pg_temp.bal ('8c000000-0000-4000-8000-00000000011a'),
-    '[6,105,17.5,false]'::jsonb,
-    '[F11a] uncapped negative return closes stock at 6/105 (avg 17.50)'
+    '[6,0,0,false]'::jsonb,
+    '[F11a] under V0 negative return caps at W=0 and closes stock at 6/0.00 (avg 0)'
   );
 
 select
@@ -6068,8 +6073,8 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000011a'
         and h.operation_kind = 'return'
     ),
-    '[[4,256,0,0,0],[6,0,-111,-111,0]]'::jsonb,
-    '[F11a] partial 4/256 unchanged; full void has receipt 0, F=-111, H=-111, K=0'
+    '[[4,256,0,-216,-216],[6,0,-111,0,111]]'::jsonb,
+    '[F11a] partial 4/256 has Q6 H=K=-216; full void has receipt 0, F=-111, H=0, K=+111'
   );
 
 select
@@ -6287,13 +6292,13 @@ select
     (
       select
         jsonb_build_array(
-          sm.quantity,
-          sm.total_cost,
-          sm.posting_bucket,
-          sm.dependent_role,
-          sm.dependent_mode,
-          sm.settlement_event_id is null,
-          sm.cover_inflow_movement_id is null,
+          sum(sm.quantity),
+          sum(sm.total_cost),
+          bool_and(sm.posting_bucket = 'cogs'),
+          bool_and(sm.dependent_role = 'cap_allocation'),
+          bool_and(sm.dependent_mode = 'cap_offset'),
+          bool_and(sm.settlement_event_id is null),
+          bool_and(sm.cover_inflow_movement_id is null),
           pg_temp.rec_amt (
             'waste',
             (
@@ -6311,9 +6316,18 @@ select
       where
         sm.item_id = '8c000000-0000-4000-8000-00000000011b'
         and sm.dependent_role = 'cap_allocation'
+        and sm.dependent_operation_id = (
+          select
+            h.id
+          from
+            app.dependent_operation_heads h
+          where
+            h.item_id = '8c000000-0000-4000-8000-00000000011b'
+            and h.quantity_intent = 5
+        )
     ),
-    '[0,61,"cogs","cap_allocation","cap_offset",true,true,0,true]'::jsonb,
-    '[F11b] cap_offset +61.00 posts to COGS with 0 qty, no pair FK, 0 source-recognition effect, balanced'
+    '[0,61,true,true,true,true,true,0,true]'::jsonb,
+    '[F11b] cap_offset +61.00 net posts to COGS with 0 qty, no pair FK, 0 source-recognition effect, balanced'
   );
 
 -- ============================================================================
@@ -6454,6 +6468,12 @@ select
     '[F11c] zero-value 6/0 receipt allocates Q6 own_source (1/100, A=0) first, then FIFO (2/200, A=+200)'
   );
 
+-- Under V0: Day 41 partial return 4/256 cancels D1 4/40 (Q6 P-V=-216 -> COGS +216, stock -5/-500).
+-- Day 41.5 sale 2@100 -> D_other 2/200 (COGS +200, stock -7/-700). Day 42 buy 4@0.50 (2.00) covers
+-- 4/400 of D2 (A=+398 -> waste 6/-14, stock -3/-300). Day 43 void 6/0 covers D2 1/100 via Q6
+-- (P-V = +100) and D_other 2/200 via FIFO (A=+200, COGS -200), bringing stock to 3/0.00 before F=-14;
+-- F=-14 caps at W=0 -> held_F=0, H = +100 + 0 = +100, K = H - F = +114 (COGS -114), stock 3/0.00.
+-- Conservation: purchases 102 = stock 0 + waste 0 + COGS (216 + 200 - 200 - 114 = 102).
 select
   is (
     (
@@ -6481,8 +6501,8 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000011c'
         and h.quantity_intent = 6
     ),
-    '[0,-14,-14,0,0,true]'::jsonb,
-    '[F11c] after Q6+FIFO on 6/0 receipt, signed F=-14.00 applies cleanly with recognized waste 0.00'
+    '[0,-14,100,114,0,true]'::jsonb,
+    '[F11c] under V0 after Q6(+100)+FIFO(+200) on 6/0 receipt, F=-14 caps at W=0 (H=100, K=114), waste 0.00'
   );
 
 -- ============================================================================
@@ -6532,7 +6552,9 @@ set
     doc1
   );
 
--- Day 41: partial return 12 -> 7 (5/102.50, Q6 cancels D1 5/176, stock -5/-123.50, waste 7/143.50).
+-- Day 41: partial return 12 -> 7 (5/102.50, Q6 cancels D1 5/176.00; symmetric Q6
+-- reconciliation posts P - V = 176.00 - 102.50 = +73.50 as K = +73.50, COGS -73.50,
+-- leaving stock -5/-50.00 = -uncovered(D2 5/50.00), waste 7/143.50).
 select
   pg_temp.pin_time ('2026-11-11 12:00:00+00');
 
@@ -6549,7 +6571,10 @@ set
     doc2
   );
 
--- Day 42: partial return 7 -> 1 (6/123.00, Q6 cancels D2 5/50, q_after=+1, W=-0.50, F=0 -> H=+0.50, K=+0.50).
+-- Day 42: partial return 7 -> 1 (6/123.00 @ 20.50/unit). Q6 cancels D2 5/50.00 using
+-- 5 returned units (102.50), leaving 1/20.50 on shelf. Symmetric Q6 reconciliation posts
+-- P - V = 50.00 - 102.50 = -52.50 as H = K = -52.50 (COGS +52.50 at Day 42's key).
+-- Stock: 1/20.50 (avg 20.50). Waste: 1/20.50. Conservation: 20.50 + (-73.50 + 52.50) + 20.50 = 20.00.
 select
   pg_temp.pin_time ('2026-11-12 12:00:00+00');
 
@@ -6570,8 +6595,8 @@ select
 select
   is (
     pg_temp.bal ('8c000000-0000-4000-8000-00000000013a'),
-    '[1,0,0,false]'::jsonb,
-    '[F13a] positive qty with intermediate W=-0.50 and F=0 caps to stock 1/0.00 (avg 0)'
+    '[1,20.5,20.5,false]'::jsonb,
+    '[F13a] symmetric Q6 reconciliation (V0): Day 41 K=+73.50, Day 42 K=-52.50 -> stock 1/20.50 (avg 20.50)'
   );
 
 select
@@ -6601,8 +6626,8 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000013a'
         and h.quantity_intent = 6
     ),
-    '[123,0,0.5,0.5,20.5,true]'::jsonb,
-    '[F13a] return head records receipt=123, F=0, H=+0.50, K=+0.50; recognized waste stays 20.50 (zero cap credit)'
+    '[123,0,-52.5,-52.5,20.5,true]'::jsonb,
+    '[F13a] Day 42 return head records receipt=123, F=0, H=-52.50, K=-52.50 (COGS +52.50); recognized waste 20.50'
   );
 
 -- ============================================================================
@@ -6666,7 +6691,10 @@ set
     doc2
   );
 
--- Day 42: partial return 7 -> 3 (4/82.00, q_after=-1 <= 0, W=-41.50, F=0 -> H=0, K=0).
+-- Day 42: partial return 7 -> 3 (4/82.00 @ 20.50/unit). Q6 cancels 4 of D2 (4/40.00)
+-- using 4/82.00; symmetric Q6 reconciliation posts P - V = 40.00 - 82.00 = -42.00 as
+-- H = K = -42.00 (COGS +42.00 at Day 42's key). Stock: -1/-10.00 (avg 10, D2 1/10 open).
+-- Waste: 3/61.50. Conservation: 61.50 + (-73.50 + 42.00) + (-10.00) = 20.00.
 select
   pg_temp.pin_time ('2026-11-12 12:00:00+00');
 
@@ -6687,8 +6715,8 @@ select
 select
   is (
     pg_temp.bal ('8c000000-0000-4000-8000-00000000013b'),
-    '[-1,-41.5,10,true]'::jsonb,
-    '[F13b] nonpositive qty control keeps signed provisional negative stock -1/-41.50'
+    '[-1,-10,10,true]'::jsonb,
+    '[F13b] symmetric Q6 reconciliation (V0): Day 41 K=+73.50, Day 42 K=-42.00 -> stock -1/-10.00 (D2 1/10 open)'
   );
 
 select
@@ -6717,8 +6745,8 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000013b'
         and h.quantity_intent = 4
     ),
-    '[82,0,0,0,61.5]'::jsonb,
-    '[F13b] nonpositive qty control keeps H=0, K=0 and recognized waste 61.50'
+    '[82,0,-42,-42,61.5]'::jsonb,
+    '[F13b] Day 42 return head records receipt=82, F=0, H=-42.00, K=-42.00 (COGS +42.00); recognized waste 61.50'
   );
 
 -- ============================================================================
@@ -14316,6 +14344,13 @@ begin
   );
 end;
 $measure_fix6_4$;
+
+select
+  diag (
+    'FIX6-4-anchor-history buffers=' || replay_buf::text
+  )
+from
+  t_fix6_4_anchor;
 
 select
   is (

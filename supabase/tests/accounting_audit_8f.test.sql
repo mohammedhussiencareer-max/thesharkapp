@@ -1293,6 +1293,11 @@ select
       );
       update app.item_balances
       set on_hand_qty = on_hand_qty + 1,
+        avg_cost = case
+          when on_hand_qty + 1 > 0 and on_hand_value >= 0
+            then round(on_hand_value / (on_hand_qty + 1), 6)
+          else avg_cost
+        end,
         last_occurred_at = greatest(last_occurred_at, '2026-12-26 12:00:00+00')
       where item_id = 'f3000000-0000-4000-8000-000000000003';
       set local session_replication_role = origin;

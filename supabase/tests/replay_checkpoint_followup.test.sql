@@ -1,5 +1,42 @@
 -- Follow-up defects. Dates come from one anchor, and the owner pin is that
 -- same instant, so in-window and closed stay put on any day. Synthetic ids.
+-- Clear dead tuples left by earlier test files before measuring shared buffers
+-- (must run outside the pgTAP transaction block).
+vacuum
+analyze app.stock_movements,
+app.item_balances,
+app.provisional_deficits,
+app.open_deficit_queue,
+app.replay_checkpoints,
+app.replay_checkpoint_deficits,
+app.replay_checkpoint_invalidations,
+app.accounting_piece_keys,
+app.movement_value_heads,
+app.deficit_settlements,
+app.deficit_settlement_events,
+app.deficit_settlement_event_deltas,
+app.deficit_settlement_effects,
+app.dependent_operation_heads,
+app.dependent_operation_class_amounts,
+app.stock_count_anchors,
+app.stock_count_postings,
+app.stock_count_lines,
+app.stock_items,
+app.purchases,
+app.purchase_lines,
+app.period_revisions,
+app.accounting_runs,
+app.sort_batches,
+app.sort_batch_lines,
+app.closed_period_sources,
+app.movement_attributions,
+app.recognized_class_amounts,
+ledger_scratch.accounting_run_context,
+ledger_scratch.recompute_row,
+ledger_scratch.recompute_bal,
+ledger_scratch.recompute_def,
+ledger_scratch.recompute_effect;
+
 begin;
 
 select
@@ -2310,14 +2347,16 @@ select
   ok (
     (
       select
-        document.batch_id is not null
+        document.batch_id is null
+        and document.retire_batch_id is null
+        and document.predecessor_id is not null
         and not document.is_void
       from
         app.waste_documents document
       where
         document.request_id = 'f6e00000-0000-4000-8000-000000000222'
     ),
-    'an explanation-only closed correction inserts with a batch'
+    'an explanation-only closed correction inserts with null batch_id and retire_batch_id'
   );
 
 -- (h2) A reason change of a zero-cost line still inserts the document.
