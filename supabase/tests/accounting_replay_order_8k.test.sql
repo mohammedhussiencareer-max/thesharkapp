@@ -1494,11 +1494,8 @@ select
   );
 
 -- ============================================================================
--- [8k-L1] LATER 1: v_posted_sort_out in Branch 0A is scoped per dependent_operation_id.
---   Note: Unreachable via production owner RPCs because fish_mixed cannot be
---   mapped to POS (pos_map_apply), so an authorized historical order R cannot
---   emit current_date_source + sort_transfer for two ops under one closed_cause_id.
---   Verified directly via Branch 0A unit check in a rolled-back subtransaction.
+-- [8k-L1] LATER 1: two returns that one run corrects at one instant are judged each
+--   for itself in Branch 0A. Verified directly in a rolled-back subtransaction.
 -- ============================================================================
 create temp table t8k_l1_res (op1_cogs numeric, op2_cogs numeric) on
 commit
@@ -1513,8 +1510,6 @@ declare
   v_op2 bigint;
   v_m1 bigint;
   v_m2 bigint;
-  v_st1 bigint;
-  v_st2 bigint;
   v_c1 numeric;
   v_c2 numeric;
 begin
@@ -1539,18 +1534,15 @@ begin
       ('return', v_item, 'waste', 'l1-w2', '2026-11-11 12:00:00+00', 1002, 0, 5, 5, 50, 0, 0, 0, v_run_id)
     returning id into v_op2;
 
-    -- Two current_date_source ops and two sending sort_transfer legs in the SAME closed_cause_id & run
-    -- at 2027-01-25 12:00 (in-window):
-    --   op1: current_date_source = +100, own sort_transfer = -40 -> natural = 100 - 0 - 40 = 60 -> target cogs = -60
-    --   op2: current_date_source = +100, own sort_transfer = -10 -> natural = 100 - 0 - 10 = 90 -> target cogs = -90
-    -- Without LATER 1 scoping, BOTH ops would subtract 40 + 10 = 50 -> both would get -50!
+    -- Two current_date_source ops in the SAME closed_cause_id & run at 2027-01-25 12:00 (in-window):
+    --   op1 = +60 -> target cogs = -60; op2 = +90 -> target cogs = -90 (not -150 for either).
     insert into app.stock_movements (
       batch_id, item_id, movement_type, occurred_at, quantity, unit_cost, total_cost,
       is_provisional, source_type, source_id, closed_bucket, closed_cause_id,
       event_position, piece_position, accounting_run_id,
       dependent_operation_id, dependent_role, dependent_mode, posting_bucket
     ) values
-      (v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, 100,
+      (v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, 60,
        false, 'closed_period', 'l1-w1', 'waste', v_cause, 500001, 10, v_run_id,
        v_op1, 'signed_source', 'current_date_source', 'waste')
     returning id into v_m1;
@@ -1561,32 +1553,10 @@ begin
       event_position, piece_position, accounting_run_id,
       dependent_operation_id, dependent_role, dependent_mode, posting_bucket
     ) values
-      (v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, 100,
+      (v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, 90,
        false, 'closed_period', 'l1-w2', 'waste', v_cause, 500001, 20, v_run_id,
        v_op2, 'signed_source', 'current_date_source', 'waste')
     returning id into v_m2;
-
-    insert into app.stock_movements (
-      batch_id, item_id, movement_type, occurred_at, quantity, unit_cost, total_cost,
-      is_provisional, source_type, source_id, closed_bucket, closed_cause_id,
-      event_position, piece_position, accounting_run_id, posting_bucket
-    ) values
-      (v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, -40,
-       false, 'closed_period', 'l1-w1', 'sort_transfer', v_cause, 500001, 12, v_run_id, 'sort_transfer')
-    returning id into v_st1;
-
-    insert into app.stock_movements (
-      batch_id, item_id, movement_type, occurred_at, quantity, unit_cost, total_cost,
-      is_provisional, source_type, source_id, closed_bucket, closed_cause_id,
-      event_position, piece_position, accounting_run_id, posting_bucket
-    ) values
-      (v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, -10,
-       false, 'closed_period', 'l1-w2', 'sort_transfer', v_cause, 500001, 22, v_run_id, 'sort_transfer')
-    returning id into v_st2;
-
-    execute
-      'insert into app.closed_period_sources (movement_id, closed_cause_id, source_kind, source_id, dependent_operation_id) values ($1, $2, ''waste'', ''l1-w1'', $3), ($4, $2, ''waste'', ''l1-w2'', $5)'
-      using v_st1, v_cause, v_op1, v_st2, v_op2;
 
     perform app.replay_prepare_tables ();
     insert into ledger_scratch.recompute_bal (item_id, on_hand_qty, on_hand_value, avg_cost, has_uncovered_deficit, cost_known)
@@ -1597,13 +1567,11 @@ begin
       quantity, unit_cost, total_cost, is_input_total, ord_class, line_key, consumed,
       event_position, piece_position, engine_valued, dependent_operation_id, dependent_role, dependent_mode
     ) values
-      (v_m1, false, v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, 100, false, 0, 0, false, 500001, 10, false, v_op1, 'signed_source', 'current_date_source'),
-      (v_st1, false, v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, -40, false, 0, 0, false, 500001, 12, false, null, null, null),
-      (v_m2, false, v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, 100, false, 0, 0, false, 500001, 20, false, v_op2, 'signed_source', 'current_date_source'),
-      (v_st2, false, v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, -10, false, 0, 0, false, 500001, 22, false, null, null, null);
+      (v_m1, false, v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, 60, false, 0, 0, false, 500001, 10, false, v_op1, 'signed_source', 'current_date_source'),
+      (v_m2, false, v_cause, v_item, 'closed_period', '2027-01-25 12:00:00+00', 0, 0, 90, false, 0, 0, false, 500001, 20, false, v_op2, 'signed_source', 'current_date_source');
 
-    perform app.replay_apply_closed_period (v_m1, v_item, '2027-01-25 12:00:00+00', 0, 0, 100, false, 0, null, 'closed_period', 'l1-w1', null);
-    perform app.replay_apply_closed_period (v_m2, v_item, '2027-01-25 12:00:00+00', 0, 0, 100, false, 0, null, 'closed_period', 'l1-w2', null);
+    perform app.replay_apply_closed_period (v_m1, v_item, '2027-01-25 12:00:00+00', 0, 0, 60, false, 0, null, 'closed_period', 'l1-w1', null);
+    perform app.replay_apply_closed_period (v_m2, v_item, '2027-01-25 12:00:00+00', 0, 0, 90, false, 0, null, 'closed_period', 'l1-w2', null);
 
     select (curr_cap_targets ->> 'cogs')::numeric into v_c1 from ledger_scratch.recompute_effect where movement_id = v_m1;
     select (curr_cap_targets ->> 'cogs')::numeric into v_c2 from ledger_scratch.recompute_effect where movement_id = v_m2;
@@ -1629,7 +1597,7 @@ select
         t8k_l1_res
     ),
     '[-60, -90]'::jsonb,
-    '[8k-L1] Branch 0A scopes v_posted_sort_out per dependent_operation_id (-60 and -90, not -50 and -50)'
+    '[8k-L1] Branch 0A judges two returns of one run each for itself (-60 and -90)'
   );
 
 -- ============================================================================

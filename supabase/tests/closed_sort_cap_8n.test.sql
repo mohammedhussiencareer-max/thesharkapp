@@ -178,7 +178,7 @@ select
     )
   );
 
--- Step 3 (Nov 10 06:00): purchase of M dated Nov 10 02:00: 7 for 210 (@30) -> covers 2.5/25 at 75 (A=-50), posts +50 sort_transfer on L at Nov 10 06:00
+-- Step 3 (Nov 10 06:00): purchase of M dated Nov 10 02:00: 7 for 210 (@30) -> covers 2.5/25 at 75 (A=-50), the difference of 50 is cost of goods on Nov 10, L keeps 5/50
 select
   set_config('app.test_clock', '2026-11-10 06:00:00+00', true);
 
@@ -212,7 +212,7 @@ select
     )
   );
 
--- A late waste takes all of the child before the share arrives, and is then removed.
+-- A late waste takes all of the child before the cover arrives, and is then removed.
 create function pg_temp.lines () returns text language sql as $$
   with amounts as (
     select coalesce(sm.posting_bucket, sm.closed_bucket, app.profit_bucket(coalesce(t.movement_type, sm.movement_type))) as bucket, sm.total_cost, sm.movement_type
@@ -228,7 +228,7 @@ $$;
 select
   is (
     pg_temp.lines (),
-    'paid 310.00 stock 235.00 cogs 0.00 waste 75.00',
+    'paid 310.00 stock 185.00 cogs 50.00 waste 75.00',
     '[before] every pound paid is in the stock or in a line'
   );
 
@@ -286,7 +286,7 @@ $$;
 select
   is (
     pg_temp.lines (),
-    'paid 310.00 stock 235.00 cogs 0.00 waste 75.00',
+    'paid 310.00 stock 185.00 cogs 50.00 waste 75.00',
     '[removed] the lines are as before the late waste'
   );
 
@@ -303,7 +303,7 @@ select
       from
         app.item_balances b
     ),
-    '4.50/135.00 5.00/100.00',
+    '4.50/135.00 5.00/50.00',
     '[removed] and so is the stock'
   );
 
@@ -331,7 +331,7 @@ $$;
 select
   is (
     pg_temp.lines (),
-    'paid 310.00 stock 235.00 cogs 0.00 waste 75.00',
+    'paid 310.00 stock 185.00 cogs 50.00 waste 75.00',
     '[again] two more late wastes and removals change nothing'
   );
 

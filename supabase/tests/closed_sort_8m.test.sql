@@ -347,8 +347,8 @@ select
     ["purchase", "2026-11-10 06:00:00+00", "2026-11-10T01:56:00Z", "M", "7", "195.79"]
   ]'
     ),
-    'M=4.50/125.86 L=5.00/94.93 S=0.00/0.00 waste=75.00 sound',
-    '[S0] a purchase that covers the shortage of a closed sort reaches the size'
+    'M=4.50/125.86 L=5.00/50.00 S=0.00/0.00 waste=75.00 sound',
+    '[S0] a purchase that covers the shortage of a closed sort leaves the size at its price: the difference is cost of goods'
   );
 
 select
@@ -361,8 +361,8 @@ select
     ["purchase", "2026-12-20 12:00:00+00", "2026-12-20T10:00:00Z", "M", "7", "195.79"]
   ]'
     ),
-    'M=4.50/125.86 L=2.00/37.97 S=0.00/0.00 waste=131.96 sound',
-    '[S0, C0] the same after the day of the sort entry closed: today receives the difference'
+    'M=4.50/125.86 L=2.00/20.00 S=0.00/0.00 waste=105.00 sound',
+    '[S0, C0] the same after the day of the sort entry closed'
   );
 
 -- Any mix of entries around closed and open sorts. A refused entry is skipped.

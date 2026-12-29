@@ -1,6 +1,6 @@
 -- PR 63 round 8h: audit corrections after the review of round 8f.
 -- Synthetic ids and values only. Every state below is made by the real writers.
---   [8h-1]  a replayed closed-period return with a sort share audits clean
+--   [8h-1]  a replayed closed-period return that a sort consumed audits clean
 --   [8h-3]  recognized_contribution.quantity is audited
 begin;
 
@@ -537,8 +537,8 @@ select
       where
         sm.movement_type = 'closed_period'
     ),
-    '[2,2]'::jsonb,
-    '[8h-1] the replay wrote the two sort_transfer spillover rows of the return (waste source, quantity 0)'
+    '[0,0]'::jsonb,
+    '[8h-1] the replay passed nothing on to the outputs of the sort'
   );
 
 select
@@ -550,12 +550,15 @@ select
         app.audit_accounting_state () r
     ),
     '[]'::jsonb,
-    '[8h-1] after the replay: no row for the sort spillover of a replayed return'
+    '[8h-1] after the replay: no row for a replayed return that a sort consumed'
   );
 
 -- LATER 1: a manual waste older than the window (no waste document) is posted
 -- as closed-period work. Its source kind is manual_waste: the kind 'waste' is the
 -- waste document, and a row of the same kind with another id would read as one.
+select
+  pg_temp.pin_time ('2026-12-25 13:00:00+00');
+
 create temp table t_8h_later1 as
 select
   app.post_movements_internal (

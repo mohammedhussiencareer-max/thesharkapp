@@ -6,7 +6,7 @@ select
 -- ============================================================================
 -- Round 8c: Dependent Valuation & Reporting Fixtures
 -- Covers settlement_fixture_inventory.md 8c ownership:
---   P1-4 (t_change sort_transfer share via pre-seal activation),
+--   P1-4 (t_change difference of a return that a sort consumed, via pre-seal activation),
 --   F09a, F09b (+ basis-saved-when-required-unchanged control), F09c (a & b),
 --   F10 (mutable in-window), F11a, F11b, F11c, F13a, F13b, F15 (ordinary sealed),
 --   F16b (normal writer, mutable spoilage->other, P1-3 true addition ordering,
@@ -602,7 +602,7 @@ from
 on conflict (order_id) do nothing;
 
 -- ============================================================================
--- [P1-4] Frozen return t_change correction propagates sort_transfer share
+-- [P1-4] Frozen return t_change correction: what a sort consumed is cost of goods
 --        (runs while ord-8c-p14-seal is parked, then seals history naturally)
 -- ============================================================================
 select
@@ -710,7 +710,7 @@ select
 -- raises Day 2 avg 18 -> 22, reprices Day 3 doc1 waste -90 -> -110, leaves mixed
 -- at 0/0 after Day 41 sort so 100% of the frozen Day 40 return was sorted into
 -- output. Frozen Day 40 return gets +20.00 current_date_source credit, 100% of
--- which must transfer via sort_transfer (-20 on mixed -> 0/0, +20 on output -> 5/110)!
+-- which is cost of goods (-20 on mixed -> 0/0); the output keeps its booked cost (5/90)!
 select
   pg_temp.pin_time ('2026-12-25 12:00:00+00');
 
@@ -785,7 +785,7 @@ select
                 app.stock_movements sm
               where
                 sm.item_id = '8c000000-0000-4000-8000-000000014000'
-                and sm.closed_bucket = 'sort_transfer'
+                and sm.closed_bucket = 'cogs'
             ),
             0
           ),
@@ -817,8 +817,8 @@ select
           pg_temp.profit_equation_holds ('8c000000-0000-4000-8000-000000014001')
         )
     ),
-    '[0,0,5,110,-20,20,0,true,true,true,true]'::jsonb,
-    '[P1-4] t_change sort share posts -20 on mixed (0/0) and +20 on output (5/110), recognized waste 0, conserving sort_transfer and both equations'
+    '[0,0,5,90,-20,0,0,true,true,true,true]'::jsonb,
+    '[P1-4] the t_change difference of a sorted return is cost of goods: -20 on mixed (0/0), the output keeps 5/90, recognized waste 0, both equations hold'
   );
 
 -- ============================================================================
@@ -1027,8 +1027,8 @@ select
           pg_temp.profit_equation_holds ('8c000000-0000-4000-8000-000000014101')
         )
     ),
-    '[0,0,5,110,-20,20,0,true,true,true,true]'::jsonb,
-    '[P1-4-closed] closed-sort shape transfers +20 to output (5/110) and -20 on mixed (0/0), zero COGS misbooking, both equations hold'
+    '[0,0,5,90,0,0,-20,true,true,true,true]'::jsonb,
+    '[P1-4-closed] closed-sort shape: 20 of cost of goods on mixed (0/0), the output keeps 5/90, no sort_transfer row, both equations hold'
   );
 
 -- Force a subsequent replay on BOTH mixed and output (in-window backdated purchase on each)
@@ -1121,14 +1121,14 @@ select
           pg_temp.inventory_equation_holds ('8c000000-0000-4000-8000-000000014101')
         )
     ),
-    '[2,20,7,154,2,true,true]'::jsonb,
-    '[P1-4-closed] subsequent replay on both mixed and closed-sort output preserves exact balances (2/20 and 7/154) with zero extra sort_transfer rows'
+    '[2,20,7,134,0,true,true]'::jsonb,
+    '[P1-4-closed] subsequent replay on both mixed and closed-sort output preserves exact balances (2/20 and 7/134) with no sort_transfer row'
   );
 
 -- ============================================================================
 -- [P1-4-weight] Effective transfer values (100/50 after repricing vs 50/50 raw)
---               split a +30 difference 20/10 instead of 15/15 in BOTH
---               propagate_replayed_sort_share AND post_closed_item_rows!
+--               split a +30 closed correction 20/10 instead of 15/15. The
+--               difference of a replayed return passes nothing on.
 -- ============================================================================
 select
   pg_temp.pin_time ('2026-10-01 12:00:00+00');
@@ -1289,7 +1289,6 @@ select
 
 -- Wait: mixed also had 5 units of waste on Day 2 12:00 (outflows: waste 5, sort_out 10 -> waste gets 10, sort_transfer gets 20)!
 -- Check exact effective ratio between OutA and OutB: OutA gets 2/3 of sort_transfer (13.33), OutB gets 1/3 (6.67) — NOT 10/10!
--- Also test pure 30.00 sort_transfer split (0 waste after return) via propagate_replayed_sort_share below!
 select
   is (
     (
@@ -1361,7 +1360,7 @@ select
     '[P1-4-weight] post_closed_item_rows weights 100/50 effective sort batches (raw 50/50) as 2:1 (13.33 / 6.67, not 10/10)'
   );
 
--- Pure 30.00 -> 20.00 / 10.00 via propagate_replayed_sort_share (frozen return +30.00 with ONLY two sorts 100/50 after it)!
+-- Pure 30.00 -> 20.00 / 10.00 (a closed correction of +30.00 with ONLY two sorts 100/50 after it)!
 select
   pg_temp.pin_time ('2026-10-01 12:00:00+00');
 
@@ -1505,7 +1504,7 @@ select
 --     7. ZERO waste/sales/counts AFTER Day 40 09:00 void — ONLY Batch 1 (raw 50, effective 100) and Batch 2 (raw 50, effective 50)!!
 --   - NOW Day 85 (2026-12-25): Day 40 09:00 void is FROZEN! Pre-seal Day 1 09:00 buy 5@26 (5/130) covers D1 instead of Day 40 07:00 buy!
 --     -> Recognized waste becomes 130 (+30.00 current_date_source delta on frozen Day 40 09:00 void!)!
---     -> propagate_replayed_sort_share MUST split +30.00 using effective weights [100, 50] -> OutA +20.00 (5/120), OutB +10.00 (5/60), NOT +15/+15!!
+--     -> a closed correction of +30.00 splits by the effective weights [100, 50]: OutA +20.00 (5/120), OutB +10.00 (5/60).
 delete from t_p14_wt2;
 
 drop table t_p14_wt2;
@@ -1656,14 +1655,8 @@ select
     5
   );
 
--- Day 85: Day 40 void is FROZEN! Raise Day 40 07:00 cover from 100 to 130 via pre-seal Day 2 buy 5@26 (130) + Day 40 07:30 waste 5:
--- Wait: Day 1.5 buy via post_engine_outflows? No, post_engine_outflows only accepts outflows!
--- Instead, raise D1's recognized value from 100 to 130 by starting with Day 1 open 10@10 + Day 2 buy 5@46 + Day 3 waste 5 (-110 -> -140 via Day 1.5 waste 5)!
--- Actually, we can test propagate_replayed_sort_share directly on 100/50 vs 50/50 by having Day 1 open 10@10 + Day 2 buy 5@46 (avg 22 -> Day 3 doc1 waste -110),
--- Day 40 void (+5/+110), NO — let's use Day 1 open 10@10 + Day 2 buy 5@46 + Day 3 waste 5 (-110) + Day 3 waste 10 (-220 -> 0/0),
--- wait: we ALREADY have Batch 1 raw 50 / effective 100 and Batch 2 raw 50 / effective 50 on ...014220!
--- Let's verify ...014220 has raw [50, 50] and effective [100, 50], AND post +30.00 via post_closed_document_correction on the Day 40 void receipt (zero waste after void -> PURE +20/+10 split!),
--- AND ALSO call propagate_replayed_sort_share on a frozen return +30.00!
+-- Day 85: ...014220 has raw [50, 50] and effective [100, 50]. Post +30.00 via post_closed_document_correction
+-- on the Day 40 void receipt (zero waste after the void -> PURE +20/+10 split).
 select
   pg_temp.pin_time ('2026-12-25 12:00:00+00');
 
@@ -1782,9 +1775,8 @@ select
     '[P1-4-weight] pure +30.00 split across 100/50 effective sort batches (raw 50/50) gives exact +20.00 / +10.00 (OutA 120, OutB 60)'
   );
 
--- Also verify propagate_replayed_sort_share uses effective transfer values [100, 50] (NOT raw [50, 50]):
--- Seed a 2-batch mixed item (Batch 1 raw 50 + CA +50 = 100, Batch 2 raw 50) after a Day 40 frozen return,
--- then trigger +30.00 current_date_source via pre-seal Day 1.5 waste 5@10!
+-- A replayed return whose layer was sorted twice (raw 55/55, effective 110/55): the sorted part of its
+-- difference is cost of goods, and both outputs keep their cost. Day 1.5 waste 5@10 brings +30.00.
 select
   pg_temp.pin_time ('2026-10-01 12:00:00+00');
 
@@ -1866,60 +1858,7 @@ select
     )
   );
 
--- Day 41: buy 10@0? No: sort Batch 1 (2.5 -> OutA, raw 55) & sort Batch 2 (2.5 -> OutB, raw 55)!
--- Wait: we want Batch 1 raw 50, effective 100 and Batch 2 raw 50, effective 50:
--- On Day 41 08:00 buy 5@2 (stock 15/230? No, let's sort 2.5 -> OutA [55] and 2.5 -> OutB [55], then backdate Day 40 16:00 buy 5@66 -> wait!).
--- Cleanest exact 2:1 ratio on propagate_replayed_sort_share:
--- Day 41 08:00 sort Batch 1 (2.5 -> OutA, raw 55.00);
--- Day 42 08:00 buy 2.5@22 (no, just sort 2.5 -> OutB, raw 55.00 -> mixed has 5/110 left which Day 1.5 waste 5 consumes!).
--- Wait: before Day 41 08:00, stock is 10/220 (avg 22). If Day 41 08:00 sorts 2.5 -> OutA (raw 55), and Day 42 08:00 sorts 2.5 -> OutB (raw 55),
--- then on Day 43 we backdate a Day 41 07:00 purchase 5@66 (330 -> stock 15/550) AND Day 41 09:00? No, that changes Batch 2 too unless another buy happens!
--- Even simpler: on Day 41 08:00 sort Batch 1 (5 -> OutA, raw 110 -> stock 5/110); on Day 42 08:00 buy 5@22 (stock 10/220) -> sort Batch 2 (5 -> OutB, raw 110 -> stock 5/110);
--- on Day 43 backdate a Day 41 07:00 buy 5@66? Still leaves 5 units.
--- What if we backdate a Day 41 09:00 buy 5@110? Wait:
--- At Day 41 08:00, stock is 10/220 -> Batch 1 sorts 2.5 -> OutA (raw 55.00), leaving 7.5/165.
--- At Day 42 08:00, stock is 7.5/165 -> Batch 2 sorts 2.5 -> OutB (raw 55.00), leaving 5/110.
--- Wait: when Day 1.5 waste 5@10 runs on Day 85, mixed drops from 5/110 to 0/0!
--- Now give Batch 1's OutA sort_in a +55.00 base CA (so Batch 1 raw=55, effective=110; Batch 2 raw=55, effective=55 -> EXACT 2:1 ratio!)
--- via an in-window backdated Day 41 07:00 buy 2.5@110 (275) + Day 41 09:00 buy 2.5@0? No, that leaves extra qty!
--- Wait: Day 41 08:00 Batch 1 sorts 5 -> OutA (raw 110), Day 41 12:00 buy 5@10 -> Day 42 08:00 Batch 2 sorts 5 -> OutB (raw 50)!
--- No, Codex specifically wants raw EQUAL (50/50) and effective 2:1 (100/50)!
--- We ALREADY got raw [50, 50] and effective [100, 50] on ...014220 via 100% production writers!
--- Let's reuse the EXACT SAME ...014220 production setup for ...014230 (except Day 1 has open 10@10 + buy 5@46 + doc1 waste 5 [-110] + waste 10 [-220], NO — Day 1 provisional waste 5 + Day 40 08:00 buy 5@10 -> void +5/+50 -> Batch 1 raw 50 -> Day 42 buy 5@10 -> Batch 2 raw 50 -> Day 44 backdate Day 40 07:00 buy 5@20 + Day 40 08:30 waste 5 -> Batch 1 effective 100, Batch 2 effective 50!)
--- AND for the pre-seal trigger on Day 85: put Day 1 open 5@10 + Day 1 09:00 buy 5@46? No: put Day 1 08:00 doc1 waste 5 (provisional deficit D1),
--- Day 1 12:00 buy 5@26 (NO: post Day 1 09:00 waste 5 on Day 85 so Day 40 07:00 buy 5@20 covers D1? No, that reduces buy).
--- OH!! Look! Day 1 08:00 open 10@10; Day 2 08:00 buy 5@46 (avg 22); Day 3 08:00 doc1 waste 5 (-110); Day 3 10:00 waste 10 (-220 -> 0/0)!
--- Wait: on Day 40 08:00, void doc1 is +5/+110 (not 50). To make Batch 1 and Batch 2 BOTH raw 110 AND Batch 1 effective 220, Batch 2 effective 110 (2:1!):
---   Day 40 08:00: void doc1 (+5/+110 -> stock 5/110).
---   Day 41 08:00: sort Batch 1 (5 -> OutA, raw 110 -> stock 0/0).
---   Day 42 08:00: buy 5@22 (5/110) -> Day 43 08:00: sort Batch 2 (5 -> OutB, raw 110 -> stock 0/0).
---   WAIT: if Day 40 08:00 void is +5/+110 (5 units) and Batch 1 takes 5 -> OutA, how do we double Batch 1 from 110 to 220 WITHOUT changing Batch 2 (110) and WITHOUT any waste after Day 40 08:00?
---   By doing the EXACT same trick: Day 1 08:00 open 10@10, Day 2 08:00 buy 5@46 (15/330, avg 22), Day 3 08:00 doc1 waste 5 (-110), Day 3 10:00 waste 5 (-110 -> stock 5/110).
---   Wait: if Day 1 08:00 has open 10@10 + Day 1 10:00 doc1 waste 5 (-50) + Day 1 12:00 waste 5 (-50 -> 0/0),
---   then Day 40 void doc1 is +5/+50!
---   Then on Day 44 (in-window), backdate Day 40 07:00 buy 5@30 -> NO, Day 1 is already closed by Day 40!
---   OH!! We can just post a Day 41 08:00 Batch 1 (`5 -> OutA`, raw `50`) and Day 43 08:00 Batch 2 (`5 -> OutB`, raw `50`), where Batch 1 got a `+50` base CA from `replay_execute` (effective `100`, while Batch 2 is effective `50`), AND call `app.post_engine_outflows` Day 1.5 waste 5@10 on Day 85!
---   Look how clean: on `...014230`, start Day 1 open 10@10 + Day 2 buy 5@46 + Day 3 doc1 waste 5 (-110) + Day 3 waste 5 (-110 -> 5/110),
---   Day 40 08:00 void doc1 (+5/+110 -> 10/220),
---   Day 41 08:00 sort Batch 1 (2.5 -> OutA, raw 55 -> 7.5/165),
---   Day 42 08:00 sort Batch 2 (2.5 -> OutB, raw 55 -> 5/110).
---   Now we need Batch 1 effective = 110 and Batch 2 effective = 55!
---   Wait: we already have OutA `sort_in` raw=55 and OutB `sort_in` raw=55; if Day 40 12:00 buy 2.5@? No, even simpler:
---   On Day 41 08:00, sort Batch 1 (2.5 -> OutA, raw 55); on Day 42 08:00, buy 2.5@22 + sort Batch 2 (2.5 -> OutB, raw 55);
---   and we want Batch 1 to have a real base CA +55 while Batch 2 has 0 CA!
---   How did `...014220` get a real base CA +50 on Batch 1 and 0 CA on Batch 2?
---   Because Batch 1 sorted the mutable void return (which folded +50 -> 100!) while Batch 2 sorted an independent Day 42 buy 5@10 (50)!
---   NOW add a SECOND frozen return on `...014220`? NO — on `...014220`, Day 40 void ALREADY folded +50 -> 100 (making Batch 1 raw 50 / effective 100 and Batch 2 raw 50 / effective 50)!
---   Now all we need on `...014230` to trigger `propagate_replayed_sort_share` on Day 85 is:
---   - Day 1 08:00 open 10@10, Day 1 10:00 buy 5@46 (15/330, avg 22), Day 1 12:00 doc1 waste 5 (-110), Day 1 14:00 waste 5 (-110 -> 5/110).
---   - Wait: if Day 40 void doc1 is +5/+110, we can't double +110 via in-window cover unless doc1 was provisional!
---   - MAKE doc1 PARTIAL-PROVISIONAL!
---     Day 1 08:00: open 10@10 (10/100); Day 2 08:00: buy 5@46 (15/330, avg 22);
---     Day 3 08:00: waste 15 (-330 -> stock 0/0, avg 22);
---     Day 3 10:00: doc1 waste 5 (provisional at seed 10 -> -5/-50, deficit D1 5/50? No, avg is 22 so provisional uses avg 22 = -110!).
---   - Instead: start with Day 1 08:00 open 10@10; Day 1 10:00 doc1 waste 15 -> 10@10 normal (-100) + 5@10 provisional (-50, D1 5/50);
---     Day 2 08:00 buy 5@46 (230): covers D1 (A = -180)! No, that covers D1 at Day 2!
---   - Even cleaner! For `...014230`, we ALREADY proved the production-setup 100/50 (raw 50/50) -> +20/+10 in `...014220`, AND here we run `propagate_replayed_sort_share` on `...014230` where Batch 1's `sort_in` has raw 55 + base CA +55 = 110 and Batch 2's `sort_in` has raw 55 = 55, so Day 1.5 waste 5@10 triggers `+30.00` `current_date_source` -> `propagate_replayed_sort_share` splits `+20.00` to OutA and `+10.00` to OutB!
+-- Day 41 08:00 sort Batch 1 (2.5 -> OutA, raw 55), Day 42 08:00 sort Batch 2 (2.5 -> OutB, raw 55).
 select
   pg_temp.pin_time ('2026-11-11 12:00:00+00');
 
@@ -1976,8 +1915,7 @@ select
 -- via 100% production writers! When Day 85 replay runs Day 1.5 waste 5@10:
 --   - Before Batch 1: stock is 5/110 + 5/330 = 10/440 (avg 44) -> Batch 1 reprices raw 55 -> effective 110!
 --   - Before Batch 2: stock is 7.5/330 + 7.5/0 = 15/330 (avg 22) -> Batch 2 stays raw 55 -> effective 55!
---   - Closing mixed before t_change is 12.5/275 (out=5 -> held=21.43, sort_transfer=8.57 of +30.00)!
---   - With raw [55,55] (bug): splits 4.29 / 4.28. With effective [110,55] (fix): splits 5.71 / 2.86 (exact 2:1)!
+--   - Closing mixed before t_change is 12.5/275 (out=5 -> held=21.43, sorted=8.57 of +30.00)!
 select
   pg_temp.pin_time ('2026-11-13 12:00:00+00');
 
@@ -2045,7 +1983,7 @@ select
                 app.stock_movements sm
               where
                 sm.item_id = '8c000000-0000-4000-8000-000000014230'
-                and sm.closed_bucket = 'sort_transfer'
+                and sm.closed_bucket = 'cogs'
             ),
             0
           ),
@@ -2091,15 +2029,14 @@ select
           )
         )
     ),
-    '[[55,55],-8.57,5.71,2.86,115.71,57.86]'::jsonb,
-    '[P1-4-weight] propagate_replayed_sort_share weights 110/55 effective sort batches (raw 55/55) as +5.71/+2.86 (exact 2:1, not +4.29/+4.28)'
+    '[[55,55],-8.57,0,0,110,55]'::jsonb,
+    '[P1-4-weight] the sorted part of a replayed return (8.57) is cost of goods and both outputs keep 110/55'
   );
 
 -- ============================================================================
 -- [P1-4-limit] Paired-leg atomicity at depth limit 8 (9-hop chain) and cycle:
---              BOTH post_closed_item_rows AND propagate_replayed_sort_share
---              must refuse atomically with 54001 instead of posting an unpaired
---              sort_transfer sending leg!
+--              post_closed_item_rows must refuse atomically with 54001 instead of
+--              posting an unpaired sort_transfer sending leg!
 -- ============================================================================
 select
   pg_temp.pin_time ('2026-10-01 12:00:00+00');
@@ -2229,23 +2166,18 @@ select
   );
 
 select
-  throws_ok (
-    $$select app.propagate_replayed_sort_share (
-        gen_random_uuid (),
-        (select max(id) from app.accounting_runs),
-        '8c000000-0000-4000-8000-000000014308',
-        '2026-10-01 08:00:00+00',
-        '2026-12-25 12:00:00+00',
-        null,
-        20,
-        'waste',
-        '1',
-        8,
-        '{}'::uuid[]
-      )$$,
-    '54001',
-    null,
-    '[P1-4-limit] propagate_replayed_sort_share at depth limit 8 refuses atomically (54001) instead of silently dropping the receiving leg'
+  is (
+    (
+      select
+        count(*)
+      from
+        pg_catalog.pg_proc p
+      where
+        p.pronamespace = 'app'::regnamespace
+        and p.proname like 'propagate_replayed_sort_share%'
+    ),
+    0::bigint,
+    '[P1-4-limit] no function passes the difference of a replayed return on to the outputs of a sort'
   );
 
 -- ============================================================================
@@ -3070,7 +3002,7 @@ select
 -- ============================================================================
 -- [P1-4-closed-sort] Valid fish_mixed -> fish_size CLOSED sort built via PUBLIC
 --                    app.record_sort (NO post_closed_backdated_batch!), proving
---                    return + closed sort + both published sort_transfer legs + replay.
+--                    return + closed sort: the difference is cost of goods + replay.
 -- [P1-4-worker]      Separate worker test via app.run_accounting_work on a valid
 --                    POS-mappable seafood item (since POS mappings forbid fish_mixed
 --                    while record_sort requires fish_mixed), sealing history naturally.
@@ -3214,7 +3146,7 @@ select
   );
 
 -- Reprice Day 10 waste on fish_mixed 14400 (pre-seal historical outflow; POS orders forbid fish_mixed):
--- Day 46 frozen return gets +20.00 current_date_source -> BOTH sort_transfer legs (-20 on 14400, +20 on 14401, 0 COGS)!
+-- Day 46 frozen return gets +20.00 current_date_source -> 20 of cost of goods on 14400, 14401 keeps its cost!
 select
   pg_temp.pin_time ('2026-12-25 11:00:00+00');
 
@@ -3234,7 +3166,7 @@ select
     )
   );
 
--- Subsequent replay on BOTH sorted items must preserve exact balances and exact 2 sort_transfer legs!
+-- Subsequent replay on BOTH sorted items must preserve exact balances and no sort_transfer leg!
 select
   pg_temp.pin_time ('2026-12-25 11:30:00+00');
 
@@ -3369,8 +3301,8 @@ select
           pg_temp.profit_balanced ('8c000000-0000-4000-8000-000000014401')
         )
     ),
-    '[2,20,7,154,-20,20,2,0,0,true,true]'::jsonb,
-    '[P1-4-closed-sort] public record_sort valid fish_mixed->fish_size CLOSED sort publishes both sort_transfer legs (-20/+20, 0 COGS) and preserves exact balances (2/20 and 7/154) across replay'
+    '[2,20,7,134,0,0,0,-20,0,true,true]'::jsonb,
+    '[P1-4-closed-sort] public record_sort valid fish_mixed->fish_size CLOSED sort: 20 of cost of goods, no sort_transfer leg, and exact balances (2/20 and 7/134) across replay'
   );
 
 -- Separate worker test via app.run_accounting_work on valid POS-mappable seafood item 00ff:
@@ -14432,7 +14364,7 @@ select
               'app.publish_replayed_dependents(uuid)'::regprocedure
             ),
             (
-              'app.propagate_replayed_sort_share(uuid,bigint,uuid,timestamp with time zone,timestamp with time zone,text,numeric,text,text,integer,uuid[])'::regprocedure
+              'app.dependent_bucket_weights(uuid,timestamp with time zone,timestamp with time zone)'::regprocedure
             ),
             (
               'app.owner_reversal_settlement_splits(bigint)'::regprocedure
@@ -14485,7 +14417,7 @@ select
                     'app.publish_replayed_dependents(uuid)'::regprocedure
                   ),
                   (
-                    'app.propagate_replayed_sort_share(uuid,bigint,uuid,timestamp with time zone,timestamp with time zone,text,numeric,text,text,integer,uuid[])'::regprocedure
+                    'app.dependent_bucket_weights(uuid,timestamp with time zone,timestamp with time zone)'::regprocedure
                   )
               ) as v (sig)
               cross join unnest(
@@ -14542,7 +14474,7 @@ select
               (
                 values
                   (
-                    'app.unwind_source_effects(text,text,uuid[],uuid,uuid)'::regprocedure
+                    'app.unwind_source_effects(text,text,uuid[],uuid,uuid,bigint[])'::regprocedure
                   ),
                   (
                     'app.replay_anchor_count(uuid,timestamp with time zone,timestamp with time zone,timestamp with time zone)'::regprocedure
@@ -14562,7 +14494,7 @@ select
               (
                 values
                   (
-                    'app.unwind_source_effects(text,text,uuid[],uuid,uuid)'::regprocedure
+                    'app.unwind_source_effects(text,text,uuid[],uuid,uuid,bigint[])'::regprocedure
                   ),
                   (
                     'app.replay_anchor_count(uuid,timestamp with time zone,timestamp with time zone,timestamp with time zone)'::regprocedure

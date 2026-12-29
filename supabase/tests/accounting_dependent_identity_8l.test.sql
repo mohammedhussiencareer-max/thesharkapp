@@ -19,8 +19,8 @@
 --   [8l-L5]             replay_bind_resume Loop 2 skips invalidated checkpoints before straddle check.
 --   [8l-L6]             settle_count_anchors C0 guard when sealed + same-instant count anchor (ord_class=1)
 --                       vs current_date_source (ord_class=2) ordering (both arrival orders, R0 holds).
---   [8l-L7]             Branch 0A 4-way sort_transfer split matches publish (T=1.00, w=[5,1,1,1]:
---                       [-0.63,-0.13,-0.13] instead of old 3-way [-0.64,-0.13,-0.12]).
+--   [8l-L7]             Branch 0A splits like publish, to the piaster (T=1.00, w=[5+1,1,1]:
+--                       [-0.75,-0.13,-0.12]).
 --   [8l-seed241-half-cent] Fuzz seed 241 half-piaster (.xx5) rounding alignment between
 --                       publish_replayed_dependents (v_held_qty numeric(20,6)), closed_allocation,
 --                       Branch 0A, and Audit Check 12f.
@@ -1838,9 +1838,8 @@ select
   );
 
 -- ============================================================================
--- 10. [8l-L7] Branch 0A sort-transfer 4-way split matches publish remainder rule:
---     T=1.00, weights=[5,1,1,1] -> publish 4-way [-0.63,-0.13,-0.13] (sort -0.11);
---     old Branch 0A 3-way produced [-0.64,-0.13,-0.12] (0.01 drift on cogs & count)!
+-- 10. [8l-L7] Branch 0A splits like publish, to the piaster: T=1.00, weights
+--     [5 sale + 1 sorted, 1 waste, 1 count] -> [-0.75,-0.13,-0.12].
 -- ============================================================================
 create temp table t8l_l7_res (got jsonb) on
 commit
@@ -1853,7 +1852,6 @@ declare
   v_cause uuid := gen_random_uuid ();
   v_op bigint;
   v_src_id bigint;
-  v_st_id bigint;
   v_got jsonb;
 begin
   begin
@@ -1889,19 +1887,6 @@ begin
       700002, 10, v_run_id, v_op, 'signed_source', 'current_date_source', 'waste'
     ) returning id into v_src_id;
 
-    insert into app.stock_movements (
-      batch_id, item_id, movement_type, occurred_at, quantity, unit_cost, total_cost,
-      is_provisional, source_type, source_id, closed_bucket, closed_cause_id,
-      event_position, piece_position, accounting_run_id, posting_bucket
-    ) values (
-      v_cause, v_item, 'closed_period', '2027-02-02 12:00:00+00', 0, 0, -0.11,
-      false, 'closed_period', 'l7-w', 'sort_transfer', v_cause,
-      700002, 12, v_run_id, 'sort_transfer'
-    ) returning id into v_st_id;
-
-    insert into app.closed_period_sources (movement_id, closed_cause_id, source_kind, source_id, dependent_operation_id)
-    values (v_st_id, v_cause, 'waste', 'l7-w', v_op);
-
     perform app.replay_prepare_tables ();
     insert into ledger_scratch.recompute_bal (item_id, on_hand_qty, on_hand_value, avg_cost, has_uncovered_deficit, cost_known)
     values (v_item, 0, 0, 10, false, true);
@@ -1911,8 +1896,7 @@ begin
       quantity, unit_cost, total_cost, is_input_total, ord_class, line_key, consumed,
       event_position, piece_position, engine_valued, dependent_operation_id, dependent_role, dependent_mode
     ) values
-      (v_src_id, false, v_cause, v_item, 'closed_period', '2027-02-02 12:00:00+00', 0, 0, 1.00, false, 2, 0, false, 700002, 10, false, v_op, 'signed_source', 'current_date_source'),
-      (v_st_id, false, v_cause, v_item, 'closed_period', '2027-02-02 12:00:00+00', 0, 0, -0.11, false, 0, 0, false, 700002, 12, false, null, null, null);
+      (v_src_id, false, v_cause, v_item, 'closed_period', '2027-02-02 12:00:00+00', 0, 0, 1.00, false, 2, 0, false, 700002, 10, false, v_op, 'signed_source', 'current_date_source');
 
     perform app.replay_apply_closed_period (v_src_id, v_item, '2027-02-02 12:00:00+00', 0, 0, 1.00, false, 0, null, 'closed_period', 'l7-w', null);
 
@@ -1942,8 +1926,8 @@ select
       from
         t8l_l7_res
     ),
-    '[-0.63, -0.13, -0.13]'::jsonb,
-    '[8l-L7] Branch 0A 4-way sort_transfer split matches publish ([-0.63,-0.13,-0.13], not old 3-way [-0.64,-0.13,-0.12])'
+    '[-0.75, -0.13, -0.12]'::jsonb,
+    '[8l-L7] Branch 0A splits like publish: what was sorted is cost of goods ([-0.75,-0.13,-0.12])'
   );
 
 -- ============================================================================
