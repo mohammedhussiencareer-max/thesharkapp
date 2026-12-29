@@ -913,6 +913,25 @@ create table ledger_scratch.recompute_cover_pair (
 
 comment on table ledger_scratch.recompute_cover_pair is 'Cover of a deficit that occurred before the window, recorded by the ordinary cover loop. The write phase posts the delta as one closed_period carrier row.';
 
+-- What covers changed on closed sorts in the posting that is open, per sort. It
+-- outlives a walk (one posting may walk several times) and is empty again when
+-- the posting ends.
+create table ledger_scratch.sort_share_pending (
+  deficit_movement_id bigint primary key,
+  amount numeric(14, 2) not null
+);
+
+comment on table ledger_scratch.sort_share_pending is 'S0. The value that covers added to or took from a closed sort in the open posting, waiting to be passed on to its outputs once and net.';
+
+alter table ledger_scratch.sort_share_pending enable row level security;
+
+revoke all on ledger_scratch.sort_share_pending
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 -- The restore insert's own plan, kept until the probe row is written.
 create table ledger_scratch.replay_restore_plan (
   checkpoint_id bigint primary key,
@@ -2351,6 +2370,15 @@ add column dependent_booking boolean not null default false check (
   not dependent_booking
   or dependent_operation_id is not null
 ),
+add column replay_last boolean not null default false check (
+  not replay_last
+  or (
+    movement_type = 'closed_period'::app.movement_type
+    and quantity = 0
+    and event_position > 0
+    and dependent_operation_id is null
+  )
+),
 add column dependent_mode text null check (
   dependent_mode is null
   or dependent_mode in (
@@ -2419,6 +2447,8 @@ add constraint stock_movements_cap_offset_no_pair_chk check (
     and cover_deficit_movement_id is null
   )
 );
+
+comment on column app.stock_movements.replay_last is 'The share that a later cover passes on to the outputs of a closed sort. It is computed after everything else of its instant, movements and counts, and a replay applies it there: order class 2, one event_position of its own per share.';
 
 create index stock_movements_accounting_run_item_idx on app.stock_movements (accounting_run_id, item_id) include (quantity, total_cost)
 where
@@ -4700,6 +4730,15 @@ begin
     and sm.accounting_run_id = p_run_id
     and sm.dependent_mode = 'current_date_source'
     and sm.event_position > 0
+    -- A share of a closed sort that this run posted later stays between.
+    and not exists (
+      select 1
+      from app.stock_movements late
+      where late.item_id = p_item_id
+        and late.occurred_at = p_occurred_at
+        and late.replay_last
+        and late.event_position > sm.event_position
+    )
   order by sm.id
   limit 1;
 
@@ -4774,7 +4813,7 @@ begin
       from app.stock_movements sm
       where sm.item_id = p_item_ids[v_i]
         and sm.occurred_at = p_occurred_at[v_i]
-        and sm.dependent_mode = 'current_date_source'
+        and (sm.dependent_mode = 'current_date_source' or sm.replay_last)
     ) then
       return false;
     end if;
@@ -6718,6 +6757,7 @@ declare
   v_certified_held numeric(14, 2);
   v_closed_residual numeric(14, 2);
   v_ambig_sort boolean;
+  v_replay_last boolean;
 begin
   if exists (
     select
@@ -6957,7 +6997,8 @@ begin
       sm.closed_bucket,
       sm.accounting_run_id,
       coalesce(sm.event_position, sm.id),
-      coalesce(sm.piece_position, 0)
+      coalesce(sm.piece_position, 0),
+      sm.replay_last
     into
       v_dep_op_id,
       v_dep_mode,
@@ -6965,7 +7006,8 @@ begin
       v_closed_bucket,
       v_group_run_id,
       v_group_ep,
-      v_group_pp
+      v_group_pp,
+      v_replay_last
     from app.stock_movements sm
     where sm.id = p_movement_id;
 
@@ -7040,6 +7082,7 @@ begin
             or (coalesce(v_group_ep, 0) = 0 and coalesce(sm.event_position, 0) = 0)
           )
           and sm.closed_bucket = 'sort_transfer'
+          and not sm.replay_last
           and cps.dependent_operation_id is null
       ) and (
         select count(distinct q2.dependent_operation_id)
@@ -7069,6 +7112,7 @@ begin
         and q.quantity = 0
         and q.dependent_operation_id is null
         and sm.closed_bucket = 'sort_transfer'
+        and not sm.replay_last
         and sm.accounting_run_id is not distinct from v_group_run_id
         and (
           (
@@ -7329,6 +7373,7 @@ begin
       -- propagated sort shares). Skip a sending sort_transfer leg already absorbed by
       -- a current_date_source group at the same (item_id, occurred_at, event_position, accounting_run_id).
       if v_closed_bucket = 'sort_transfer'
+      and not v_replay_last
       and exists (
         select 1
         from app.closed_period_sources cps
@@ -7359,7 +7404,21 @@ begin
         return;
       end if;
 
-      if v_closed_cause is not null then
+      if v_replay_last then
+        -- A share of a closed sort is one group with its own position.
+        select min(q.movement_id), coalesce(sum(q.total_cost), 0::numeric(14, 2))
+        into v_group_anchor, v_group_total
+        from ledger_scratch.recompute_row q
+        join app.stock_movements sm on sm.id = q.movement_id
+        where q.item_id = p_item_id
+          and q.occurred_at = p_occurred_at
+          and q.event_position = v_group_ep
+          and sm.replay_last;
+
+        if p_movement_id <> v_group_anchor then
+          return;
+        end if;
+      elsif v_closed_cause is not null then
         select min(q.movement_id), coalesce(sum(q.total_cost), 0::numeric(14, 2))
         into v_group_anchor, v_group_total
         from ledger_scratch.recompute_row q
@@ -7370,6 +7429,7 @@ begin
           and q.quantity = 0
           and q.dependent_operation_id is null
           and sm.closed_cause_id = v_closed_cause
+          and not sm.replay_last
           and sm.cover_inflow_movement_id is null
           and sm.settlement_event_id is null;
 
@@ -9634,6 +9694,67 @@ $$;
 comment on function app.closed_bucket_weights (uuid, timestamptz, timestamptz) is 'Quantity weights for COGS, waste, count, and sort_transfer since the document. Quantity 0 rows have no weight.';
 
 revoke all on function app.closed_bucket_weights (uuid, timestamptz, timestamptz)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+-- The weights of a share that a closed sort passes on to an output. When nothing
+-- took from the output after the sort, what took from it before did: the sort
+-- covered that shortage. The last one of them gets the share.
+create function app.closed_share_weights (
+  p_item_id uuid,
+  p_doc_at timestamptz,
+  p_change timestamptz
+) returns numeric[] language plpgsql stable security definer
+set
+  search_path = '' as $$
+declare
+  v_weights numeric[] := app.closed_bucket_weights (p_item_id, p_doc_at, p_change);
+  v_bucket text;
+begin
+  if v_weights[1] + v_weights[2] + v_weights[3] + v_weights[4] <> 0 then
+    return v_weights;
+  end if;
+
+  select
+    case
+      when sm.movement_type = 'closed_period'::app.movement_type then sm.closed_bucket
+      when sm.movement_type = 'sale'::app.movement_type then 'cogs'
+      when sm.movement_type = 'count_adjustment'::app.movement_type then 'count'
+      else 'waste'
+    end
+  into v_bucket
+  from app.stock_movements sm
+  where sm.item_id = p_item_id
+    and sm.occurred_at <= p_doc_at
+    and sm.quantity < 0
+    and (
+      sm.movement_type in (
+        'sale'::app.movement_type,
+        'waste'::app.movement_type,
+        'sort_loss'::app.movement_type,
+        'count_adjustment'::app.movement_type
+      )
+      or (
+        sm.movement_type = 'closed_period'::app.movement_type
+        and sm.closed_bucket in ('cogs', 'waste', 'count')
+      )
+    )
+  order by sm.occurred_at desc, sm.id desc
+  limit 1;
+
+  return array[
+    case when v_bucket = 'cogs' then 1 else 0 end,
+    case when v_bucket = 'waste' then 1 else 0 end,
+    case when v_bucket = 'count' then 1 else 0 end,
+    0
+  ]::numeric[];
+end;
+$$;
+
+revoke all on function app.closed_share_weights (uuid, timestamptz, timestamptz)
 from
   public,
   anon,
@@ -13452,7 +13573,7 @@ begin
   -- loads one checkpointed item's suffix into ledger_scratch.recompute_row in
   -- two disjoint indexed branches (LATER 2 time arm on stock_movements_item_occurred_idx,
   -- ID arm on stock_movements_item_id_idx), assigning ord_class = 2 to
-  -- current_date_source rows (LATER 6).
+  -- current_date_source rows (LATER 6) and to replay_last rows.
   if p_before_sort_at is null and p_cut_before_at is null then
     -- Branch 1: time range strictly after cut_occurred_at.
     with cand as materialized (
@@ -13486,7 +13607,7 @@ begin
       sm.id, false, sm.batch_id, sm.item_id, sm.movement_type, sm.occurred_at,
       sm.quantity, sm.unit_cost, sm.total_cost, sm.movement_type in ('purchase', 'opening'),
       sm.shift_id, sm.source_type, sm.source_id, sm.note,
-      case when sm.dependent_mode = 'current_date_source' then 2 else 0 end,
+      case when sm.dependent_mode = 'current_date_source' or sm.replay_last then 2 else 0 end,
       0, false, coalesce(sm.event_position, sm.id), coalesce(sm.piece_position, 0),
       coalesce(sm.engine_valued, false), sm.dependent_operation_id, sm.dependent_role,
       sm.dependent_mode
@@ -13545,7 +13666,7 @@ begin
       sm.id, false, sm.batch_id, sm.item_id, sm.movement_type, sm.occurred_at,
       sm.quantity, sm.unit_cost, sm.total_cost, sm.movement_type in ('purchase', 'opening'),
       sm.shift_id, sm.source_type, sm.source_id, sm.note,
-      case when sm.dependent_mode = 'current_date_source' then 2 else 0 end,
+      case when sm.dependent_mode = 'current_date_source' or sm.replay_last then 2 else 0 end,
       0, false, coalesce(sm.event_position, sm.id), coalesce(sm.piece_position, 0),
       coalesce(sm.engine_valued, false), sm.dependent_operation_id, sm.dependent_role,
       sm.dependent_mode
@@ -13605,7 +13726,7 @@ begin
       sm.id, false, sm.batch_id, sm.item_id, sm.movement_type, sm.occurred_at,
       sm.quantity, sm.unit_cost, sm.total_cost, sm.movement_type in ('purchase', 'opening'),
       sm.shift_id, sm.source_type, sm.source_id, sm.note,
-      case when sm.dependent_mode = 'current_date_source' then 2 else 0 end,
+      case when sm.dependent_mode = 'current_date_source' or sm.replay_last then 2 else 0 end,
       0, false, coalesce(sm.event_position, sm.id), coalesce(sm.piece_position, 0),
       coalesce(sm.engine_valued, false), sm.dependent_operation_id, sm.dependent_role,
       sm.dependent_mode
@@ -13666,7 +13787,7 @@ begin
       sm.id, false, sm.batch_id, sm.item_id, sm.movement_type, sm.occurred_at,
       sm.quantity, sm.unit_cost, sm.total_cost, sm.movement_type in ('purchase', 'opening'),
       sm.shift_id, sm.source_type, sm.source_id, sm.note,
-      case when sm.dependent_mode = 'current_date_source' then 2 else 0 end,
+      case when sm.dependent_mode = 'current_date_source' or sm.replay_last then 2 else 0 end,
       0, false, coalesce(sm.event_position, sm.id), coalesce(sm.piece_position, 0),
       coalesce(sm.engine_valued, false), sm.dependent_operation_id, sm.dependent_role,
       sm.dependent_mode
@@ -14090,6 +14211,8 @@ declare
   v_fx_src_kind text;
   v_fx_src_id text;
   v_fx_cls_bucket text;
+  v_spill_weights numeric[];
+  v_spill_from timestamptz;
   v_fx_cls_reason text;
   v_fx_cls_report text;
   v_fx_leg record;
@@ -14241,7 +14364,7 @@ begin
     sm.source_id,
     sm.note,
     case
-      when sm.dependent_mode = 'current_date_source' then 2
+      when sm.dependent_mode = 'current_date_source' or sm.replay_last then 2
       when sm.movement_type = 'count_adjustment'
       and exists (
         select
@@ -15605,6 +15728,64 @@ begin
         v_fx_cls_bucket := v_fx_leg.bucket;
         v_fx_cls_reason := v_fx_leg.waste_reason;
         v_fx_cls_report := v_fx_leg.report_class;
+      end if;
+
+      -- A share of a closed sort that the stock of the output can no longer hold
+      -- goes to the line that consumed the output. The first adjustment decides,
+      -- a later one takes back from the same line.
+      if v_fx_cls_bucket = 'cogs'
+      and exists (
+        select 1
+        from app.stock_movements sm
+        where sm.id = e.movement_id
+          and sm.replay_last
+          and sm.closed_bucket = 'sort_transfer'
+      ) then
+        select ca.posting_bucket
+        into v_fx_leg
+        from app.stock_movements ca
+        where ca.adjusts_movement_id = e.movement_id
+          and ca.movement_type = 'cost_adjustment'::app.movement_type
+          and ca.settlement_event_id is null
+        order by ca.id
+        limit 1;
+
+        if found then
+          v_fx_cls_bucket := coalesce(v_fx_leg.posting_bucket, 'cogs');
+        else
+          -- Since the sort that was covered; a share of a dependent operation does
+          -- not name its sort, there the last receipt of the output counts.
+          select sort_out.occurred_at
+          into v_spill_from
+          from app.closed_period_sources src
+          join app.stock_movements sort_out
+            on sort_out.id = case when src.source_kind = 'cover' then src.source_id::bigint end
+          where src.movement_id = e.movement_id;
+
+          if not found then
+            select max(receipt.occurred_at)
+            into v_spill_from
+            from app.stock_movements receipt
+            where receipt.item_id = e.item_id
+              and receipt.occurred_at <= v_fx_at
+              and (
+                receipt.movement_type = 'sort_in'::app.movement_type
+                or (
+                  receipt.movement_type = 'closed_period'::app.movement_type
+                  and receipt.closed_economic_kind = 'sort_in'
+                )
+              );
+          end if;
+
+          v_spill_weights := app.closed_share_weights (
+            e.item_id, coalesce(v_spill_from, v_fx_at) - interval '1 microsecond', v_fx_at
+          );
+          v_fx_cls_bucket := case
+            when v_spill_weights[1] >= greatest(v_spill_weights[2], v_spill_weights[3]) then 'cogs'
+            when v_spill_weights[2] >= v_spill_weights[3] then 'waste'
+            else 'count'
+          end;
+        end if;
       end if;
 
       if v_diff <> 0 then
@@ -17239,7 +17420,7 @@ begin
     from app.stock_movements sm
     where sm.item_id = p_item_id
       and sm.occurred_at = p_at
-      and sm.dependent_mode = 'current_date_source'
+      and (sm.dependent_mode = 'current_date_source' or sm.replay_last)
   ) then
     return query select v_live.on_hand_qty, v_live.on_hand_value, v_live.has_uncovered_deficit;
     return;
@@ -27740,14 +27921,14 @@ begin
     if v_late then
       perform app.replay_component (v_item_ids, '[]'::jsonb, v_count_id, true);
     -- LATER 6: If a zero-delta count did not enter post_movements_with_batch,
-    -- still replay when a current_date_source (ord_class = 2) exists at v_counted_at.
+    -- still replay when a row of ord_class = 2 exists at v_counted_at.
     elsif pg_catalog.jsonb_array_length(v_movements) = 0
     and exists (
       select 1
       from app.stock_movements sm
       where sm.item_id = any (v_item_ids)
         and sm.occurred_at = v_counted_at
-        and sm.dependent_mode = 'current_date_source'
+        and (sm.dependent_mode = 'current_date_source' or sm.replay_last)
     ) then
       perform app.replay_component (v_item_ids, '[]'::jsonb, v_count_id, true);
     end if;
@@ -30814,6 +30995,14 @@ begin
   where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id()
     and ctx.run_token = p_token;
 
+  -- A posting that covered a closed sort without a replay after it.
+  if exists (select 1 from ledger_scratch.sort_share_pending) then
+    select r.* into strict v_run
+    from app.accounting_runs r
+    where r.id = v_context.posting_run_id;
+    perform app.publish_sort_shares (v_run, v_run.cause_id);
+  end if;
+
   if v_context.entry_point not in ('replay_execute', 'finish_closed_cause') then
     select jsonb_build_array(start.item, start.balance, delta.quantity, delta.value,
       finish.on_hand_qty, finish.on_hand_value)
@@ -31523,8 +31712,6 @@ declare
   v_def_src_kind text;
   v_def_src_id text;
   v_delta record;
-  v_sort_batch uuid;
-  v_sort_at timestamptz;
 begin
   if not exists (
     select 1 from ledger_scratch.accounting_run_context ctx
@@ -31743,22 +31930,17 @@ begin
       case when v_on_deficit then 'deficit' else 'inflow' end, v_delta.delta);
 
     -- S0. What the source of a closed sort gives through a cover, its outputs
-    -- receive on the day of the change.
+    -- receive on the day of the change: once per posting and net, because another
+    -- cover of the same shortage may replace this one in the same posting.
     if v_delta.bucket = 'inventory' and p_deficit.movement_id is not null then
-      select sm.batch_id, sm.occurred_at
-      into v_sort_batch, v_sort_at
+      insert into ledger_scratch.sort_share_pending as pending (deficit_movement_id, amount)
+      select sm.id, -v_delta.delta
       from app.stock_movements sm
       where sm.id = p_deficit.movement_id
         and sm.movement_type = 'closed_period'::app.movement_type
-        and sm.closed_economic_kind = 'sort_out';
-
-      if found then
-        perform app.propagate_replayed_sort_share_internal (
-          v_batch, p_run.id, p_deficit.item_id, v_sort_at - interval '1 microsecond', p_run.t_change,
-          app.closed_containing_shift (p_run.t_change), -v_delta.delta, 'cover', p_deficit.movement_id::text,
-          0, '{}'::uuid[], null, 0, null, v_sort_batch
-        );
-      end if;
+        and sm.closed_economic_kind = 'sort_out'
+      on conflict (deficit_movement_id) do update set
+        amount = pending.amount + excluded.amount;
     end if;
 
     if (v_on_deficit and v_delta.posted_c = 0 and v_delta.posted_b + v_delta.delta = 0)
@@ -32010,6 +32192,44 @@ begin
 end;
 $$;
 
+-- Passes the collected shares on to the outputs. What adds value goes first, so
+-- that a share taken from the same output does not meet an empty stock.
+create function app.publish_sort_shares (p_run app.accounting_runs, p_cause uuid) returns void language plpgsql security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+declare
+  v_share record;
+begin
+  for v_share in
+    with taken as (
+      delete from ledger_scratch.sort_share_pending pending
+      where pending.deficit_movement_id is not null
+      returning pending.deficit_movement_id, pending.amount
+    )
+    select taken.deficit_movement_id, taken.amount, sm.item_id, sm.batch_id, sm.occurred_at
+    from taken
+    join app.stock_movements sm on sm.id = taken.deficit_movement_id
+    where taken.amount <> 0
+    order by taken.amount < 0, taken.deficit_movement_id
+  loop
+    perform app.propagate_replayed_sort_share_internal (
+      p_cause, p_run.id, v_share.item_id, v_share.occurred_at - interval '1 microsecond', p_run.t_change,
+      app.closed_containing_shift (p_run.t_change), v_share.amount, 'cover', v_share.deficit_movement_id::text,
+      0, '{}'::uuid[], null, 0, null, v_share.batch_id
+    );
+  end loop;
+end;
+$$;
+
+revoke all on function app.publish_sort_shares (app.accounting_runs, uuid)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 create function app.publish_replayed_settlements (p_cause uuid, p_walked_ids bigint[]) returns void language plpgsql security definer
 set
   search_path = ''
@@ -32088,7 +32308,8 @@ begin
 
   if not exists (
     select 1 from ledger_scratch.recompute_cover_pair t where t.settlement_kind is not null
-  ) then
+  )
+  and not exists (select 1 from ledger_scratch.sort_share_pending) then
     return;
   end if;
 
@@ -32108,6 +32329,7 @@ begin
       v_target.settlement_kind, v_target.covered_qty, v_target.provisional_value, v_target.inflow_value, 0, null, p_cause);
   end loop;
 
+  perform app.publish_sort_shares (v_run, p_cause);
   perform app.finish_accounting_posting(v_run_token);
 end;
 $$;
@@ -32788,6 +33010,7 @@ declare
   v_bucket_names text[] := array['cogs', 'waste', 'count'];
   v_amt numeric(14, 2);
   v_child_sort numeric(14, 2);
+  v_ep bigint;
   v_visited_next uuid[];
   v_out_weights numeric[];
 begin
@@ -33076,12 +33299,14 @@ begin
     batch_id, item_id, movement_type, occurred_at, quantity, unit_cost, total_cost,
     is_provisional, shift_id, source_type, source_id, closed_bucket, closed_cause_id,
     closed_economic_kind, event_position, piece_position, accounting_run_id,
-    posting_bucket
+    posting_bucket, replay_last
   ) values (
     p_cause, p_item_id, 'closed_period'::app.movement_type, p_change, 0, 0, -p_sort,
     false, null, 'closed_period', p_source_id, 'sort_transfer', p_cause,
     null, coalesce(p_event_position, 0), coalesce(p_piece_position, case when -p_sort < 0 then 12 else 4 end), p_run_id,
-    'sort_transfer'
+    'sort_transfer',
+    -- An output that passes its share on: the row belongs to the group of its receipt.
+    p_dependent_operation_id is null and p_depth > 0
   ) returning id into v_move;
 
   insert into app.closed_period_sources (
@@ -33208,16 +33433,27 @@ begin
         continue;
       end if;
 
+      -- R0. The share is computed from the balance after everything else of this
+      -- instant, so it stands after all of it, also in the next replay.
+      select greatest(
+        coalesce(max(coalesce(sm.event_position, sm.id)), 0) + 1,
+        pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'))
+      )
+      into v_ep
+      from app.stock_movements sm
+      where sm.item_id = v_out.item_id
+        and sm.occurred_at = p_change;
+
       insert into app.stock_movements (
         batch_id, item_id, movement_type, occurred_at, quantity, unit_cost, total_cost,
         is_provisional, shift_id, source_type, source_id, closed_bucket, closed_cause_id,
         closed_economic_kind, event_position, piece_position, accounting_run_id,
-        posting_bucket
+        posting_bucket, replay_last
       ) values (
         p_cause, v_out.item_id, 'closed_period'::app.movement_type, p_change, 0, 0, v_piece,
         false, null, 'closed_period', p_source_id, 'sort_transfer', p_cause,
-        null, 0, case when v_piece < 0 then 8 else 0 end, p_run_id,
-        'sort_transfer'
+        null, v_ep, case when v_piece < 0 then 8 else 0 end, p_run_id,
+        'sort_transfer', true
       ) returning id into v_move;
 
       insert into app.closed_period_sources (
@@ -33289,7 +33525,7 @@ begin
       end if;
 
       v_natural := pg_catalog.round(v_piece - v_raw, 2);
-      v_child_weights := app.closed_bucket_weights (v_out.item_id, v_out.occurred_at, p_change);
+      v_child_weights := app.closed_share_weights (v_out.item_id, v_out.occurred_at, p_change);
       v_weight_sum := v_child_weights[1] + v_child_weights[2] + v_child_weights[3] + v_child_weights[4];
       v_consume_sum := v_child_weights[1] + v_child_weights[2] + v_child_weights[3];
 
@@ -33322,12 +33558,12 @@ begin
             batch_id, item_id, movement_type, occurred_at, quantity, unit_cost, total_cost,
             is_provisional, shift_id, source_type, source_id, closed_bucket, closed_cause_id,
             closed_economic_kind, event_position, piece_position, accounting_run_id,
-            posting_bucket
+            posting_bucket, replay_last
           ) values (
             p_cause, v_out.item_id, 'closed_period'::app.movement_type, p_change, 0, 0, v_amt,
             false, null, 'closed_period', p_source_id, v_bucket_names[v_bi], p_cause,
-            null, 0, case when v_amt < 0 then 9 else 1 end, p_run_id,
-            v_bucket_names[v_bi]
+            null, v_ep, case when v_amt < 0 then 9 else 1 end, p_run_id,
+            v_bucket_names[v_bi], true
           ) returning id into v_move;
 
           insert into app.closed_period_sources (
@@ -33379,7 +33615,7 @@ begin
         perform app.propagate_replayed_sort_share_internal (
           p_cause, p_run_id, v_out.item_id, v_out.occurred_at, p_change, p_shift,
           v_child_sort, p_source_kind, p_source_id, p_depth + 1, v_visited_next,
-          null, 0, null
+          null, v_ep, null
         );
       end if;
     end loop;
@@ -38304,7 +38540,16 @@ begin
    and b.occurred_at = a.occurred_at
    and b.accounting_run_id is not distinct from a.accounting_run_id
    and (a.economic_at, a.h_ep, a.h_pp, a.op_id) < (b.economic_at, b.h_ep, b.h_pp, b.op_id)
-  where (a.min_ep, a.min_pp) >= (b.min_ep, b.min_pp);
+  where (a.min_ep, a.min_pp) >= (b.min_ep, b.min_pp)
+    -- A share of a closed sort between them: the later one was posted by a later walk.
+    and not exists (
+      select 1
+      from app.stock_movements late
+      where late.item_id = a.item_id
+        and late.occurred_at = a.occurred_at
+        and late.replay_last
+        and late.event_position between b.min_ep and a.min_ep
+    );
 
   -- 12c (A0). Per-class dependent required_amount equals total posted source credit
   --     for every active (non-cancelled) dependent operation.
@@ -38473,8 +38718,12 @@ begin
           when sm.movement_type = 'cost_adjustment'::app.movement_type and sm.settlement_event_id is not null then ik.ord_class
           when sm.movement_type = 'cost_adjustment'::app.movement_type and sm.cover_inflow_movement_id is not null then 0
           when sm.movement_type = 'cost_adjustment'::app.movement_type and sm.adjusts_movement_id is not null then
-            case when tgt.movement_type in ('count_adjustment', 'count_compensation') then 1 else 0 end
-          when sm.dependent_mode in ('current_date_source', 'current_date_cap_offset') then 2
+            case
+              when tgt.replay_last then 2
+              when tgt.movement_type in ('count_adjustment', 'count_compensation') then 1
+              else 0
+            end
+          when sm.dependent_mode in ('current_date_source', 'current_date_cap_offset') or sm.replay_last then 2
           when sm.movement_type = 'closed_period'::app.movement_type
             and sm.closed_bucket = 'sort_transfer'
             and sm.quantity = 0
@@ -38578,6 +38827,7 @@ begin
       and sm.quantity = 0
       and sm.dependent_operation_id is null
       and sm.closed_bucket = 'sort_transfer'
+      and not sm.replay_last
       and sm.accounting_run_id is not distinct from v_g.run_id
       and (
         (cps.dependent_operation_id = v_g.op_id and sm.event_position = v_g.ep)
@@ -38807,7 +39057,7 @@ begin
         'resolve_source_class', 'add_recompute_source_diff', 'compute_dependent_return_vector',
         'apply_dependent_source_change', 'replay_apply_dependent_return',
         'replay_apply_dependent_reclass', 'publish_replayed_dependents',
-        'propagate_replayed_sort_share', 'propagate_replayed_sort_share_internal',
+        'propagate_replayed_sort_share', 'propagate_replayed_sort_share_internal', 'publish_sort_shares',
         'owner_reversal_settlement_splits',
         'is_authorized_historical_run', 'assert_c0_write_allowed',
         'dependent_op_publish_order', 'dependent_current_date_event_position',
