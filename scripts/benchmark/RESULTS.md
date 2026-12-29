@@ -11,26 +11,26 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - stock_count_anchors: 35
 - weekly anchors: 5
 - events plus anchors: 3538
-- queue depth 1 ms: 0.727
-- queue depth 50000 ms: 0.845
+- queue depth 1 ms: 0.566
+- queue depth 50000 ms: 0.521
 - suffix index range: true
 - suffix rows: 4
 - time arm rows: 2
 - id arm rows: 2
 - time arm index: true
 - id arm index: true
-- confirming replay ms: 23.032
+- confirming replay ms: 33.187
 - prefix rows: 0
 - resumed from checkpoint: true
 - shared hit+read limit: 5000
 - fresh buffers: 3
-- selective restore seconds: 0.01
+- selective restore seconds: 0.018
 - selective restore crossed 2s: false
 - selective prefix rows: 0
 - selective deficit rows: 1
 - selective buffers: 10
 - selective resumed: true
-- large-share restore seconds: 0.016
+- large-share restore seconds: 0.021
 - large-share restore crossed 2s: false
 - large-share prefix rows: 0
 - large-share deficit rows: 201
@@ -43,9 +43,9 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - receipt_kind: posting
 - per-item movement links match negated requirements: true
 - split normal and provisional: true
-- wall clock seconds: 0.099
+- wall clock seconds: 0.145
 - crossed 2s: false
-- aged cover seconds: 0.027
+- aged cover seconds: 0.035
 - aged cover crossed 2s: false
 - aged prefix rows: 0
 - aged deficit rows: 1
@@ -63,15 +63,15 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - stock_count_anchors: 365
 - weekly anchors: 52
 - events plus anchors: 36868
-- queue depth 1 ms: 5.935
-- queue depth 50000 ms: 5.948
+- queue depth 1 ms: 7.89
+- queue depth 50000 ms: 5.848
 - suffix index range: true
 - suffix rows: 4
 - time arm rows: 2
 - id arm rows: 2
 - time arm index: true
 - id arm index: true
-- confirming replay ms: 43.754
+- confirming replay ms: 42.692
 - prefix rows: 0
 - resumed from checkpoint: true
 - shared hit+read limit: 5000
@@ -82,7 +82,7 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - selective deficit rows: 1
 - selective buffers: 11
 - selective resumed: true
-- large-share restore seconds: 0.022
+- large-share restore seconds: 0.028
 - large-share restore crossed 2s: false
 - large-share prefix rows: 0
 - large-share deficit rows: 404
@@ -95,9 +95,9 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - receipt_kind: posting
 - per-item movement links match negated requirements: true
 - split normal and provisional: true
-- wall clock seconds: 0.167
+- wall clock seconds: 0.15
 - crossed 2s: false
-- aged cover seconds: 0.027
+- aged cover seconds: 0.03
 - aged cover crossed 2s: false
 - aged prefix rows: 0
 - aged deficit rows: 1
@@ -115,26 +115,26 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - stock_count_anchors: 730
 - weekly anchors: 104
 - events plus anchors: 73733
-- queue depth 1 ms: 14.34
-- queue depth 50000 ms: 16.037
+- queue depth 1 ms: 13.259
+- queue depth 50000 ms: 14.468
 - suffix index range: true
 - suffix rows: 4
 - time arm rows: 2
 - id arm rows: 2
 - time arm index: true
 - id arm index: true
-- confirming replay ms: 146.526
+- confirming replay ms: 157.844
 - prefix rows: 0
 - resumed from checkpoint: true
 - shared hit+read limit: 5000
 - fresh buffers: 4
-- selective restore seconds: 0.022
+- selective restore seconds: 0.015
 - selective restore crossed 2s: false
 - selective prefix rows: 0
 - selective deficit rows: 1
 - selective buffers: 11
 - selective resumed: true
-- large-share restore seconds: 0.03
+- large-share restore seconds: 0.026
 - large-share restore crossed 2s: false
 - large-share prefix rows: 0
 - large-share deficit rows: 810
@@ -147,7 +147,7 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - receipt_kind: posting
 - per-item movement links match negated requirements: true
 - split normal and provisional: true
-- wall clock seconds: 0.31
+- wall clock seconds: 0.345
 - crossed 2s: false
 - aged cover seconds: 0.03
 - aged cover crossed 2s: false
@@ -169,8 +169,8 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - checkpoint cut: 2026-12-28T10:00:00+00:00
 - session warmup: rolled-back record_purchase (warmed)
 - shared hit+read limit: 5000
-- warmed rpc buffers: 2498
-- warmed rpc seconds: 0.022
+- warmed rpc buffers: 2499
+- warmed rpc seconds: 0.024
 - crossed 2s: false
 - gate: PASS
 
@@ -185,8 +185,8 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - checkpoint cut: 2026-12-28T10:00:00+00:00
 - session warmup: rolled-back record_purchase (warmed)
 - shared hit+read limit: 5000
-- warmed rpc buffers: 2394
-- warmed rpc seconds: 0.023
+- warmed rpc buffers: 2395
+- warmed rpc seconds: 0.025
 - crossed 2s: false
 - gate: PASS
 
@@ -201,9 +201,9 @@ Synthetic catalog. Each history ends yesterday: past orders are frozen activatio
 - checkpoint cut: 2026-12-28T10:00:00+00:00
 - session warmup: rolled-back record_purchase (warmed)
 - shared hit+read limit: 5000
-- warmed rpc buffers: 2429
-- warmed rpc seconds: 0.027
+- warmed rpc buffers: 2420
+- warmed rpc seconds: 0.026
 - crossed 2s: false
 - gate: PASS
 
-The 35-day, 1-year, and 2-year histories passed the gate. --resume is supported only before measurement starts. A committed measurement needs pnpm db:reset and a rerun. Sort-traversal warmed RPC buffers stayed flat within 10%: 35-day sorts 2498 warmed buffers / 0.022s; 1-year sorts 2394 warmed buffers / 0.023s; 2-year sorts 2429 warmed buffers / 0.027s.
+The 35-day, 1-year, and 2-year histories passed the gate. --resume is supported only before measurement starts. A committed measurement needs pnpm db:reset and a rerun. Sort-traversal warmed RPC buffers stayed flat within 10%: 35-day sorts 2499 warmed buffers / 0.024s; 1-year sorts 2395 warmed buffers / 0.025s; 2-year sorts 2420 warmed buffers / 0.026s.
