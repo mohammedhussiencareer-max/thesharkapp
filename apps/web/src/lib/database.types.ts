@@ -2163,14 +2163,14 @@ isOneToOne: false
                   ]
                 },"source_classification_intervals": {
                   Row: {
-                    "bucket": string,"effective_from_at": string,"effective_from_pos": number,"effective_to_at": string | null,"effective_to_pos": number | null,"id": number,"item_id": string,"operation_id": number | null,"report_class": string | null,"source_id": string,"source_kind": string,"waste_reason": string | null
+                    "bucket": string,"effective_from_at": string,"effective_from_pos": number,"effective_to_at": string | null,"effective_to_pos": number | null,"ended_movement_id": number | null,"id": number,"item_id": string,"operation_id": number | null,"report_class": string | null,"source_id": string,"source_kind": string,"waste_reason": string | null
                   }
                   ComputedFields: never
                   Insert: {
-                    "bucket": string,"effective_from_at": string,"effective_from_pos"?: number,"effective_to_at"?: string | null,"effective_to_pos"?: number | null,"id"?: never,"item_id": string,"operation_id"?: number | null,"report_class"?: string | null,"source_id": string,"source_kind": string,"waste_reason"?: string | null
+                    "bucket": string,"effective_from_at": string,"effective_from_pos"?: number,"effective_to_at"?: string | null,"effective_to_pos"?: number | null,"ended_movement_id"?: number | null,"id"?: never,"item_id": string,"operation_id"?: number | null,"report_class"?: string | null,"source_id": string,"source_kind": string,"waste_reason"?: string | null
                   }
                   Update: {
-                    "bucket"?: string,"effective_from_at"?: string,"effective_from_pos"?: number,"effective_to_at"?: string | null,"effective_to_pos"?: number | null,"id"?: never,"item_id"?: string,"operation_id"?: number | null,"report_class"?: string | null,"source_id"?: string,"source_kind"?: string,"waste_reason"?: string | null
+                    "bucket"?: string,"effective_from_at"?: string,"effective_from_pos"?: number,"effective_to_at"?: string | null,"effective_to_pos"?: number | null,"ended_movement_id"?: number | null,"id"?: never,"item_id"?: string,"operation_id"?: number | null,"report_class"?: string | null,"source_id"?: string,"source_kind"?: string,"waste_reason"?: string | null
                   }
                   Relationships: [
                     {
@@ -3174,7 +3174,7 @@ isOneToOne: true
 { Args: { "p_item_id": string }; Returns: number
                            },
 "ensure_source_class_interval":
-{ Args: { "p_at": string,"p_bucket": string,"p_item_id": string,"p_operation_id"?: number,"p_pos": number,"p_report_class": string,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
+{ Args: { "p_at": string,"p_bucket": string,"p_item_id": string,"p_movement_id": number,"p_operation_id": number,"p_pos": number,"p_report_class": string,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
                            },
 "expand_recipe":
 { Args: { "p_at": string,"p_output_qty": number,"p_output_unit": string,"p_recipe_id": string }; Returns: Json
@@ -3942,7 +3942,7 @@ isOneToOne: true
 { Args: { "p_at": string }; Returns: string
                            },
 "resolve_source_class":
-{ Args: { "p_at": string,"p_fallback_bucket": string,"p_fallback_reason": string,"p_fallback_report": string,"p_item_id": string,"p_pos": number,"p_source_id": string,"p_source_kind": string }; Returns: {
+{ Args: { "p_at": string,"p_fallback_bucket": string,"p_fallback_reason": string,"p_fallback_report": string,"p_item_id": string,"p_movement_id": number,"p_pos": number,"p_source_id": string,"p_source_kind": string }; Returns: {
               "bucket": string,"report_class": string,"waste_reason": string
             }[]
                            },

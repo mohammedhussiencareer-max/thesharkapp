@@ -15857,6 +15857,29 @@ where
 limit
   1;
 
+-- A measured posting is rolled back: its dead rows stay in the scratch tables, but the
+-- cleanup it makes does not. So the reads would also depend on what earlier tests left
+-- behind. Both measurements start with empty scratch tables.
+create function pg_temp.empty_round7l_scratch () returns void language sql as $$
+  truncate
+    ledger_scratch.accounting_run_context,
+    ledger_scratch.recompute_anchor,
+    ledger_scratch.recompute_bal,
+    ledger_scratch.recompute_cover_pair,
+    ledger_scratch.recompute_def,
+    ledger_scratch.recompute_dep_class_target,
+    ledger_scratch.recompute_dep_target,
+    ledger_scratch.recompute_effect,
+    ledger_scratch.recompute_override,
+    ledger_scratch.recompute_piece,
+    ledger_scratch.recompute_row,
+    ledger_scratch.recompute_seq,
+    ledger_scratch.recompute_source_diff,
+    ledger_scratch.replay_probe_pieces,
+    ledger_scratch.replay_restore_plan,
+    ledger_scratch.replay_resume;
+$$;
+
 create function pg_temp.measure_round7l_cover_buffers () returns table (
   transfers_buffers bigint,
   value_buffers bigint,
@@ -15950,6 +15973,7 @@ analyze app.recognized_contribution;
 
 do $$
 begin
+  perform pg_temp.empty_round7l_scratch ();
   for i in 1..6 loop
     perform * from pg_temp.measure_round7l_cover_buffers ();
   end loop;
@@ -16063,6 +16087,7 @@ analyze app.recognized_contribution;
 -- relcache and plan-cache invalidation is not counted as table scans.
 do $$
 begin
+  perform pg_temp.empty_round7l_scratch ();
   for i in 1..6 loop
     perform * from pg_temp.measure_round7l_cover_buffers ();
   end loop;
