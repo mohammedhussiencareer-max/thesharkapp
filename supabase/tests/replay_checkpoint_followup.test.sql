@@ -120,6 +120,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 create function pg_temp.post_opening_at_clock (p_movements jsonb) returns uuid language plpgsql as $f$
 declare
   v_prev text := coalesce(pg_catalog.current_setting('app.test_clock', true), '');
@@ -139,6 +146,10 @@ begin
 
   perform set_config('app.t_change_chosen', '', true);
   perform set_config('app.test_clock', v_prev, true);
+  -- More than 60 days ahead again: the documented step after a long break.
+  update app.accounting_window_watermark
+  set window_start = app.restatement_window_start (app.accounting_clock_now ())
+  where app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
   return v_batch;
 end;
 $f$;
@@ -2627,6 +2638,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 delete from app.accounting_window_watermark
 where
   window_start > app.restatement_window_start ();
@@ -2765,6 +2783,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 -- A span is the first poster of a complete order that needs 10 and has a
 -- confirmed return of 2, so the deduction is 8.
@@ -3413,6 +3438,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 delete from app.accounting_window_watermark
 where
   window_start > app.restatement_window_start ();
@@ -3937,6 +3969,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 create temp table f6_h1_waste as
 select
@@ -4767,6 +4806,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 create temp table f6_increase_waste as
 select
   movement.id,
@@ -5583,6 +5629,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 delete from app.accounting_window_watermark
 where
   window_start > app.restatement_window_start ();
@@ -5824,6 +5877,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 delete from app.accounting_window_watermark
 where
   window_start > app.restatement_window_start ();
@@ -6053,6 +6113,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 insert into
   app.stock_items (id, name, kind, base_unit, count_frequency)
 values
@@ -6156,6 +6223,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 select
   app.record_purchase (
@@ -6371,6 +6445,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 select
   app.post_movements (
     jsonb_build_array(
@@ -6583,6 +6664,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 select
   app.post_engine_outflows (
@@ -7009,6 +7097,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 delete from app.accounting_window_watermark
 where
   window_start > app.restatement_window_start ();
@@ -7220,6 +7315,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 select
   app.post_movements (
@@ -8096,6 +8198,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 select
   app.replay_execute (
     array[
@@ -8819,6 +8928,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 select
   app.replay_execute (
@@ -9953,6 +10069,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 select
   app.post_movements (
     jsonb_build_array(
@@ -10266,6 +10389,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 delete from app.accounting_window_watermark
 where
@@ -11035,6 +11165,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 create temp table p21_days as
 select
@@ -11997,6 +12134,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 select
   app.post_movements (
     jsonb_build_array(
@@ -12360,6 +12504,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 create temp table p21h_days as
 select
@@ -13328,6 +13479,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 select
   app.post_movements (
     jsonb_build_array(
@@ -13829,6 +13987,13 @@ select
     true
   );
 
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 select
   app.post_movements (
     jsonb_build_array(
@@ -13942,6 +14107,13 @@ select
     ),
     true
   );
+
+-- More than 60 days ahead: the documented step after a long break.
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
 insert into
   app.stock_items (

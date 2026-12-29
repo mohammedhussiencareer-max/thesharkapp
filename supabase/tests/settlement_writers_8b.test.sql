@@ -3273,6 +3273,14 @@ values
     'daily'
   );
 
+-- The scenario jumps ahead by more than 60 days: the documented step after a
+-- long break (docs/BACKUP.md).
+update app.accounting_window_watermark
+set
+  window_start = app.restatement_window_start (app.accounting_clock_now ())
+where
+  app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
+
 select
   app.record_opening_stock (
     '2027-06-01T08:00:00Z',

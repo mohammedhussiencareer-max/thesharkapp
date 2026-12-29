@@ -3187,8 +3187,8 @@ select
       where
         source.source_id in ('c54-aged-a', 'c54-aged-b')
     ),
-    1::bigint,
-    'orders before the window accumulate into one closed cause'
+    2::bigint,
+    'orders before the window post in one call, each with its own closed cause'
   );
 
 select

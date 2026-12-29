@@ -253,3 +253,25 @@ These could not be run in the sandbox where this was written; the first CI run o
 - The migration name the hosted history stores equals the repository file's suffix (`<version>_<name>.sql`), for both the MCP `apply_migration` and the CLI.
 - The normalised statement hash (SQL-aware, in `migration-hash.mjs`) makes one chunk stored by MCP and the same SQL split by the CLI compare equal. CI proves it for the CLI against the repository files; confirm it against the real hosted `schema_migrations` rows.
 - Three green daily runs, then one full restore into a temporary second free project, then delete that project with the owner's approval.
+
+## If the server date is wrong
+
+Days older than the restatement window (35 days) are closed, and the committed boundary `app.accounting_window_watermark` only moves forward. It is never lowered: that would open days whose figures are already final.
+
+**Posting fails with `accounting_clock_jump`.** The boundary would move more than 60 days after the last posting. Nothing was written.
+
+- The server date is wrong: correct it. Work goes on without another step.
+- The date is right and there really was no posting for more than 60 days: as the database owner, move the boundary to today's window once, then go on:
+
+```sql
+update app.accounting_window_watermark
+set window_start = app.restatement_window_start (now()), updated_at = now()
+where id = 1 and window_start < app.restatement_window_start (now());
+```
+
+**Posting fails with `window_watermark_regression`.** Something was posted while the date was ahead by 60 days or less, and the date has been corrected since. The days in between were closed too early.
+
+1. Do not lower the boundary, and do not enter anything while the date is in doubt.
+2. Take a backup of the present state, so that nothing entered since is lost.
+3. Restore the last backup from before the wrong date into an empty project, as described above, and enter what came after it again. Sales come back by themselves with the next sync.
+4. If the date was ahead by a day or two only, waiting until the real date has caught up is simpler. Entries can be written down on paper meanwhile.

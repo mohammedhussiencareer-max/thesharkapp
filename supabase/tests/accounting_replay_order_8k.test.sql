@@ -60,8 +60,11 @@ create function pg_temp.bal (p_item uuid) returns jsonb language sql as $$
   where item_id = p_item;
 $$;
 
+-- The first test seeds 25.00 on one side only. G0 names exactly that value, and
+-- any other difference counts as a problem.
 create function pg_temp.audit_count () returns bigint language sql as $$
-  select count(*) from app.audit_accounting_state ();
+  select count(*) from app.audit_accounting_state () a
+  where (a.check_name, a.found) is distinct from ('ledger_unbalanced', '25.00');
 $$;
 
 create function pg_temp.v0_ok (p_item uuid) returns boolean language plpgsql as $$
@@ -412,6 +415,20 @@ select
     and pg_temp.r0_both_noop ('8f000000-0000-4000-8000-000000000005')
     and pg_temp.audit_count () = 0,
     '[8k-L4b] V0 holds, R0 forced replay is a no-op, and audit returns 0 rows'
+  );
+
+select
+  is (
+    (
+      select
+        string_agg(a.found, ',')
+      from
+        app.audit_accounting_state () a
+      where
+        a.check_name = 'ledger_unbalanced'
+    ),
+    '25.00',
+    '[G0] the audit names a value that entered the stock on one side only'
   );
 
 -- ============================================================================
@@ -2079,6 +2096,31 @@ select
     '[true, 1, true]'::jsonb,
     '[8k-FIX6-4-bloat-guard] resumed replay with 1500 historical + 1 new anchor stays < 500 buffers under large durable-table growth and dead-tuple bloat'
   );
+
+-- The walk marker is given back on every way out of the walk.
+select
+  ok (
+    body.walk like '%loop%'
+    and body.walk !~ '\mreturn\M\s*;',
+    'replay_execute has no early return while app.replay_in_walk is set'
+  )
+from
+  (
+    select
+      split_part(
+        split_part(
+          p.prosrc,
+          'set_config(''app.replay_in_walk'', ''1'', true)',
+          2
+        ),
+        'set_config(''app.replay_in_walk'', '''', true)',
+        1
+      ) as walk
+    from
+      pg_proc p
+    where
+      p.oid = 'app.replay_execute(uuid[], jsonb, uuid, boolean)'::regprocedure
+  ) body;
 
 select
   *

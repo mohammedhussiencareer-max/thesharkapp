@@ -311,6 +311,22 @@ begin
     return 'negative recognized_contribution.quantity: ' || v_neg_bucket;
   end if;
 
+  -- D0: what the books recognize as waste is what the live waste documents say.
+  select format('recognized %s, live documents %s', r.qty, d.qty)
+  into v_neg_bucket
+  from
+    (
+      select coalesce(sum(c.quantity), 0) as qty
+      from app.recognized_contribution c
+      where c.item_id = p_item and c.source_kind = 'waste'
+    ) r
+    cross join (select coalesce(sum(w.qty), 0) as qty from fuzz8k_wastes w where w.active) d
+  where r.qty <> d.qty;
+
+  if v_neg_bucket is not null then
+    return 'D0 violated: ' || v_neg_bucket;
+  end if;
+
   select coalesce(sum(sm.quantity), 0), coalesce(sum(sm.total_cost), 0)
   into v_sum_qty, v_sum_val
   from app.stock_movements sm
@@ -875,7 +891,13 @@ begin
           when 1 then greatest(0, v_cur_qty) + 2
           else greatest(0, v_cur_qty - 2)
         end;
-        v_at := v_now - interval '1 minute';
+        -- Every second count is entered late: at an instant that already has later rows (O0).
+        v_rng := pg_temp.rng_step (v_rng);
+        if (v_rng % 2) = 0 then
+          v_at := greatest(v_start + interval '30 minutes', v_win_before + interval '2 hours', v_now - interval '3 days') + v_step * interval '1 second';
+        else
+          v_at := v_now - interval '1 minute';
+        end if;
         v_cnt_req := gen_random_uuid ();
         v_cnt_payload := jsonb_build_object(
           'request_id', v_cnt_req, 'frequency', 'daily',

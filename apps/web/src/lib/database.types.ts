@@ -2377,14 +2377,14 @@ isOneToOne: false
                   ]
                 },"stock_movements": {
                   Row: {
-                    "accounting_run_id": number | null,"adjusts_movement_id": number | null,"batch_id": string,"closed_bucket": string | null,"closed_cause_id": string | null,"closed_economic_kind": string | null,"cover_deficit_movement_id": number | null,"cover_inflow_movement_id": number | null,"created_at": string,"created_by": string | null,"dependent_mode": string | null,"dependent_operation_id": number | null,"dependent_role": string | null,"engine_valued": boolean | null,"event_position": number | null,"id": number,"is_provisional": boolean,"item_id": string,"movement_type": Database["app"]['Enums']["movement_type"],"note": string | null,"occurred_at": string,"piece_position": number | null,"posting_bucket": string | null,"posting_report_class": string | null,"posting_waste_reason": string | null,"quantity": number,"reverses_movement_id": number | null,"settlement_event_id": number | null,"settlement_locus": string | null,"shift_id": string | null,"source_id": string | null,"source_type": string | null,"total_cost": number,"unit_cost": number
+                    "accounting_run_id": number | null,"adjusts_movement_id": number | null,"batch_id": string,"closed_bucket": string | null,"closed_cause_id": string | null,"closed_economic_kind": string | null,"cover_deficit_movement_id": number | null,"cover_inflow_movement_id": number | null,"created_at": string,"created_by": string | null,"dependent_booking": boolean,"dependent_mode": string | null,"dependent_operation_id": number | null,"dependent_role": string | null,"engine_valued": boolean | null,"event_position": number | null,"id": number,"is_provisional": boolean,"item_id": string,"movement_type": Database["app"]['Enums']["movement_type"],"note": string | null,"occurred_at": string,"piece_position": number | null,"posting_bucket": string | null,"posting_report_class": string | null,"posting_waste_reason": string | null,"quantity": number,"reverses_movement_id": number | null,"settlement_event_id": number | null,"settlement_locus": string | null,"shift_id": string | null,"source_id": string | null,"source_type": string | null,"total_cost": number,"unit_cost": number
                   }
                   ComputedFields: never
                   Insert: {
-                    "accounting_run_id"?: number | null,"adjusts_movement_id"?: number | null,"batch_id": string,"closed_bucket"?: string | null,"closed_cause_id"?: string | null,"closed_economic_kind"?: string | null,"cover_deficit_movement_id"?: number | null,"cover_inflow_movement_id"?: number | null,"created_at"?: string,"created_by"?: string | null,"dependent_mode"?: string | null,"dependent_operation_id"?: number | null,"dependent_role"?: string | null,"engine_valued"?: boolean | null,"event_position"?: number | null,"id"?: never,"is_provisional"?: boolean,"item_id": string,"movement_type": Database["app"]['Enums']["movement_type"],"note"?: string | null,"occurred_at": string,"piece_position"?: number | null,"posting_bucket"?: string | null,"posting_report_class"?: string | null,"posting_waste_reason"?: string | null,"quantity": number,"reverses_movement_id"?: number | null,"settlement_event_id"?: number | null,"settlement_locus"?: string | null,"shift_id"?: string | null,"source_id"?: string | null,"source_type"?: string | null,"total_cost": number,"unit_cost": number
+                    "accounting_run_id"?: number | null,"adjusts_movement_id"?: number | null,"batch_id": string,"closed_bucket"?: string | null,"closed_cause_id"?: string | null,"closed_economic_kind"?: string | null,"cover_deficit_movement_id"?: number | null,"cover_inflow_movement_id"?: number | null,"created_at"?: string,"created_by"?: string | null,"dependent_booking"?: boolean,"dependent_mode"?: string | null,"dependent_operation_id"?: number | null,"dependent_role"?: string | null,"engine_valued"?: boolean | null,"event_position"?: number | null,"id"?: never,"is_provisional"?: boolean,"item_id": string,"movement_type": Database["app"]['Enums']["movement_type"],"note"?: string | null,"occurred_at": string,"piece_position"?: number | null,"posting_bucket"?: string | null,"posting_report_class"?: string | null,"posting_waste_reason"?: string | null,"quantity": number,"reverses_movement_id"?: number | null,"settlement_event_id"?: number | null,"settlement_locus"?: string | null,"shift_id"?: string | null,"source_id"?: string | null,"source_type"?: string | null,"total_cost": number,"unit_cost": number
                   }
                   Update: {
-                    "accounting_run_id"?: number | null,"adjusts_movement_id"?: number | null,"batch_id"?: string,"closed_bucket"?: string | null,"closed_cause_id"?: string | null,"closed_economic_kind"?: string | null,"cover_deficit_movement_id"?: number | null,"cover_inflow_movement_id"?: number | null,"created_at"?: string,"created_by"?: string | null,"dependent_mode"?: string | null,"dependent_operation_id"?: number | null,"dependent_role"?: string | null,"engine_valued"?: boolean | null,"event_position"?: number | null,"id"?: never,"is_provisional"?: boolean,"item_id"?: string,"movement_type"?: Database["app"]['Enums']["movement_type"],"note"?: string | null,"occurred_at"?: string,"piece_position"?: number | null,"posting_bucket"?: string | null,"posting_report_class"?: string | null,"posting_waste_reason"?: string | null,"quantity"?: number,"reverses_movement_id"?: number | null,"settlement_event_id"?: number | null,"settlement_locus"?: string | null,"shift_id"?: string | null,"source_id"?: string | null,"source_type"?: string | null,"total_cost"?: number,"unit_cost"?: number
+                    "accounting_run_id"?: number | null,"adjusts_movement_id"?: number | null,"batch_id"?: string,"closed_bucket"?: string | null,"closed_cause_id"?: string | null,"closed_economic_kind"?: string | null,"cover_deficit_movement_id"?: number | null,"cover_inflow_movement_id"?: number | null,"created_at"?: string,"created_by"?: string | null,"dependent_booking"?: boolean,"dependent_mode"?: string | null,"dependent_operation_id"?: number | null,"dependent_role"?: string | null,"engine_valued"?: boolean | null,"event_position"?: number | null,"id"?: never,"is_provisional"?: boolean,"item_id"?: string,"movement_type"?: Database["app"]['Enums']["movement_type"],"note"?: string | null,"occurred_at"?: string,"piece_position"?: number | null,"posting_bucket"?: string | null,"posting_report_class"?: string | null,"posting_waste_reason"?: string | null,"quantity"?: number,"reverses_movement_id"?: number | null,"settlement_event_id"?: number | null,"settlement_locus"?: string | null,"shift_id"?: string | null,"source_id"?: string | null,"source_type"?: string | null,"total_cost"?: number,"unit_cost"?: number
                   }
                   Relationships: [
                     {
@@ -2957,6 +2957,9 @@ isOneToOne: true
                            },
 "apply_pos_sync_scope":
 { Args: { "p_confirmed_missing": (string)[],"p_missing_shifts"?: (string)[],"p_run_id": number }; Returns: Json
+                           },
+"assert_accounting_clock_step":
+{ Args: { "p_committed": string,"p_window_start": string }; Returns: undefined
                            },
 "assert_accounting_window_watermark":
 { Args: { "p_window_start": string }; Returns: string
@@ -3671,7 +3674,7 @@ isOneToOne: true
 { Args: { "p_cause": string,"p_change": string,"p_depth": number,"p_doc_at": string,"p_item_id": string,"p_run_id": number,"p_shift": string,"p_sort": number,"p_source_id": string,"p_source_kind": string,"p_visited": (string)[] }; Returns: undefined
                            },
 "propagate_replayed_sort_share_internal":
-{ Args: { "p_cause": string,"p_change": string,"p_dependent_operation_id": number,"p_depth": number,"p_doc_at": string,"p_event_position": number,"p_item_id": string,"p_piece_position": number,"p_run_id": number,"p_shift": string,"p_sort": number,"p_source_id": string,"p_source_kind": string,"p_visited": (string)[] }; Returns: undefined
+{ Args: { "p_batch_id"?: string,"p_cause": string,"p_change": string,"p_dependent_operation_id": number,"p_depth": number,"p_doc_at": string,"p_event_position": number,"p_item_id": string,"p_piece_position": number,"p_run_id": number,"p_shift": string,"p_sort": number,"p_source_id": string,"p_source_kind": string,"p_visited": (string)[] }; Returns: undefined
                            },
 "publish_replayed_dependents":
 { Args: { "p_cause": string }; Returns: undefined
@@ -3782,7 +3785,10 @@ isOneToOne: true
 { Args: { "p_anchor_ord": number }; Returns: undefined
                            },
 "replay_apply_closed_period":
-{ Args: { "p_is_pending": boolean,"p_item_id": string,"p_line_key": number,"p_movement_id": number,"p_note": string,"p_occurred_at": string,"p_quantity": number,"p_shift_id": string,"p_source_id": string,"p_source_type": string,"p_total_cost": number,"p_unit_cost": number }; Returns: undefined
+{ Args: { "p_forced_normal"?: number,"p_is_pending": boolean,"p_item_id": string,"p_line_key": number,"p_movement_id": number,"p_note": string,"p_occurred_at": string,"p_quantity": number,"p_shift_id": string,"p_source_id": string,"p_source_type": string,"p_total_cost": number,"p_unit_cost": number }; Returns: undefined
+                           },
+"replay_apply_closed_sort":
+{ Args: { "p_batch_id": string }; Returns: undefined
                            },
 "replay_apply_dependent_reclass":
 { Args: { "p_op_id": number }; Returns: undefined

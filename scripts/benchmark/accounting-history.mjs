@@ -278,6 +278,39 @@ commit;
 `;
 }
 
+// Local-database-only benchmark helper, for the same reasons as the rewind above.
+// A synthetic history starts a year or more after the one before it. The product
+// refuses a window boundary that moves more than 60 days at once, so the harness
+// takes the step that docs/BACKUP.md documents for a real break of that length.
+// It never moves the boundary back.
+function advanceWatermarkForSeparateHistorySql(at) {
+  return `
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_catalog.pg_roles role
+    join pg_catalog.pg_database db on db.datdba = role.oid
+    where db.datname = pg_catalog.current_database()
+      and role.rolname = session_user::text
+  ) then
+    raise exception 'watermark step requires the local database owner';
+  end if;
+  if pg_catalog.inet_client_addr() is not null
+    and not (pg_catalog.inet_client_addr() <<= inet '127.0.0.0/8'
+      or pg_catalog.inet_client_addr() <<= inet '::1/128') then
+    raise exception 'watermark step is allowed only on a local database';
+  end if;
+  update app.accounting_window_watermark
+  set window_start = app.restatement_window_start(${at}),
+    updated_at = pg_catalog.clock_timestamp()
+  where id = 1
+    and app.restatement_window_start(${at}) > window_start + interval '60 days';
+end
+$$;
+`;
+}
+
 function setupSql(anchor) {
   const agedSales = histories
     .map(
@@ -326,6 +359,7 @@ $$;`,
 begin;
 ${setupOwnerBodySql(anchor)}
 ${claims()}
+${advanceWatermarkForSeparateHistorySql('pg_catalog.clock_timestamp()')}
 ${agedSales}
 commit;
 `;
@@ -619,6 +653,7 @@ create table if not exists ${BENCH_META_SCHEMA}.bench_build_progress (
 );
 revoke all on table ${BENCH_META_SCHEMA}.bench_build_progress from public, anon, authenticated, service_role;
 ${progressSql}
+${advanceWatermarkForSeparateHistorySql('pg_catalog.clock_timestamp()')}
 commit;
 create function pg_temp.post_next_bench_order(p_prefix text) returns void
 language plpgsql as $$
@@ -839,6 +874,7 @@ select set_config(
   (${openingAt(anchor, history.days)})::text,
   true
 );
+${advanceWatermarkForSeparateHistorySql(openingAt(anchor, history.days))}
 insert into app.stock_items (id, name, kind, base_unit, count_frequency, parent_item_id)
 values
   ('${history.mixed}', 'bench ${history.name} mixed', 'fish_mixed', 'kg', 'daily', null),
@@ -2502,7 +2538,7 @@ async function run() {
   if (plan.runSorts) {
     // Create the owner and build anchor without posting real-clock deficits,
     // then build sort histories from oldest (2-year) to newest (35-day) so the
-    // accounting window watermark only moves forward without any reset.
+    // accounting window watermark only moves forward.
     await psqlCaptured(setupOwnerSql(anchor));
     const failedSortBuilds = new Set();
     for (const history of [...sortHistories].reverse()) {

@@ -171,7 +171,8 @@ begin
   perform set_config('app.test_clock', p_at::text, true);
   perform set_config('app.t_change_chosen', '', true);
   delete from app.accounting_window_watermark
-  where window_start > app.restatement_window_start (p_at);
+  where window_start > app.restatement_window_start (p_at)
+    or window_start < app.restatement_window_start (p_at) - interval '60 days';
 end;
 $$;
 
