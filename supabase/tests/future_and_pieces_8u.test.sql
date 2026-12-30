@@ -1166,6 +1166,12 @@ select
 -- 'moves': an order of 2 is posted, then moved to 15:00 with 3; the order
 -- behind it (2 more) is still posted. 'back': it is moved back before 15:00.
 -- ---------------------------------------------------------------------------
+-- 8v: the ledger clock does not run back. The scenes below pin 3 October again
+-- after the postings of 4 October above, so the last posting is forgotten.
+update app.accounting_window_watermark
+set
+  last_instant = null;
+
 create function pg_temp.waiting () returns text language sql as $$
   select format('A %s due=%s queued=%s head=%s failed=%s',
     (select b.on_hand_qty::numeric(12, 2) from app.item_balances b where b.item_id = pg_temp.id('A')),

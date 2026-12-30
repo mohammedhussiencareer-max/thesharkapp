@@ -15,7 +15,12 @@ import {
   sizeNotChildMessage,
   sizesExceedMessage,
 } from '@/sorting/errors';
-import { futureTimeMessage, futureTimeServerMessage } from '@/lib/future-time';
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+  futureTimeMessage,
+  futureTimeServerMessage,
+} from '@/lib/future-time';
 
 describe('mapSortError', () => {
   it('translates the stable sort failures', () => {
@@ -115,5 +120,16 @@ describe('a time in the future', () => {
     expect(
       mapSortError({ code: '22023', message: futureTimeServerMessage }),
     ).toBe(futureTimeMessage);
+  });
+});
+
+describe('a server clock behind the last posting', () => {
+  it('tells the owner to check the server clock', () => {
+    expect(
+      mapSortError({
+        code: '55000',
+        message: `${clockBehindServerMessage}: it reads x`,
+      }),
+    ).toBe(clockBehindMessage);
   });
 });

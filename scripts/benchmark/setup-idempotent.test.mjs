@@ -866,7 +866,9 @@ test('sort acceptance checks the committed suffix and reports the cut used by th
       }),
     /required committed sort suffix fixture is missing or incomplete/,
   );
-  for (const clockOffset of [null, '3 hours', '22 hours']) {
+  // The suffix is posted at the real clock, today. The hours tried here are 03:00
+  // and 22:00 of tomorrow, because the ledger clock never runs back.
+  for (const clockOffset of [null, '51 hours', '70 hours']) {
     const valid = await measure(history, clockOffset);
     assert.deepEqual(
       {

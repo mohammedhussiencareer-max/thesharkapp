@@ -57,7 +57,7 @@ export function NoticeView({ notice }: { notice: DecisionNotice }) {
     <div className="flex flex-col gap-2" role="status">
       {result.status === 'ok' ? (
         <>
-          <p>{outcomeMessage(result.outcome, result.reason)}</p>
+          <p>{outcomeMessage(result.outcome, result.reason, result.dueAt)}</p>
           <DifferencesList
             differences={result.differences}
             label="الفروق الناتجة"

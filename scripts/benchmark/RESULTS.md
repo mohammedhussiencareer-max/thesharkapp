@@ -11,26 +11,26 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - stock_count_anchors: 35
 - weekly anchors: 5
 - events plus anchors: 3538
-- queue depth 1 ms: 0.305
-- queue depth 50000 ms: 0.304
+- queue depth 1 ms: 0.494
+- queue depth 50000 ms: 0.285
 - suffix index range: true
 - suffix rows: 4
 - time arm rows: 2
 - id arm rows: 2
 - time arm index: true
 - id arm index: true
-- confirming replay ms: 30.085
+- confirming replay ms: 34.913
 - prefix rows: 0
 - resumed from checkpoint: true
 - shared hit+read limit: 5000
 - fresh buffers: 3
-- selective restore seconds: 0.011
+- selective restore seconds: 0.012
 - selective restore crossed 2s: false
 - selective prefix rows: 0
 - selective deficit rows: 1
 - selective buffers: 10
 - selective resumed: true
-- large-share restore seconds: 0.02
+- large-share restore seconds: 0.018
 - large-share restore crossed 2s: false
 - large-share prefix rows: 0
 - large-share deficit rows: 201
@@ -43,9 +43,9 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - receipt_kind: posting
 - per-item movement links match negated requirements: true
 - split normal and provisional: true
-- wall clock seconds: 0.13
+- wall clock seconds: 0.138
 - crossed 2s: false
-- aged cover seconds: 0.03
+- aged cover seconds: 0.032
 - aged cover crossed 2s: false
 - aged prefix rows: 0
 - aged deficit rows: 1
@@ -63,26 +63,26 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - stock_count_anchors: 365
 - weekly anchors: 52
 - events plus anchors: 36868
-- queue depth 1 ms: 3.144
-- queue depth 50000 ms: 3.483
+- queue depth 1 ms: 2.57
+- queue depth 50000 ms: 2.662
 - suffix index range: true
 - suffix rows: 4
 - time arm rows: 2
 - id arm rows: 2
 - time arm index: true
 - id arm index: true
-- confirming replay ms: 52.447
+- confirming replay ms: 36.576
 - prefix rows: 0
 - resumed from checkpoint: true
 - shared hit+read limit: 5000
 - fresh buffers: 4
-- selective restore seconds: 0.019
+- selective restore seconds: 0.016
 - selective restore crossed 2s: false
 - selective prefix rows: 0
 - selective deficit rows: 1
 - selective buffers: 11
 - selective resumed: true
-- large-share restore seconds: 0.033
+- large-share restore seconds: 0.031
 - large-share restore crossed 2s: false
 - large-share prefix rows: 0
 - large-share deficit rows: 404
@@ -95,9 +95,9 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - receipt_kind: posting
 - per-item movement links match negated requirements: true
 - split normal and provisional: true
-- wall clock seconds: 0.204
+- wall clock seconds: 0.127
 - crossed 2s: false
-- aged cover seconds: 0.05
+- aged cover seconds: 0.037
 - aged cover crossed 2s: false
 - aged prefix rows: 0
 - aged deficit rows: 1
@@ -115,26 +115,26 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - stock_count_anchors: 730
 - weekly anchors: 104
 - events plus anchors: 73733
-- queue depth 1 ms: 6.956
-- queue depth 50000 ms: 7.287
+- queue depth 1 ms: 6.144
+- queue depth 50000 ms: 5.535
 - suffix index range: true
 - suffix rows: 4
 - time arm rows: 2
 - id arm rows: 2
 - time arm index: true
 - id arm index: true
-- confirming replay ms: 146.553
+- confirming replay ms: 105.259
 - prefix rows: 0
 - resumed from checkpoint: true
 - shared hit+read limit: 5000
 - fresh buffers: 4
-- selective restore seconds: 0.015
+- selective restore seconds: 0.022
 - selective restore crossed 2s: false
 - selective prefix rows: 0
 - selective deficit rows: 1
 - selective buffers: 11
 - selective resumed: true
-- large-share restore seconds: 0.03
+- large-share restore seconds: 0.027
 - large-share restore crossed 2s: false
 - large-share prefix rows: 0
 - large-share deficit rows: 810
@@ -147,9 +147,9 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - receipt_kind: posting
 - per-item movement links match negated requirements: true
 - split normal and provisional: true
-- wall clock seconds: 0.285
+- wall clock seconds: 0.242
 - crossed 2s: false
-- aged cover seconds: 0.044
+- aged cover seconds: 0.035
 - aged cover crossed 2s: false
 - aged prefix rows: 0
 - aged deficit rows: 1
@@ -169,8 +169,8 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - checkpoint cut: 2026-12-28T10:00:00+00:00
 - session warmup: rolled-back record_purchase (warmed)
 - shared hit+read limit: 5000
-- warmed rpc buffers: 2500
-- warmed rpc seconds: 0.024
+- warmed rpc buffers: 2512
+- warmed rpc seconds: 0.029
 - crossed 2s: false
 - gate: PASS
 
@@ -185,8 +185,8 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - checkpoint cut: 2026-12-28T10:00:00+00:00
 - session warmup: rolled-back record_purchase (warmed)
 - shared hit+read limit: 5000
-- warmed rpc buffers: 2411
-- warmed rpc seconds: 0.024
+- warmed rpc buffers: 2413
+- warmed rpc seconds: 0.027
 - crossed 2s: false
 - gate: PASS
 
@@ -201,9 +201,9 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - checkpoint cut: 2026-12-28T10:00:00+00:00
 - session warmup: rolled-back record_purchase (warmed)
 - shared hit+read limit: 5000
-- warmed rpc buffers: 2438
-- warmed rpc seconds: 0.023
+- warmed rpc buffers: 2451
+- warmed rpc seconds: 0.027
 - crossed 2s: false
 - gate: PASS
 
-The 35-day, 1-year, and 2-year histories passed the gate. --resume is supported only before measurement starts. A committed measurement needs pnpm db:reset and a rerun. Sort-traversal warmed RPC buffers stayed flat within 10%: 35-day sorts 2500 warmed buffers / 0.024s; 1-year sorts 2411 warmed buffers / 0.024s; 2-year sorts 2438 warmed buffers / 0.023s.
+The 35-day, 1-year, and 2-year histories passed the gate. --resume is supported only before measurement starts. A committed measurement needs pnpm db:reset and a rerun. Sort-traversal warmed RPC buffers stayed flat within 10%: 35-day sorts 2512 warmed buffers / 0.029s; 1-year sorts 2413 warmed buffers / 0.027s; 2-year sorts 2451 warmed buffers / 0.027s.

@@ -273,6 +273,7 @@ begin
   end if;
   update app.accounting_window_watermark
   set window_start = least(window_start, v_target),
+    last_instant = null,
     updated_at = pg_catalog.clock_timestamp()
   where id = 1;
 end

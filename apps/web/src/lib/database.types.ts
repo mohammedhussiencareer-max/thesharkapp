@@ -121,14 +121,14 @@ isOneToOne: false
                   ]
                 },"accounting_window_watermark": {
                   Row: {
-                    "id": number,"updated_at": string,"window_start": string
+                    "id": number,"last_instant": string | null,"updated_at": string,"window_start": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "id"?: number,"updated_at"?: string,"window_start": string
+                    "id"?: number,"last_instant"?: string | null,"updated_at"?: string,"window_start": string
                   }
                   Update: {
-                    "id"?: number,"updated_at"?: string,"window_start"?: string
+                    "id"?: number,"last_instant"?: string | null,"updated_at"?: string,"window_start"?: string
                   }
                   Relationships: [
                     
@@ -3209,6 +3209,9 @@ isOneToOne: true
 "finish_pos_sync_run":
 { Args: { "p_counts": Json,"p_error": string,"p_run_id": number,"p_status": string }; Returns: undefined
                            },
+"fit_recompute_deficit":
+{ Args: { "p_movement_id": number,"p_qty": number,"p_value": number }; Returns: undefined
+                           },
 "heartbeat_pos_sync_run":
 { Args: { "p_run_id": number }; Returns: Json
                            },
@@ -3292,8 +3295,14 @@ isOneToOne: true
 "item_units_at":
 { Args: { "p_at": string,"p_item_ids": (string)[] }; Returns: Json
                            },
+"ledger_clock_now":
+{ Args: Record<PropertyKey, never>; Returns: string
+                           },
 "ledger_document_time":
 { Args: { "p_at": string }; Returns: string
+                           },
+"ledger_posting_instant":
+{ Args: Record<PropertyKey, never>; Returns: string
                            },
 "legacy_costing_snapshot_work":
 { Args: { "p_at": string,"p_change_id": number }; Returns: Json
@@ -3695,6 +3704,9 @@ isOneToOne: true
 "profit_bucket":
 { Args: { "p_type": Database["app"]['Enums']["movement_type"] }; Returns: string
                            },
+"publish_order_work_state":
+{ Args: { "p_order_id": string,"p_result": Json }; Returns: undefined
+                           },
 "publish_replayed_dependents":
 { Args: { "p_cause": string }; Returns: undefined
                            },
@@ -4055,7 +4067,7 @@ isOneToOne: true
 { Args: { "p_deficit": number,"p_inflow": number }; Returns: boolean
                            },
 "settlement_slice":
-{ Args: { "p_available_qty": number,"p_available_value": number,"p_uncovered_qty": number,"p_uncovered_value": number }; Returns: {
+{ Args: { "p_done_qty": number,"p_event_qty": number,"p_event_value": number,"p_receipt_qty": number,"p_receipt_value": number,"p_uncovered_qty": number }; Returns: {
               "inflow_value": number,"provisional_value": number,"quantity": number
             }[]
                            },

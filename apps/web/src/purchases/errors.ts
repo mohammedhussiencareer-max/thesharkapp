@@ -1,4 +1,9 @@
-import { futureTimeMessage, futureTimeServerMessage } from '@/lib/future-time';
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+  futureTimeMessage,
+  futureTimeServerMessage,
+} from '@/lib/future-time';
 
 export const genericPurchaseError = 'حصل خطأ. حاول تاني.';
 
@@ -54,6 +59,7 @@ const namedReasons: ReadonlyArray<readonly [string, (name: string) => string]> =
 const exactReasons: ReadonlyArray<readonly [string, string]> = [
   ['conversion changed', conversionChangedMessage],
   [futureTimeServerMessage, futureTimeMessage],
+  [clockBehindServerMessage, clockBehindMessage],
   [
     'request_id already used for a different purchase',
     'الحفظ اللي فات ممكن يكون اتسجل قبل التعديل. راجع قايمة المشتريات قبل ما تسجّل تاني',

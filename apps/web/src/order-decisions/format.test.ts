@@ -119,6 +119,9 @@ describe('labels and messages', () => {
 
   it('explains the outcome of a saved decision', () => {
     expect(outcomeMessage('posted', 'not_made')).toContain('ماتعملش');
+    expect(outcomeMessage('none', 'not_due', '2030-06-20T13:00:00+00:00')).toBe(
+      'اتسجل القرار، وهيتنفّذ لما ييجي ميعاد الطلب (20/06/2030 16:00)',
+    );
     expect(outcomeMessage('blocked', null)).toContain('موقوف');
     expect(outcomeMessage('disposition_pending', 'needs_review')).toContain(
       'مراجعة',

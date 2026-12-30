@@ -20,7 +20,12 @@ import {
   syncRunningMessage,
 } from '@/waste/errors';
 import { itemA, itemB } from '@/waste/test-fixtures';
-import { futureTimeMessage, futureTimeServerMessage } from '@/lib/future-time';
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+  futureTimeMessage,
+  futureTimeServerMessage,
+} from '@/lib/future-time';
 
 describe('waste errors', () => {
   it('already corrected is a known stale write with the 40001 code', () => {
@@ -115,5 +120,11 @@ describe('a time in the future', () => {
     expect(
       mapWasteError({ code: '22023', message: futureTimeServerMessage }),
     ).toBe(futureTimeMessage);
+    expect(
+      mapWasteError({
+        code: '55000',
+        message: `${clockBehindServerMessage}: it reads x`,
+      }),
+    ).toBe(clockBehindMessage);
   });
 });

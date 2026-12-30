@@ -1,5 +1,6 @@
 import { unitLabels } from '@/items/labels';
 import type { BaseUnit } from '@/items/types';
+import { formatCairo } from '@/lib/cairo';
 import { formatEgpText } from '@/lib/money';
 import type {
   BasisItem,
@@ -159,7 +160,15 @@ export function keptQuantity(prepared: string, returned: string): string {
 }
 
 /** Result of a saved decision, in plain Arabic. */
-export function outcomeMessage(outcome: string, reason: string | null): string {
+export function outcomeMessage(
+  outcome: string,
+  reason: string | null,
+  dueAt?: string,
+): string {
+  if (reason === 'not_due') {
+    const when = dueAt ? ` (${formatCairo(dueAt)})` : '';
+    return `اتسجل القرار، وهيتنفّذ لما ييجي ميعاد الطلب${when}`;
+  }
   if (outcome === 'blocked') {
     return 'اتسجل القرار، لكن الخصم موقوف لحد ما تكلفة الأصناف الناقصة تتسجل';
   }

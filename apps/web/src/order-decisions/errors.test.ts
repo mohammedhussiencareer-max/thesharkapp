@@ -5,6 +5,10 @@ import {
   OrderChangedError,
   orderChangedMessage,
 } from '@/order-decisions/errors';
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+} from '@/lib/future-time';
 
 describe('order decision errors', () => {
   it('is a known stale write with the 40001 code', () => {
@@ -54,5 +58,16 @@ describe('order decision errors', () => {
       genericCatalogError,
     );
     expect(mapDecisionError({})).toBe(genericCatalogError);
+  });
+});
+
+describe('a server clock behind the last posting', () => {
+  it('tells the owner to check the server clock', () => {
+    expect(
+      mapDecisionError({
+        code: '55000',
+        message: `${clockBehindServerMessage}: it reads x`,
+      }),
+    ).toBe(clockBehindMessage);
   });
 });

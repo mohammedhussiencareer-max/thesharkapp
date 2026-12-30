@@ -11,7 +11,7 @@ set
   extensions;
 
 select
-  plan (40);
+  plan (75);
 
 select
   set_config('app.test_clock', '2026-10-01 08:00:00+00', true);
@@ -556,9 +556,22 @@ create function pg_temp.state_of (
 declare
   v_state jsonb;
   v_bought numeric;
+  v_waited int;
+  v_due timestamptz;
 begin
   begin
     perform pg_temp.play(p_ops);
+    -- Rule T: an order dated after the clock is not due, so it is no left work.
+    -- The clock then reaches its time and the worker posts it, so that the books
+    -- compared are those with every order of the story posted.
+    select count(*), max(q.due_at) into v_waited, v_due
+    from app.accounting_work_queue q
+    where q.eligible and q.due_at > current_setting('app.test_clock')::timestamptz;
+    if v_waited > 0 then
+      perform pg_temp.at(v_due);
+      perform app.advance_accounting_window_watermark(app.restatement_window_start());
+      perform pg_temp.drain();
+    end if;
     select 700 + coalesce(sum((o.value ->> 'amt')::numeric), 0) into v_bought
     from jsonb_array_elements(p_ops) o where o.value ->> 'k' = 'buy';
     select jsonb_build_object(
@@ -569,6 +582,7 @@ begin
         where d.qty_uncovered > 0 group by i.name) x),
       'value', (select jsonb_object_agg(i.name, b.on_hand_value order by i.name)
         from app.item_balances b join app.stock_items i on i.id = b.item_id where i.name like '8u %'),
+      'waited', v_waited,
       'cogs', pg_temp.line('cogs'), 'waste', pg_temp.line('waste'), 'count', pg_temp.line('count'),
       'pieces', (select count(*) from (
         select 1 from app.stock_movements sm join app.accounting_piece_keys k on k.movement_id = sm.id
@@ -829,6 +843,50 @@ begin
 end;
 $$;
 
+-- d (8v). The story of rule c goes on: after the late purchase something else
+-- covers (a purchase or a count), more goes out, and in some stories a last
+-- purchase pays what is still short. A third of the stories pass the window
+-- border before these last operations. Still the books of the purchase entered
+-- on time, to the piaster: the pieces that the late entry left have no price or
+-- cover of their own.
+create function pg_temp.rule_d (p_seed int, p_walks boolean default false) returns text language plpgsql as $$
+declare
+  v_first jsonb := pg_temp.buy_of(p_seed, 'first', 1 + pg_temp.r(p_seed, 1, 'n', 5), '2026-10-02 09:00+00', '2026-10-02 08:00+00');
+  v_out jsonb := jsonb_build_object('k', case when pg_temp.r(p_seed, 1, 'k', 2) = 0 then 'order' else 'waste' end, 'id', 'o1',
+    'wall', '2026-10-03T12:00:00+00:00', 'at', '2026-10-03T11:00:00+00:00', 'st', 'complete', 'reason', 'spoilage',
+    'lines', jsonb_build_object('A', 17 + pg_temp.r(p_seed, 1, 'out', 9)));
+  v_on_time jsonb := pg_temp.buy_of(p_seed, 'late', 0, '2026-10-03 10:00+00', '2026-10-03 10:00+00');
+  v_late jsonb := v_on_time || '{"wall": "2026-10-04T09:00:00+00:00"}';
+  v_day timestamptz := case when pg_temp.r(p_seed, 1, 'border', 3) = 0 then '2026-11-13 09:00+00'::timestamptz else '2026-10-05 09:00+00'::timestamptz end;
+  v_tail jsonb;
+  v_a jsonb;
+  v_b jsonb;
+  v_bad text;
+begin
+  v_tail := jsonb_build_array(
+    case when pg_temp.r(p_seed, 1, 'cover', 4) = 0
+      then jsonb_build_object('k', 'count', 'wall', v_day, 'at', v_day - interval '90 seconds',
+        'lines', jsonb_build_object('A', pg_temp.r(p_seed, 1, 'found', 6)::text))
+      else pg_temp.buy_of(p_seed, 'cover', pg_temp.r(p_seed, 1, 'c', 12), v_day, v_day - interval '1 minute') end,
+    jsonb_build_object('k', case when pg_temp.r(p_seed, 1, 'k2', 2) = 0 then 'order' else 'waste' end, 'id', 'o2',
+      'wall', v_day + interval '2 hours', 'at', v_day + interval '1 hour', 'st', 'complete', 'reason', 'spoilage',
+      'lines', jsonb_build_object('A', 1 + pg_temp.r(p_seed, 1, 'out2', 9))));
+  if pg_temp.r(p_seed, 1, 'last', 2) = 0 then
+    v_tail := v_tail || jsonb_build_array(
+      pg_temp.buy_of(p_seed, 'end', 2 + pg_temp.r(p_seed, 1, 'e', 25), v_day + interval '3 hours', v_day + interval '150 minutes'));
+  end if;
+  v_a := pg_temp.state_of(jsonb_build_array(v_first, v_out, v_late) || v_tail, null, p_walks);
+  v_b := pg_temp.state_of(jsonb_build_array(v_first, v_on_time, v_out) || v_tail, null, p_walks);
+  v_bad := concat_ws(' | ',
+    nullif('late: ' || (v_a ->> 'wrong'), 'late: '),
+    nullif('on time: ' || (v_b ->> 'wrong'), 'on time: '));
+  if v_bad = '' then
+    v_bad := pg_temp.differences(v_a, v_b, true, 0);
+  end if;
+  return case when v_bad = '' then 'ok' else v_bad end;
+end;
+$$;
+
 -- a: an episode with its own id, a reused id of the story and a waste document;
 -- with and without events between; soon and after the 35 days.
 select
@@ -838,7 +896,24 @@ select
     format('[no trace] %s', k.seed)
   )
 from
-  unnest(array[1, 3, 5, 6, 12, 13, 15, 17, 21, 30, 34, 38]) k (seed);
+  unnest(
+    array[
+      1,
+      3,
+      5,
+      6,
+      12,
+      13,
+      15,
+      17,
+      21,
+      30,
+      34,
+      38,
+      190,
+      277
+    ]
+  ) k (seed);
 
 select
   is (
@@ -847,7 +922,25 @@ select
     format('[last word] %s', k.seed)
   )
 from
-  unnest(array[1, 2, 3, 4, 8, 12, 17, 24, 30, 32, 39, 40]) k (seed);
+  unnest(
+    array[
+      1,
+      2,
+      3,
+      4,
+      8,
+      12,
+      17,
+      24,
+      30,
+      32,
+      39,
+      40,
+      190,
+      224,
+      277
+    ]
+  ) k (seed);
 
 select
   is (
@@ -857,6 +950,51 @@ select
   )
 from
   generate_series(1, 16) k (seed);
+
+select
+  is (
+    pg_temp.rule_d (k.seed, k.seed in (2, 3, 7, 11, 40)),
+    'ok',
+    format('[one price, going on] %s', k.seed)
+  )
+from
+  (
+    select
+      pg_catalog.generate_series (1, 24)
+    union all
+    select
+      40
+  ) k (seed);
+
+-- The stories above that end with an order not yet due: it was waiting, and
+-- after its time nothing is left and nothing is wrong.
+select
+  ok (
+    (w.state ->> 'waited')::int > 0
+    and coalesce(w.state ->> 'wrong', '') = '',
+    format('[due later] %s %s', w.rule, w.seed)
+  )
+from
+  (
+    select
+      k.rule,
+      k.seed,
+      pg_temp.state_of (
+        case
+          when k.rule = 'a' then pg_temp.story_of (k.seed, true)
+          else pg_temp.last_words (pg_temp.story_of (k.seed, false))
+        end
+      ) as state
+    from
+      (
+        values
+          ('a', 190),
+          ('a', 277),
+          ('b', 190),
+          ('b', 224),
+          ('b', 277)
+      ) k (rule, seed)
+  ) w;
 
 select
   *

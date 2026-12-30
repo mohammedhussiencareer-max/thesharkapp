@@ -137,6 +137,11 @@ begin
   perform set_config('app.test_clock', v_at::text, true);
   delete from app.accounting_window_watermark
   where window_start > app.restatement_window_start (v_at);
+  -- 8v: the ledger clock does not run back, and a borrowed later instant is not
+  -- the last posting of the story: coming back to the anchor forgets it.
+  update app.accounting_window_watermark
+  set last_instant = null
+  where last_instant > v_at;
 end;
 $f$;
 
@@ -159,6 +164,10 @@ begin
 
   perform set_config('app.t_change_chosen', '', true);
   perform set_config('app.test_clock', v_prev, true);
+  -- 8v: the borrowed instant is not the last posting of the story.
+  update app.accounting_window_watermark
+  set last_instant = null
+  where last_instant > app.accounting_clock_now ();
   -- More than 60 days ahead again: the documented step after a long break.
   update app.accounting_window_watermark
   set window_start = app.restatement_window_start (app.accounting_clock_now ())

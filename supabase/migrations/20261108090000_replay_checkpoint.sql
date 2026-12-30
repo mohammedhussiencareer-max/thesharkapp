@@ -1153,7 +1153,9 @@ execute function app.prevent_append_only_mutation ();
 create table app.accounting_window_watermark (
   id smallint primary key default 1 check (id = 1),
   window_start timestamptz not null check (pg_catalog.isfinite (window_start)),
-  updated_at timestamptz not null default pg_catalog.clock_timestamp () check (pg_catalog.isfinite (updated_at))
+  updated_at timestamptz not null default pg_catalog.clock_timestamp () check (pg_catalog.isfinite (updated_at)),
+  -- The ledger instant of the last committed posting run.
+  last_instant timestamptz check (pg_catalog.isfinite (last_instant))
 );
 
 comment on table app.accounting_window_watermark is 'Singleton durable row holding the highest restatement window boundary used by a committed accounting posting run. Compared under the ledger lock before any financial write and advanced in the same transaction so a regressed clock cannot reopen closed history.';
@@ -2769,7 +2771,7 @@ begin
     end if;
 
     if v_at is null then
-      v_at := app.accounting_clock_now ();
+      v_at := app.ledger_clock_now ();
     end if;
   end if;
 
@@ -2777,7 +2779,7 @@ begin
 end;
 $$;
 
-comment on function app.restatement_window_start (timestamptz) is 'Cairo midnight 34 days before the Cairo date of p_at (or the active accounting run window_start when p_at is null). Reads app.accounting_clock_now() as the single time source.';
+comment on function app.restatement_window_start (timestamptz) is 'Cairo midnight 34 days before the Cairo date of p_at (or the active accounting run window_start when p_at is null). Outside a run it reads app.ledger_clock_now(), the clock that postings use.';
 
 revoke all on function app.restatement_window_start (timestamptz)
 from
@@ -2953,6 +2955,7 @@ declare
 begin
   perform app.assert_ledger_lock_held ();
 
+  perform app.ledger_posting_instant ();
   v_now := app.note_change_instant ();
 
   if p_at > v_now + interval '10 minutes' then
@@ -2990,6 +2993,80 @@ add column requested_at timestamptz;
 alter table app.stock_count_requests
 add column counted_at_ledger timestamptz;
 
+-- The clock of the ledger: the server clock, or the instant of the last posting
+-- while the server clock is at most 10 minutes behind it.
+create function app.ledger_clock_now () returns timestamptz language plpgsql volatile security definer
+set
+  search_path = '' as $$
+declare
+  v_now timestamptz;
+  v_last timestamptz;
+begin
+  v_now := app.accounting_clock_now ();
+
+  select w.last_instant
+  into v_last
+  from app.accounting_window_watermark w
+  where w.id = 1;
+
+  if v_last > v_now and v_last - v_now <= interval '10 minutes' then
+    return v_last;
+  end if;
+
+  return v_now;
+end;
+$$;
+
+comment on function app.ledger_clock_now () is 'Private. app.accounting_clock_now(), never earlier than the last posting instant while the server clock is at most 10 minutes behind it. Reads one row and refuses nothing.';
+
+-- The instant of something that is about to be posted. A server clock more than
+-- 10 minutes behind the last posting is refused: the ledger never runs back.
+create function app.ledger_posting_instant () returns timestamptz language plpgsql volatile security definer
+set
+  search_path = '' as $$
+declare
+  v_now timestamptz;
+  v_last timestamptz;
+begin
+  perform app.assert_ledger_lock_held ();
+
+  v_now := app.accounting_clock_now ();
+
+  select w.last_instant
+  into v_last
+  from app.accounting_window_watermark w
+  where w.id = 1;
+
+  if v_last is null or v_now >= v_last then
+    return v_now;
+  end if;
+
+  if v_last - v_now <= interval '10 minutes' then
+    return v_last;
+  end if;
+
+  -- A clock that went back over a closed day keeps the more precise refusal.
+  perform app.assert_accounting_window_watermark (app.restatement_window_start (v_now));
+
+  raise exception 'server clock is behind the last posting: it reads % and the last posting is at %',
+    app.costing_timestamptz_text (v_now),
+    app.costing_timestamptz_text (v_last)
+    using errcode = '55000',
+    detail = 'accounting_clock_behind',
+    hint = 'Check the server date and time, or wait until the clock has passed the last posting.';
+end;
+$$;
+
+comment on function app.ledger_posting_instant () is 'Private. The instant of a posting under the ledger lock: never earlier than the last posting instant. Refuses (55000, accounting_clock_behind) when the server clock is more than 10 minutes behind it.';
+
+revoke all on function app.ledger_clock_now (),
+app.ledger_posting_instant ()
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 create function app.note_change_instant () returns timestamptz language plpgsql security definer
 set
   search_path = ''
@@ -3018,11 +3095,11 @@ begin
     return v_at;
   end if;
 
-  return app.accounting_clock_now ();
+  return app.ledger_clock_now ();
 end;
 $$;
 
-comment on function app.note_change_instant () is 'Returns the single trusted change instant of the active accounting run (chosen once after locks), or the trusted server clock / app.test_clock_pin outside a run. Never reads or writes caller-settable session GUCs.';
+comment on function app.note_change_instant () is 'Returns the single trusted change instant of the active accounting run (chosen once after locks), or the ledger clock (app.ledger_clock_now) outside a run. Never reads or writes caller-settable session GUCs.';
 
 revoke all on function app.note_change_instant ()
 from
@@ -3213,7 +3290,7 @@ begin
     ctx.backend_pid = v_pid
     and ctx.xact_id = v_xid;
 
-  v_t_change := coalesce(v_work_t_change, app.accounting_clock_now ());
+  v_t_change := coalesce(v_work_t_change, app.ledger_posting_instant ());
   v_window_start := app.restatement_window_start (v_t_change);
   v_token := pg_catalog.gen_random_uuid();
 
@@ -4292,12 +4369,17 @@ declare
   v_slice_qty numeric(20, 6);
   v_slice_value numeric(14, 2);
   v_open record;
+  v_ev_done_qty numeric(20, 6);
+  v_ev_receipt numeric(20, 6);
 begin
   own := '[]'::jsonb;
   open_qty := 0;
 
   for v_open in
-    select d.qty_uncovered, d.value_uncovered, c.bucket, c.waste_reason, c.report_class
+    select d.qty_uncovered, d.value_uncovered, c.bucket, c.waste_reason, c.report_class,
+      sum(d.qty_uncovered) over event as event_qty,
+      sum(d.value_uncovered) over event as event_value,
+      pg_catalog.row_number() over (event order by d.piece_position, d.movement_id) as event_piece
     from (
       select r.movement_id, r.qty_uncovered, r.value_uncovered,
         r.occurred_at, r.ord_class, r.event_position, r.piece_position
@@ -4323,18 +4405,26 @@ begin
     where e.source_kind = p_source_kind
       and e.source_id = p_source_id
       and app.source_entry_end (p_source_kind, p_source_id, p_item_id, d.movement_id) is not distinct from v_entry
+    window event as (partition by d.occurred_at, d.ord_class, d.event_position)
     order by d.occurred_at, d.ord_class, d.event_position, d.piece_position, d.movement_id
   loop
     open_qty := open_qty + v_open.qty_uncovered;
     v_slice_qty := 0;
     v_slice_value := 0;
 
+    if v_open.event_piece = 1 then
+      v_ev_receipt := v_left;
+      v_ev_done_qty := 0;
+    end if;
+
     if v_left > 0 then
       select s.quantity, s.provisional_value
       into strict v_slice_qty, v_slice_value
-      from app.settlement_slice (v_left, 0, v_open.qty_uncovered, v_open.value_uncovered) s;
+      from app.settlement_slice (v_ev_receipt, 0, v_open.event_qty, v_open.event_value,
+        v_ev_done_qty, v_open.qty_uncovered) s;
 
       v_left := v_left - v_slice_qty;
+      v_ev_done_qty := v_ev_done_qty + v_slice_qty;
     end if;
 
     own := own || pg_catalog.jsonb_build_array(
@@ -10107,8 +10197,12 @@ declare
   v_doc_id bigint;
   v_visited_next uuid[];
   v_out_weights numeric[];
+  v_event bigint;
 begin
   v_shift := app.closed_containing_shift (p_at);
+  -- Rule O: the rows of this posting stand after every operation already
+  -- written at this instant; the piece positions order them among themselves.
+  v_event := pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'));
   v_cogs := (p_allocation ->> 'cogs')::numeric;
   v_waste := (p_allocation ->> 'waste')::numeric;
   v_count := (p_allocation ->> 'count')::numeric;
@@ -10135,7 +10229,7 @@ begin
       p_waste_chain,
       null,
       null,
-      0,
+      v_event,
       case
         when p_value_delta < 0 then 8
         else 0
@@ -10160,7 +10254,7 @@ begin
       p_waste_chain,
       null,
       null,
-      0,
+      v_event,
       case
         when -v_cogs < 0 then 9
         else 1
@@ -10185,7 +10279,7 @@ begin
       p_waste_chain,
       null,
       null,
-      0,
+      v_event,
       case
         when -v_waste < 0 then 10
         else 2
@@ -10210,7 +10304,7 @@ begin
       p_waste_chain,
       null,
       null,
-      0,
+      v_event,
       case
         when -v_count < 0 then 11
         else 3
@@ -10576,7 +10670,7 @@ begin
     p_waste_chain,
     null,
     null,
-    0,
+    v_event,
     case
       when -v_sort < 0 then 12
       else 4
@@ -10742,7 +10836,7 @@ begin
         p_waste_chain,
         null,
         null,
-        0,
+        v_event,
         case
           when v_piece < 0 then 8
           else 0
@@ -12652,10 +12746,9 @@ begin
       )
       else v_start.event_avg
     end,
-    event_at = case
-      when v_certified.piece_id is null
-      and p_forced_total is null then p_occurred_at
-    end,
+    -- A certified or forced piece keeps its amount and stays a piece of its
+    -- event: the average that the event leaves is the one from before it.
+    event_at = p_occurred_at,
     event_ord = v_ord,
     event_id = v_event,
     event_qty = v_start.event_qty,
@@ -16842,6 +16935,14 @@ declare
   v_certified record;
   v_closed_receipt boolean := false;
   v_window timestamptz;
+  v_ev_at timestamptz;
+  v_ev_ord integer;
+  v_ev_pos bigint;
+  v_ev_qty numeric(20, 6);
+  v_ev_value numeric(14, 2);
+  v_ev_done_qty numeric(20, 6);
+  v_ev_receipt_qty numeric(20, 6);
+  v_ev_receipt_value numeric(14, 2);
 begin
   if p_movement_id > 0 and not p_is_pending then
     select sm.dependent_operation_id
@@ -16941,6 +17042,11 @@ begin
       where pair.inflow_piece_id = v_certified_inflow and pair.settled_qty > 0
       order by d.occurred_at, d.ord_class, d.event_position, d.piece_position, d.tie_breaker
     loop
+      -- Rule F: the pair was written after the value of its event had been
+      -- spread over the pieces; the cents move inside the event again.
+      perform app.fit_recompute_deficit (
+        v_certified.deficit_movement_id, v_certified.settled_qty, v_certified.provisional_value);
+
       update ledger_scratch.recompute_def d set
         qty_uncovered = d.qty_uncovered - v_certified.settled_qty,
         value_uncovered = d.value_uncovered - v_certified.provisional_value,
@@ -17020,7 +17126,12 @@ begin
           d.qty_uncovered,
           d.value_uncovered,
           d.provisional_unit_cost,
-          d.occurred_at
+          d.occurred_at,
+          d.ord_class,
+          d.event_position,
+          sum(d.qty_uncovered) over event as event_qty,
+          sum(d.value_uncovered) over event as event_value,
+          pg_catalog.row_number() over (event order by d.piece_position, d.movement_id) as event_piece
         from
           ledger_scratch.recompute_def d
           left join app.accounting_piece_keys dk on dk.movement_id = d.movement_id
@@ -17052,6 +17163,7 @@ begin
             v_own_kind is null
             or app.source_entry_end (v_own_kind, v_own_source, p_item_id, d.movement_id) is not distinct from v_own_entry
           )
+        window event as (partition by d.occurred_at, d.ord_class, d.event_position)
         order by
           d.occurred_at asc,
           d.ord_class asc,
@@ -17061,15 +17173,60 @@ begin
       loop
         exit when v_remaining_qty <= 0;
 
+        if r_def.event_piece = 1 then
+          v_ev_receipt_qty := v_remaining_qty;
+          v_ev_receipt_value := v_remaining_value;
+          v_ev_done_qty := 0;
+
+          -- Rule F: the own pieces of the event hold its value cumulatively.
+          update ledger_scratch.recompute_def u
+          set value_uncovered = w.value, dirty = true
+          from (
+            select x.movement_id,
+              pg_catalog.round(r_def.event_value * x.upto / r_def.event_qty, 2)
+                - pg_catalog.round(r_def.event_value * (x.upto - x.qty_uncovered) / r_def.event_qty, 2) as value
+            from (
+              select d.movement_id, d.qty_uncovered,
+                sum(d.qty_uncovered) over (order by d.piece_position, d.movement_id) as upto
+              from
+                ledger_scratch.recompute_def d
+                left join app.accounting_piece_keys dk on dk.movement_id = d.movement_id
+                left join lateral app.piece_effective_source (dk.source_kind, dk.source_id, d.movement_id) de on dk.id is not null
+              where
+                d.item_id = p_item_id
+                and d.qty_uncovered > 0
+                and d.occurred_at = r_def.occurred_at
+                and d.ord_class = r_def.ord_class
+                and d.event_position = r_def.event_position
+                and (
+                  (v_own_kind is not null and de.source_kind = v_own_kind and de.source_id = v_own_source)
+                  or (v_own_kind = 'order' and exists (
+                    select 1 from app.order_cost_movement_links l
+                    where l.movement_id = d.movement_id and l.order_id = v_own_source))
+                  or (v_own is not null and d.movement_id = v_own)
+                )
+                and (
+                  v_own_kind is null
+                  or app.source_entry_end (v_own_kind, v_own_source, p_item_id, d.movement_id) is not distinct from v_own_entry
+                )
+            ) x
+          ) w
+          where u.movement_id = w.movement_id and u.value_uncovered <> w.value;
+        end if;
+
         select s.quantity, s.provisional_value, s.inflow_value
         into strict v_covered_qty, v_covered_prov, v_covered_inflow
-        from app.settlement_slice(v_remaining_qty, v_remaining_value,
-          r_def.qty_uncovered, r_def.value_uncovered) s;
+        from app.settlement_slice(v_ev_receipt_qty, v_ev_receipt_value,
+          r_def.event_qty, r_def.event_value, v_ev_done_qty, r_def.qty_uncovered) s;
+
+        v_ev_done_qty := v_ev_done_qty + v_covered_qty;
 
         -- An own deficit is taken back at the value it stands at (P = V). The
         -- rest of the receipt keeps the rest of the value, for the other units.
         if v_covered_qty < v_remaining_qty then
           v_covered_inflow := least(v_covered_prov, v_remaining_value);
+        else
+          v_covered_inflow := v_remaining_value;
         end if;
 
         v_covered_inflow := app.assert_recompute_range (v_covered_inflow, 2, true);
@@ -17115,7 +17272,9 @@ begin
         d.qty_uncovered,
         d.value_uncovered,
         d.provisional_unit_cost,
-        d.occurred_at
+        d.occurred_at,
+        d.ord_class,
+        d.event_position
       into r_def
       from
         ledger_scratch.recompute_def d
@@ -17132,12 +17291,53 @@ begin
 
       exit when not found;
 
+      if row (v_ev_at, v_ev_ord, v_ev_pos) is distinct from
+        row (r_def.occurred_at, r_def.ord_class, r_def.event_position) then
+        v_ev_at := r_def.occurred_at;
+        v_ev_ord := r_def.ord_class;
+        v_ev_pos := r_def.event_position;
+        v_ev_receipt_qty := v_remaining_qty;
+        v_ev_receipt_value := v_remaining_value;
+        v_ev_done_qty := 0;
+
+        select sum(d.qty_uncovered), sum(d.value_uncovered)
+        into v_ev_qty, v_ev_value
+        from ledger_scratch.recompute_def d
+        where d.item_id = p_item_id
+          and d.qty_uncovered > 0
+          and d.occurred_at = v_ev_at
+          and d.ord_class = v_ev_ord
+          and d.event_position = v_ev_pos;
+
+        -- Rule F: the open pieces of the event hold its value cumulatively.
+        update ledger_scratch.recompute_def u
+        set value_uncovered = w.value, dirty = true
+        from (
+          select x.movement_id,
+            pg_catalog.round(v_ev_value * x.upto / v_ev_qty, 2)
+              - pg_catalog.round(v_ev_value * (x.upto - x.qty_uncovered) / v_ev_qty, 2) as value
+          from (
+            select d.movement_id, d.qty_uncovered,
+              sum(d.qty_uncovered) over (order by d.piece_position, d.movement_id) as upto
+            from ledger_scratch.recompute_def d
+            where d.item_id = p_item_id
+              and d.qty_uncovered > 0
+              and d.occurred_at = v_ev_at
+              and d.ord_class = v_ev_ord
+              and d.event_position = v_ev_pos
+          ) x
+        ) w
+        where u.movement_id = w.movement_id and u.value_uncovered <> w.value;
+      end if;
+
       select s.quantity, s.provisional_value, s.inflow_value
       into strict v_covered_qty, v_covered_prov, v_covered_inflow
-      from app.settlement_slice(v_remaining_qty, v_remaining_value,
-        r_def.qty_uncovered, r_def.value_uncovered) s;
+      from app.settlement_slice(v_ev_receipt_qty, v_ev_receipt_value,
+        v_ev_qty, v_ev_value, v_ev_done_qty, r_def.qty_uncovered) s;
 
       exit when v_covered_qty <= 0;
+
+      v_ev_done_qty := v_ev_done_qty + v_covered_qty;
 
       v_covered_inflow := app.assert_recompute_range (v_covered_inflow, 2, true);
       v_covered_prov := app.assert_recompute_range (v_covered_prov, 2, true);
@@ -17817,7 +18017,7 @@ begin
       p_waste_chain,
       null,
       null,
-      0,
+      pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id')),
       coalesce(p_piece, 0)
     );
   end if;
@@ -18243,8 +18443,7 @@ declare
   v_add_val numeric(14, 2);
   v_final_amt numeric(14, 2);
   v_first_out_id bigint;
-  v_reclass_event bigint := null;
-  v_add_event bigint := 0;
+  v_add_event bigint;
   v_pre_cls record;
   v_gap record;
   v_gap_reason text;
@@ -18901,7 +19100,6 @@ begin
         p_target_bucket, p_target_reason, p_target_report, v_op_id, null
       );
 
-      v_reclass_event := v_op_event;
       v_first_out := true;
       v_first_out_id := null;
 
@@ -19092,11 +19290,8 @@ begin
 
     v_add_val := pg_catalog.round(v_add_qty * v_unit, 2);
     v_piece := v_piece + 1;
-    v_add_event := case
-      when v_reclass_event is not null or v_last_physical >= v_change or v_settled_at >= v_change then
-        pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'))
-      else 0
-    end;
+    -- Rule O: after every ordinary operation already written at this instant.
+    v_add_event := pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'));
 
     insert into app.stock_movements (
       batch_id, item_id, movement_type, occurred_at, quantity, unit_cost, total_cost,
@@ -20140,6 +20335,50 @@ from
   authenticated,
   service_role;
 
+-- What the worker records about an order after it has processed it. A span that
+-- processes an order itself records the same in the same transaction.
+create function app.publish_order_work_state (p_order_id text, p_result jsonb) returns void language sql security definer
+set
+  search_path = '' as $$
+  insert into app.accounting_work_state as ws (
+    order_id, attempts, failed_at, last_outcome, last_reason, blocked_item_ids, last_error_code, updated_at
+  )
+  values (
+    p_order_id,
+    0,
+    null,
+    p_result ->> 'outcome',
+    p_result ->> 'reason',
+    coalesce(
+      array(
+        select b.value::uuid
+        from pg_catalog.jsonb_array_elements_text(coalesce(p_result -> 'blocked_item_ids', '[]'::jsonb)) as b (value)
+      ),
+      '{}'::uuid[]
+    ),
+    null,
+    pg_catalog.clock_timestamp ()
+  )
+  on conflict (order_id) do update
+  set
+    attempts = 0,
+    failed_at = null,
+    last_outcome = excluded.last_outcome,
+    last_reason = excluded.last_reason,
+    blocked_item_ids = excluded.blocked_item_ids,
+    last_error_code = null,
+    updated_at = excluded.updated_at;
+$$;
+
+comment on function app.publish_order_work_state (text, jsonb) is 'Private. Records the outcome of one processed order on app.accounting_work_state.';
+
+revoke all on function app.publish_order_work_state (text, jsonb)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 create function app.post_accumulated_closed_span (p_span_id bigint, p_order_ids text[] default null) returns void language plpgsql security definer
 set
   search_path = '' as $$
@@ -20254,6 +20493,11 @@ begin
             'missing_cost_basis'
           );
       end;
+
+      if v_res ->> 'reason' is distinct from 'no_input'
+      and v_res ->> 'reason' is distinct from 'not_due' then
+        perform app.publish_order_work_state (v_order.order_id, v_res);
+      end if;
 
       if v_res ->> 'outcome' in ('applied', 'unchanged', 'none')
       and v_res ->> 'reason' is distinct from 'no_input' then
@@ -20500,6 +20744,11 @@ begin
         );
     end;
 
+    if v_res ->> 'reason' is distinct from 'no_input'
+    and v_res ->> 'reason' is distinct from 'not_due' then
+      perform app.publish_order_work_state (v_order.order_id, v_res);
+    end if;
+
     if v_res ->> 'outcome' in ('applied', 'unchanged', 'none')
     and v_res ->> 'reason' is distinct from 'no_input' then
       v_batch := null;
@@ -20714,7 +20963,7 @@ begin
   -- (both span slice classification/publication and queued order posting).
   v_pid := pg_catalog.pg_backend_pid ();
   v_xid := pg_catalog.pg_current_xact_id ();
-  v_work_at := app.accounting_clock_now ();
+  v_work_at := app.ledger_posting_instant ();
   v_work_window := app.restatement_window_start (v_work_at);
 
   perform app.assert_accounting_window_watermark (v_work_window);
@@ -20962,6 +21211,11 @@ begin
               'missing_cost_basis'
             );
         end;
+
+        if v_frozen_res ->> 'reason' is distinct from 'no_input'
+        and v_frozen_res ->> 'reason' is distinct from 'not_due' then
+          perform app.publish_order_work_state (v_frozen_order, v_frozen_res);
+        end if;
 
         if not (
           v_frozen_res ->> 'outcome' in ('applied', 'unchanged', 'none')
@@ -28654,6 +28908,7 @@ declare
   v_result jsonb;
   v_elem jsonb;
   v_seen text[] := '{}'::text[];
+  v_due timestamptz;
 begin
   if coalesce(app.is_owner (), false) is not true then
     raise exception 'insufficient_privilege'
@@ -29042,7 +29297,22 @@ begin
     null
   );
 
-  v_work := app.apply_decision_work (p_order_id);
+  -- Rule T4: an order dated after the ledger clock is not due. The decision is
+  -- saved and stays queued; the worker posts it when the order's time comes.
+  select
+    queue.due_at
+  into v_due
+  from
+    app.accounting_work_queue queue
+  where
+    queue.order_id = p_order_id
+    and queue.due_at > app.note_change_instant ();
+
+  if v_due is not null then
+    v_work := pg_catalog.jsonb_build_object('outcome', 'none', 'reason', 'not_due');
+  else
+    v_work := app.apply_decision_work (p_order_id);
+  end if;
 
   select
     coalesce(sum(a.stock_qty_delta), 0) as qty,
@@ -29085,6 +29355,10 @@ begin
       v_diff.profit::text
     )
   );
+
+  if v_due is not null then
+    v_result := v_result || pg_catalog.jsonb_build_object('due_at', v_due);
+  end if;
 
   insert into
     app.order_disposition_requests (request_id, order_id, payload_hash, event_id, result)
@@ -31126,6 +31400,15 @@ begin
 
   perform app.advance_accounting_window_watermark (v_window_start);
 
+  -- One row, written once for each new instant: no posting can be older.
+  update app.accounting_window_watermark w
+  set last_instant = ctx.t_change
+  from ledger_scratch.accounting_run_context ctx
+  where w.id = 1
+    and ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id()
+    and ctx.run_token = v_token
+    and (w.last_instant is null or w.last_instant < ctx.t_change);
+
   update ledger_scratch.accounting_run_context ctx set phase = 'stage'
   where ctx.backend_pid = pg_backend_pid() and ctx.xact_id = pg_current_xact_id()
     and ctx.phase = 'authorize' and ctx.run_token = v_token;
@@ -31568,11 +31851,93 @@ from
   authenticated,
   service_role;
 
+-- Rule F: before a stored settlement pair is applied to a piece of the replay,
+-- the piece holds what the pair takes (exactly that when it is covered in full);
+-- the other open pieces of the same event give or take the difference, so the
+-- value of the event stays.
+create function app.fit_recompute_deficit (
+  p_movement_id bigint,
+  p_qty numeric,
+  p_value numeric
+) returns void language plpgsql security definer
+set
+  search_path = '' as $$
+declare
+  v_target record;
+  v_other record;
+  v_move numeric(14, 2);
+  v_part numeric(14, 2);
+begin
+  select d.item_id, d.occurred_at, d.ord_class, d.event_position, d.qty_uncovered, d.value_uncovered
+  into v_target
+  from ledger_scratch.recompute_def d
+  where d.movement_id = p_movement_id;
+
+  if not found or not (
+    (v_target.qty_uncovered = p_qty and v_target.value_uncovered <> p_value)
+    or v_target.value_uncovered < p_value
+  ) then
+    return;
+  end if;
+
+  -- What the target still needs; negative when it has to give away.
+  v_move := p_value - v_target.value_uncovered;
+
+  for v_other in
+    select d.movement_id, d.value_uncovered
+    from ledger_scratch.recompute_def d
+    where d.item_id = v_target.item_id
+      and d.qty_uncovered > 0
+      and d.occurred_at = v_target.occurred_at
+      and d.ord_class = v_target.ord_class
+      and d.event_position = v_target.event_position
+      and d.movement_id <> p_movement_id
+    order by d.piece_position, d.movement_id
+  loop
+    exit when v_move = 0;
+    v_part := least(v_move, v_other.value_uncovered);
+
+    if v_part <> 0 then
+      update ledger_scratch.recompute_def
+      set value_uncovered = value_uncovered - v_part, dirty = true
+      where movement_id = v_other.movement_id;
+
+      update ledger_scratch.recompute_def
+      set value_uncovered = value_uncovered + v_part, dirty = true
+      where movement_id = p_movement_id;
+
+      v_move := v_move - v_part;
+    end if;
+  end loop;
+end;
+$$;
+
+comment on function app.fit_recompute_deficit (bigint, numeric, numeric) is 'Private. Moves provisional value between the open pieces of one event of the replay scratch so that a stored settlement pair fits its piece.';
+
+revoke all on function app.fit_recompute_deficit (bigint, numeric, numeric)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+-- Rule F (round 8v): what a receipt pays for the shortages of one outflow event
+-- (one item, one instant, one class and position, as in rule V), and what it
+-- releases of their provisional value, does not depend on the number of physical
+-- pieces the shortage has. The event's consecutive pieces are one shortage: each
+-- piece gets the difference of two consecutive rounded cumulative amounts.
+-- p_receipt_* is what was left of the receipt and p_event_* what was uncovered
+-- of the event when the receipt reached it, p_done_qty what the earlier pieces
+-- of the event took. The writers first spread the event's value over its open
+-- pieces by the same cumulative rule, so that a piece covered in full releases
+-- exactly what it holds.
 create function app.settlement_slice (
-  p_available_qty numeric,
-  p_available_value numeric,
-  p_uncovered_qty numeric,
-  p_uncovered_value numeric
+  p_receipt_qty numeric,
+  p_receipt_value numeric,
+  p_event_qty numeric,
+  p_event_value numeric,
+  p_done_qty numeric,
+  p_uncovered_qty numeric
 ) returns table (
   quantity numeric,
   provisional_value numeric,
@@ -31582,11 +31947,17 @@ set
   search_path = '' as $$
   select
     slice.quantity,
-    case when slice.quantity = p_uncovered_qty then p_uncovered_value
-      else pg_catalog.round(p_uncovered_value * slice.quantity / p_uncovered_qty, 2) end,
-    case when slice.quantity = p_available_qty then p_available_value
-      else pg_catalog.round(p_available_value * slice.quantity / p_available_qty, 2) end
-  from (select least(p_available_qty, p_uncovered_qty) as quantity) slice;
+    case when p_done_qty + slice.quantity = p_event_qty then p_event_value
+        else pg_catalog.round(p_event_value * (p_done_qty + slice.quantity) / p_event_qty, 2) end
+      - case when p_done_qty = p_event_qty then p_event_value
+        else pg_catalog.round(p_event_value * p_done_qty / p_event_qty, 2) end,
+    case when p_done_qty + slice.quantity = p_receipt_qty then p_receipt_value
+        else pg_catalog.round(p_receipt_value * (p_done_qty + slice.quantity) / p_receipt_qty, 2) end
+      - case when p_done_qty = p_receipt_qty then p_receipt_value
+        else pg_catalog.round(p_receipt_value * p_done_qty / p_receipt_qty, 2) end
+  from (
+    select greatest(least(p_receipt_qty - p_done_qty, p_uncovered_qty), 0) as quantity
+  ) slice;
 $$;
 
 create function app.settlement_movement_piece (p_movement_id bigint) returns app.accounting_piece_keys language plpgsql security definer
@@ -32119,6 +32490,25 @@ begin
             if not v_has_uncertified and not v_has_legacy_mem then
               v_open_qty := v_res_qty + v_cov_qty;
               v_open_val := v_res_val + v_cov_val;
+              -- Rule F: covers may spread the value of one event over its pieces
+              -- again. What a piece was booked with does not move with them.
+              if exists (
+                select 1 from app.accounting_piece_keys sibling
+                where sibling.item_id = v_piece.item_id
+                  and sibling.occurred_at = v_piece.occurred_at
+                  and sibling.ord_class = v_piece.ord_class
+                  and sibling.event_position = v_piece.event_position
+                  and sibling.id <> v_piece.id
+              ) then
+                select h.opened_deficit_value
+                into v_prev_val
+                from app.movement_value_heads h
+                where h.piece_id = v_piece_id and h.opened_deficit_qty = v_open_qty;
+            
+                if found then
+                  v_open_val := v_prev_val;
+                end if;
+              end if;
             else
               select h.opened_deficit_qty, h.opened_deficit_value
               into v_prev_qty, v_prev_val
@@ -32499,7 +32889,14 @@ begin
 end;
 $$;
 
-revoke all on function app.settlement_slice (numeric, numeric, numeric, numeric),
+revoke all on function app.settlement_slice (
+  numeric,
+  numeric,
+  numeric,
+  numeric,
+  numeric,
+  numeric
+),
 app.settlement_movement_piece (bigint),
 app.publish_settlement_target (
   app.accounting_runs,
@@ -35196,6 +35593,14 @@ declare
   v_run app.accounting_runs;
   v_inflow app.accounting_piece_keys;
   v_deficit app.accounting_piece_keys;
+  v_ev_at timestamptz;
+  v_ev_ord integer;
+  v_ev_pos bigint;
+  v_ev_qty numeric(20, 6);
+  v_ev_value numeric(14, 2);
+  v_ev_done_qty numeric(20, 6);
+  v_ev_receipt_qty numeric(20, 6);
+  v_ev_receipt_value numeric(14, 2);
 begin
   if p_in_qty is null
   or p_in_qty in ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric)
@@ -35296,7 +35701,10 @@ begin
         k.count_line_no,
         q.qty_uncovered,
         q.value_uncovered,
-        q.provisional_unit_cost
+        q.provisional_unit_cost,
+        q.occurred_at,
+        q.ord_class,
+        q.event_position
       into r_def
       from app.open_deficit_queue q
       join app.accounting_piece_keys k on k.id = q.piece_id
@@ -35313,12 +35721,76 @@ begin
 
       exit when not found;
 
+      if row (v_ev_at, v_ev_ord, v_ev_pos) is distinct from
+        row (r_def.occurred_at, r_def.ord_class, r_def.event_position) then
+        v_ev_at := r_def.occurred_at;
+        v_ev_ord := r_def.ord_class;
+        v_ev_pos := r_def.event_position;
+        v_ev_receipt_qty := v_remaining_qty;
+        v_ev_receipt_value := v_remaining_inflow_value;
+        v_ev_done_qty := 0;
+
+        select sum(q.qty_uncovered), sum(q.value_uncovered)
+        into v_ev_qty, v_ev_value
+        from app.open_deficit_queue q
+        where q.item_id = p_item_id
+          and q.qty_uncovered > 0
+          and q.occurred_at = v_ev_at
+          and q.ord_class = v_ev_ord
+          and q.event_position = v_ev_pos;
+
+        -- Rule F: the open pieces of the event hold its value cumulatively, in
+        -- the queue and in the deficits of their movements.
+        with spread as (
+          select x.piece_id, x.value_uncovered as held,
+            pg_catalog.round(v_ev_value * x.upto / v_ev_qty, 2)
+              - pg_catalog.round(v_ev_value * (x.upto - x.qty_uncovered) / v_ev_qty, 2) as value
+          from (
+            select q.piece_id, q.qty_uncovered, q.value_uncovered,
+              sum(q.qty_uncovered) over (order by q.piece_position, q.tie_breaker) as upto
+            from app.open_deficit_queue q
+            where q.item_id = p_item_id
+              and q.qty_uncovered > 0
+              and q.occurred_at = v_ev_at
+              and q.ord_class = v_ev_ord
+              and q.event_position = v_ev_pos
+          ) x
+        ), moved as (
+          update app.open_deficit_queue q
+          set value_uncovered = spread.value
+          from spread
+          where q.piece_id = spread.piece_id
+            and spread.value <> spread.held
+          returning q.piece_id, spread.value - spread.held as delta
+        )
+        update app.provisional_deficits pd
+        set value_uncovered = pd.value_uncovered + change.delta
+        from (
+          select coalesce(k.movement_id, (
+              select s.movement_id
+              from app.stock_count_postings s
+              join app.provisional_deficits open on open.movement_id = s.movement_id and open.qty_uncovered > 0
+              where s.count_id = k.count_id and s.line_no = k.count_line_no
+              order by s.movement_id
+              limit 1
+            )) as movement_id,
+            sum(moved.delta) as delta
+          from moved
+          join app.accounting_piece_keys k on k.id = moved.piece_id
+          group by 1
+        ) change
+        where pd.movement_id = change.movement_id
+          and change.delta <> 0;
+      end if;
+
       select slice.quantity, slice.provisional_value, slice.inflow_value
       into strict v_covered_qty, v_covered_prov_value, v_covered_inflow_value
-      from app.settlement_slice(v_remaining_qty, v_remaining_inflow_value,
-        r_def.qty_uncovered, r_def.value_uncovered) slice;
+      from app.settlement_slice(v_ev_receipt_qty, v_ev_receipt_value,
+        v_ev_qty, v_ev_value, v_ev_done_qty, r_def.qty_uncovered) slice;
 
       exit when v_covered_qty <= 0;
+
+      v_ev_done_qty := v_ev_done_qty + v_covered_qty;
 
       if v_inflow.id is null then
         v_inflow := app.settlement_movement_piece(v_inflow_id);
@@ -35377,7 +35849,15 @@ begin
         pd.value_uncovered,
         pd.provisional_unit_cost,
         sm.movement_type as prov_type,
-        sm.occurred_at as prov_at
+        sm.occurred_at as prov_at,
+        case
+          when sm.movement_type = 'count_adjustment'
+          and exists (
+            select 1 from app.stock_count_lines scl where scl.movement_id = sm.id
+          ) then 1
+          else 0
+        end as prov_ord,
+        coalesce(sm.event_position, sm.id) as prov_pos
       from
         app.provisional_deficits pd
         join app.stock_movements sm on sm.id = pd.movement_id
@@ -35405,10 +35885,65 @@ begin
     loop
       exit when v_remaining_qty <= 0;
 
+      if row (v_ev_at, v_ev_ord, v_ev_pos) is distinct from
+        row (r_def.prov_at, r_def.prov_ord, r_def.prov_pos) then
+        v_ev_at := r_def.prov_at;
+        v_ev_ord := r_def.prov_ord;
+        v_ev_pos := r_def.prov_pos;
+        v_ev_receipt_qty := v_remaining_qty;
+        v_ev_receipt_value := v_remaining_inflow_value;
+        v_ev_done_qty := 0;
+
+        select sum(pd.qty_uncovered), sum(pd.value_uncovered)
+        into v_ev_qty, v_ev_value
+        from app.provisional_deficits pd
+        join app.stock_movements sm on sm.id = pd.movement_id
+        where pd.item_id = p_item_id
+          and pd.qty_uncovered > 0
+          and sm.occurred_at = v_ev_at
+          and coalesce(sm.event_position, sm.id) = v_ev_pos
+          and v_ev_ord = case
+            when sm.movement_type = 'count_adjustment'
+            and exists (
+              select 1 from app.stock_count_lines scl where scl.movement_id = sm.id
+            ) then 1
+            else 0
+          end;
+
+        -- Rule F: the open pieces of the event hold its value cumulatively.
+        update app.provisional_deficits u
+        set value_uncovered = w.value
+        from (
+          select x.movement_id,
+            pg_catalog.round(v_ev_value * x.upto / v_ev_qty, 2)
+              - pg_catalog.round(v_ev_value * (x.upto - x.qty_uncovered) / v_ev_qty, 2) as value
+          from (
+            select pd.movement_id, pd.qty_uncovered,
+              sum(pd.qty_uncovered) over (order by coalesce(sm.piece_position, 0), sm.id) as upto
+            from app.provisional_deficits pd
+            join app.stock_movements sm on sm.id = pd.movement_id
+            where pd.item_id = p_item_id
+              and pd.qty_uncovered > 0
+              and sm.occurred_at = v_ev_at
+              and coalesce(sm.event_position, sm.id) = v_ev_pos
+              and v_ev_ord = case
+                when sm.movement_type = 'count_adjustment'
+                and exists (
+                  select 1 from app.stock_count_lines scl where scl.movement_id = sm.id
+                ) then 1
+                else 0
+              end
+          ) x
+        ) w
+        where u.movement_id = w.movement_id and u.value_uncovered <> w.value;
+      end if;
+
       select slice.quantity, slice.provisional_value, slice.inflow_value
       into strict v_covered_qty, v_covered_prov_value, v_covered_inflow_value
-      from app.settlement_slice(v_remaining_qty, v_remaining_inflow_value,
-        r_def.qty_uncovered, r_def.value_uncovered) slice;
+      from app.settlement_slice(v_ev_receipt_qty, v_ev_receipt_value,
+        v_ev_qty, v_ev_value, v_ev_done_qty, r_def.qty_uncovered) slice;
+
+      v_ev_done_qty := v_ev_done_qty + v_covered_qty;
 
       if v_inflow.id is null then
         v_inflow := app.settlement_movement_piece(v_inflow_id);
@@ -37720,54 +38255,77 @@ begin
      and pk_c.count_line_no = scp.line_no
     where coalesce(pk_m.id, pk_c.id) is not null
     group by coalesce(pk_m.id, pk_c.id)
+  ),
+  per_piece as (
+    select
+      h.piece_id,
+      k.item_id,
+      k.occurred_at,
+      k.ord_class,
+      k.event_position,
+      case when is_rev.flag then 0::numeric(20, 6) else h.opened_deficit_qty - coalesce(s.settled_qty, 0::numeric(20, 6)) end as want_qty,
+      case when is_rev.flag then 0::numeric(14, 2) else h.opened_deficit_value - coalesce(s.settled_val, 0::numeric(14, 2)) end as want_val,
+      coalesce(pdp.pd_qty, 0::numeric(20, 6)) as pd_qty,
+      coalesce(pdp.pd_val, 0::numeric(14, 2)) as pd_val,
+      coalesce(q.qty_uncovered, 0::numeric(20, 6)) as q_qty,
+      coalesce(q.value_uncovered, 0::numeric(14, 2)) as q_val
+    from app.movement_value_heads h
+    join app.accounting_piece_keys k on k.id = h.piece_id
+    cross join lateral (
+      select (
+        k.movement_id is not null
+        and (
+          exists (
+            select 1 from app.stock_movements rev
+            where rev.reverses_movement_id = k.movement_id
+          )
+          or exists (
+            select 1 from app.closed_period_sources cps
+            where cps.unwinds_movement_id = k.movement_id
+              and cps.unwinds_movement_id is not null
+          )
+        )
+      ) as flag
+    ) is_rev
+    left join settled s on s.piece_id = h.piece_id
+    left join pd_by_piece pdp on pdp.piece_id = h.piece_id
+    left join app.open_deficit_queue q on q.piece_id = h.piece_id
+  ),
+  -- Rule F: the provisional value of one event is one amount, held by its open
+  -- pieces; a cover may spread it over them again. Quantities stay per piece.
+  per_event as (
+    select
+      x.*,
+      sum(x.want_val) over event as event_want,
+      sum(x.pd_val) over event as event_pd,
+      sum(x.q_val) over event as event_q
+    from per_piece x
+    window event as (partition by x.item_id, x.occurred_at, x.ord_class, x.event_position)
   )
   select
     'open_deficit_queue_vs_provisional'::text,
-    'uncovered_piece:' || h.piece_id::text,
+    'uncovered_piece:' || e.piece_id::text,
     pg_catalog.format(
-      'uncovered_qty=%s, uncovered_val=%s',
-      case when is_rev.flag then 0::numeric(20, 6) else h.opened_deficit_qty - coalesce(s.settled_qty, 0::numeric(20, 6)) end,
-      case when is_rev.flag then 0::numeric(14, 2) else h.opened_deficit_value - coalesce(s.settled_val, 0::numeric(14, 2)) end
+      'uncovered_qty=%s, event_uncovered_val=%s',
+      e.want_qty,
+      e.event_want
     ),
     pg_catalog.format(
-      'pd_qty=%s, pd_val=%s, q_qty=%s, q_val=%s',
-      coalesce(pdp.pd_qty, 0::numeric(20, 6)),
-      coalesce(pdp.pd_val, 0::numeric(14, 2)),
-      coalesce(q.qty_uncovered, 0::numeric(20, 6)),
-      coalesce(q.value_uncovered, 0::numeric(14, 2))
+      'pd_qty=%s, event_pd_val=%s, q_qty=%s, event_q_val=%s, piece pd_val=%s q_val=%s',
+      e.pd_qty,
+      e.event_pd,
+      e.q_qty,
+      e.event_q,
+      e.pd_val,
+      e.q_val
     )
-  from app.movement_value_heads h
-  join app.accounting_piece_keys k on k.id = h.piece_id
-  cross join lateral (
-    select (
-      k.movement_id is not null
-      and (
-        exists (
-          select 1 from app.stock_movements rev
-          where rev.reverses_movement_id = k.movement_id
-        )
-        or exists (
-          select 1 from app.closed_period_sources cps
-          where cps.unwinds_movement_id = k.movement_id
-            and cps.unwinds_movement_id is not null
-        )
-      )
-    ) as flag
-  ) is_rev
-  left join settled s on s.piece_id = h.piece_id
-  left join pd_by_piece pdp on pdp.piece_id = h.piece_id
-  left join app.open_deficit_queue q on q.piece_id = h.piece_id
-  where (
-    case when is_rev.flag then 0::numeric(20, 6) else h.opened_deficit_qty - coalesce(s.settled_qty, 0::numeric(20, 6)) end
-      <> coalesce(pdp.pd_qty, 0::numeric(20, 6))
-    or case when is_rev.flag then 0::numeric(14, 2) else h.opened_deficit_value - coalesce(s.settled_val, 0::numeric(14, 2)) end
-      <> coalesce(pdp.pd_val, 0::numeric(14, 2))
-    or case when is_rev.flag then 0::numeric(20, 6) else h.opened_deficit_qty - coalesce(s.settled_qty, 0::numeric(20, 6)) end
-      <> coalesce(q.qty_uncovered, 0::numeric(20, 6))
-    or case when is_rev.flag then 0::numeric(14, 2) else h.opened_deficit_value - coalesce(s.settled_val, 0::numeric(14, 2)) end
-      <> coalesce(q.value_uncovered, 0::numeric(14, 2))
-  );
-
+  from per_event e
+  where e.want_qty <> e.pd_qty
+    or e.want_qty <> e.q_qty
+    or e.event_want <> e.event_pd
+    or e.event_want <> e.event_q
+    -- A piece with nothing uncovered holds no value.
+    or (e.pd_qty = 0 and e.pd_val <> 0);
   -- 7. Movement heads (movement_value_heads) and source heads (recognized_contribution)
   --    against their postings and class amounts.
   return query
@@ -38782,7 +39340,8 @@ begin
         'replay_checkpoint_digest', 'replay_certify_cut_before', 'trg_stock_movements_sort_group_items',
         'accounting_clock_now', 'assert_accounting_window_watermark', 'advance_accounting_window_watermark',
         'source_recognized_vector', 'pos_shift_state', 'apply_outflow_movement', 'audit_accounting_state',
-        'replay_apply_closed_sort', 'assert_accounting_clock_step'
+        'replay_apply_closed_sort', 'assert_accounting_clock_step',
+        'ledger_clock_now', 'ledger_posting_instant', 'publish_order_work_state', 'fit_recompute_deficit'
       )
     loop
       execute pg_catalog.format('revoke all on function %s from backup_reader', v_helper);

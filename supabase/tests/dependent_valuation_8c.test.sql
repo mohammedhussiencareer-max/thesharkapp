@@ -146,6 +146,11 @@ begin
   delete from app.accounting_window_watermark
   where window_start > app.restatement_window_start (p_at)
     or window_start < app.restatement_window_start (p_at) - interval '60 days';
+  -- 8v: the ledger clock does not run back. A section that pins an earlier
+  -- time starts its own timeline on new items, so it forgets the last posting.
+  update app.accounting_window_watermark
+  set last_instant = null
+  where last_instant > p_at;
 end;
 $$;
 

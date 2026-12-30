@@ -6,7 +6,12 @@ import {
   mapPurchaseError,
   permissionMessage,
 } from '@/purchases/errors';
-import { futureTimeMessage, futureTimeServerMessage } from '@/lib/future-time';
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+  futureTimeMessage,
+  futureTimeServerMessage,
+} from '@/lib/future-time';
 
 describe('mapPurchaseError', () => {
   it('names the item on a back-dated ledger error', () => {
@@ -111,5 +116,16 @@ describe('a time in the future', () => {
     expect(
       mapPurchaseError({ code: '22023', message: futureTimeServerMessage }),
     ).toBe(futureTimeMessage);
+  });
+});
+
+describe('a server clock behind the last posting', () => {
+  it('tells the owner to check the server clock', () => {
+    expect(
+      mapPurchaseError({
+        code: '55000',
+        message: `${clockBehindServerMessage}: it reads x`,
+      }),
+    ).toBe(clockBehindMessage);
   });
 });

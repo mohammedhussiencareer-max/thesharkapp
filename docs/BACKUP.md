@@ -269,6 +269,11 @@ set window_start = app.restatement_window_start (now()), updated_at = now()
 where id = 1 and window_start < app.restatement_window_start (now());
 ```
 
+**Posting fails with `accounting_clock_behind`.** The server clock is more than 10 minutes behind the last posting, on a day that is still open. Nothing was written.
+
+- The server clock is wrong now: correct it. Work goes on without another step.
+- The clock was ahead when that posting was written and is right now: wait until it has passed the time in the message, then go on. If that is too long, restore the newest backup from before the wrong date, as below.
+
 **Posting fails with `window_watermark_regression`.** Something was posted while the date was ahead by 60 days or less, and the date has been corrected since. The days in between were closed too early.
 
 1. Do not lower the boundary, and do not enter anything while the date is in doubt.

@@ -145,6 +145,8 @@ export type DecisionResult =
       decisionClass: DecisionClass;
       outcome: string;
       reason: string | null;
+      /** When an order that is not due yet will be posted. */
+      dueAt?: string;
       differences: Differences;
     };
 
