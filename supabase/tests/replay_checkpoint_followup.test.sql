@@ -104,9 +104,18 @@ select
     'a deficit restore sequence scan is not an index read'
   );
 
+-- Noon of yesterday in Cairo: always past, and far from midnight. The stories
+-- add and take away hours and compare whole days, so an anchor late in the
+-- evening or just after midnight moved a row to the neighbouring day.
 create temp table f6_anchor as
 select
-  pg_catalog.clock_timestamp () as at;
+  (
+    (
+      (
+        pg_catalog.clock_timestamp () at time zone 'Africa/Cairo'
+      )::date - 1 + time '12:00'
+    ) at time zone 'Africa/Cairo'
+  ) as at;
 
 select
   set_config(
