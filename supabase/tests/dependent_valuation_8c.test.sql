@@ -3429,10 +3429,10 @@ insert into
 values
   (
     'shift-8c-f10m',
-    '2026-10-01 06:00:00+00',
-    '2026-10-01 23:00:00+00',
+    '2026-11-07 06:00:00+00',
+    '2026-11-07 23:00:00+00',
     false,
-    '2026-10-01 23:00:00+00'
+    '2026-11-07 23:00:00+00'
   );
 
 select
@@ -3457,51 +3457,87 @@ select
   );
 
 select
-  pg_temp.pin_time ('2026-10-02 12:00:00+00');
+  pg_temp.pin_time ('2026-11-08 12:00:00+00');
 
 select
   pg_temp.buy (
     '8c000000-0000-4000-8000-00000000010b',
-    '2026-10-02 08:00:00+00',
+    '2026-11-08 08:00:00+00',
     5,
     150
   );
 
 select
-  pg_temp.pin_time ('2026-10-03 12:00:00+00');
+  pg_temp.pin_time ('2026-11-09 12:00:00+00');
 
 create temp table t_f10m as
 select
   pg_temp.waste_doc (
     '8c000000-0000-4000-8000-00000000010b',
-    '2026-10-03T08:00:00Z',
+    '2026-11-09T08:00:00Z',
     5,
     'spoilage'
   ) as doc1;
 
+-- Since round 8t the scene is played five weeks later than the header says, so that 1 October lies
+-- outside the window (only the dates moved).
 -- Day 4 (IN-WINDOW, POST-SEAL): partial reduction 5->1 + reason change spoilage->other
 -- posts mutable dependent return (4/66.66) + reclass (1/16.67), then void posts return (1/16.67).
 select
-  pg_temp.pin_time ('2026-10-04 10:00:00+00');
+  pg_temp.pin_time ('2026-11-10 10:00:00+00');
 
-create temp table t_f10m_2 as
+-- The date is first moved out of the window and back (5 -> 4, one unit returned), so that the
+-- reduction below finds a standing return and takes the dependent path beside a living movement.
+create temp table t_f10m_a as
 select
   pg_temp.waste_doc (
     '8c000000-0000-4000-8000-00000000010b',
-    '2026-10-03T08:00:00Z',
-    1,
-    'other',
+    '2026-10-01T09:00:00Z',
+    4,
+    'spoilage',
     (
       select
         doc1
       from
         t_f10m
     ),
+    'date out of the window and back'
+  ) as doc2;
+
+create temp table t_f10m_b as
+select
+  pg_temp.waste_doc (
+    '8c000000-0000-4000-8000-00000000010b',
+    '2026-11-09T08:00:00Z',
+    4,
+    'spoilage',
+    (
+      select
+        doc2
+      from
+        t_f10m_a
+    ),
+    'date out of the window and back'
+  ) as doc2;
+
+create temp table t_f10m_2 as
+select
+  pg_temp.waste_doc (
+    '8c000000-0000-4000-8000-00000000010b',
+    '2026-11-09T08:00:00Z',
+    1,
+    'other',
+    (
+      select
+        doc2
+      from
+        t_f10m_b
+    ),
     'in-window reduction + reclass'
   ) as doc2;
 
 select
-  pg_temp.pin_time ('2026-10-04 12:00:00+00');
+  pg_temp.pin_time ('2026-11-10 12:00:00+00');
 
 select
   pg_temp.waste_doc (
@@ -3519,13 +3555,13 @@ select
 
 -- Day 5 (STILL IN-WINDOW, POST-SEAL!): normal worker app.run_accounting_work posts backdated Day 1.5 sale 5@10!
 select
-  pg_temp.pin_time ('2026-10-05 12:00:00+00');
+  pg_temp.pin_time ('2026-11-11 12:00:00+00');
 
 select
   pg_temp.post_pos_order (
     'ord-8c-f10m-sale',
     'shift-8c-f10m',
-    '2026-10-01 15:00:00+00',
+    '2026-11-07 15:00:00+00',
     'pos-8c-f10m',
     5,
     'complete'
@@ -4748,8 +4784,10 @@ select
     100
   );
 
+-- Since round 8t this edit comes after the window has passed: inside it, a change of class together
+-- with a quantity replaces the lines and makes no return.
 select
-  pg_temp.pin_time ('2026-10-03 10:00:00+00');
+  pg_temp.pin_time ('2026-11-15 10:00:00+00');
 
 select
   app.record_waste (
@@ -4986,8 +5024,10 @@ select
   );
 
 -- Cancel order (prepared_waste) AND drop B from 5 -> 4 in one edit!
+-- Since round 8t this edit comes after the window has passed: inside it, a change of class together
+-- with a quantity replaces the lines and makes no return.
 select
-  pg_temp.pin_time ('2026-10-03 10:00:00+00');
+  pg_temp.pin_time ('2026-11-15 10:00:00+00');
 
 do $p12e_edit$
 declare
@@ -5139,8 +5179,10 @@ select
   );
 
 -- 10:00 (IN-WINDOW): doc1 drops 5 -> 4 AND changes reason spoilage -> other!
+-- Since round 8t this edit comes after the window has passed: inside it, a change of class together
+-- with a quantity replaces the lines and makes no return.
 select
-  pg_temp.pin_time ('2026-10-01 10:00:00+00');
+  pg_temp.pin_time ('2026-11-15 10:00:00+00');
 
 select
   pg_temp.waste_doc (
@@ -5159,12 +5201,12 @@ select
 
 -- 11:00: purchase 4/80 MUST settle D1's retained 4 (ahead of D2!) in class 'other'!
 select
-  pg_temp.pin_time ('2026-10-01 11:00:00+00');
+  pg_temp.pin_time ('2026-11-15 11:00:00+00');
 
 select
   pg_temp.buy (
     '8c000000-0000-4000-8000-000000012e10',
-    '2026-10-01 11:00:00+00',
+    '2026-11-15 11:00:00+00',
     4,
     80
   );
@@ -11036,12 +11078,18 @@ select
   );
 
 select
+  pg_temp.pin_time ('2026-10-01 07:30:00+00');
+
+select
   pg_temp.open_item (
     '8c000000-0000-4000-8000-000000f5b001',
-    '2026-11-20 07:00:00+00',
+    '2026-10-01 07:00:00+00',
     10,
     10
   );
+
+select
+  pg_temp.pin_time ('2026-11-20 12:00:00+00');
 
 create temp table t_fix5_b1 as
 select
@@ -11061,11 +11109,24 @@ update t_fix5_b1
 set
   doc2 = pg_temp.waste_doc (
     '8c000000-0000-4000-8000-000000f5b001',
-    '2026-11-20T08:00:00Z',
+    '2026-10-01T08:00:00Z',
     4,
     'other',
     doc1,
     'qty 5->4 plus reason spoilage->other'
+  );
+
+-- The date goes back: the document stands in the window again and its return or
+-- addition of the closed correction is what the next step has to unwind.
+update t_fix5_b1
+set
+  doc2 = pg_temp.waste_doc (
+    '8c000000-0000-4000-8000-000000f5b001',
+    '2026-11-20T08:00:00Z',
+    4,
+    'other',
+    doc2,
+    'the date goes back'
   );
 
 update t_fix5_b1
@@ -11247,12 +11308,18 @@ select
   );
 
 select
+  pg_temp.pin_time ('2026-10-01 07:30:00+00');
+
+select
   pg_temp.open_item (
     '8c000000-0000-4000-8000-000000f5b002',
-    '2026-11-20 07:00:00+00',
+    '2026-10-01 07:00:00+00',
     10,
     10
   );
+
+select
+  pg_temp.pin_time ('2026-11-20 12:00:00+00');
 
 create temp table t_fix5_b2 as
 select
@@ -11272,11 +11339,24 @@ update t_fix5_b2
 set
   doc2 = pg_temp.waste_doc (
     '8c000000-0000-4000-8000-000000f5b002',
-    '2026-11-20T08:00:00Z',
+    '2026-10-01T08:00:00Z',
     6,
     'other',
     doc1,
     'qty 5->6 plus reason spoilage->other'
+  );
+
+-- The date goes back: the document stands in the window again and its return or
+-- addition of the closed correction is what the next step has to unwind.
+update t_fix5_b2
+set
+  doc2 = pg_temp.waste_doc (
+    '8c000000-0000-4000-8000-000000f5b002',
+    '2026-11-20T08:00:00Z',
+    6,
+    'other',
+    doc2,
+    'the date goes back'
   );
 
 update t_fix5_b2
@@ -11441,12 +11521,18 @@ select
   );
 
 select
+  pg_temp.pin_time ('2026-10-01 07:30:00+00');
+
+select
   pg_temp.open_item (
     '8c000000-0000-4000-8000-000000f5b003',
-    '2026-11-20 07:00:00+00',
+    '2026-10-01 07:00:00+00',
     10,
     10
   );
+
+select
+  pg_temp.pin_time ('2026-11-20 12:00:00+00');
 
 select
   pg_temp.map_pos_item (
@@ -11468,7 +11554,7 @@ select
   pg_temp.post_pos_order (
     'ord-8c-fix5-b3',
     'shift-8c-fix5-b',
-    '2026-11-20 08:00:00+00',
+    '2026-10-01 08:00:00+00',
     'pos-8c-fix5-b3',
     4,
     'canceled'
@@ -11476,6 +11562,17 @@ select
 
 select
   pg_temp.decide_order ('ord-8c-fix5-b3', 'made');
+
+-- The date goes back (see the waste scenes above).
+select
+  pg_temp.post_pos_order (
+    'ord-8c-fix5-b3',
+    'shift-8c-fix5-b',
+    '2026-11-20 08:00:00+00',
+    'pos-8c-fix5-b3',
+    4,
+    'canceled'
+  );
 
 select
   pg_temp.post_pos_order (
@@ -11637,12 +11734,18 @@ select
   );
 
 select
+  pg_temp.pin_time ('2026-10-01 07:30:00+00');
+
+select
   pg_temp.open_item (
     '8c000000-0000-4000-8000-000000f5b004',
-    '2026-11-20 07:00:00+00',
+    '2026-10-01 07:00:00+00',
     10,
     10
   );
+
+select
+  pg_temp.pin_time ('2026-11-20 12:00:00+00');
 
 select
   pg_temp.map_pos_item (
@@ -11664,7 +11767,7 @@ select
   pg_temp.post_pos_order (
     'ord-8c-fix5-b4',
     'shift-8c-fix5-b',
-    '2026-11-20 08:00:00+00',
+    '2026-10-01 08:00:00+00',
     'pos-8c-fix5-b4',
     6,
     'canceled'
@@ -11672,6 +11775,17 @@ select
 
 select
   pg_temp.decide_order ('ord-8c-fix5-b4', 'made');
+
+-- The date goes back (see the waste scenes above).
+select
+  pg_temp.post_pos_order (
+    'ord-8c-fix5-b4',
+    'shift-8c-fix5-b',
+    '2026-11-20 08:00:00+00',
+    'pos-8c-fix5-b4',
+    6,
+    'canceled'
+  );
 
 select
   pg_temp.decide_order ('ord-8c-fix5-b4', 'not_made');
@@ -14836,7 +14950,7 @@ update t_fix7_1b
 set
   doc2 = pg_temp.waste_doc (
     '8c000000-0000-4000-8000-000000f71003',
-    '2026-12-26T08:00:00Z',
+    '2026-11-01T08:00:00Z',
     498,
     'other',
     doc1,
@@ -14887,6 +15001,19 @@ set
         and coalesce(c.posted_receipt_amount, 0) = 0
         and coalesce(c.posted_cap_amount, 0) = 1.00
     )
+  );
+
+-- The date goes back: the document stands in the window again and its return or
+-- addition of the closed correction is what the next step has to unwind.
+update t_fix7_1b
+set
+  doc2 = pg_temp.waste_doc (
+    '8c000000-0000-4000-8000-000000f71003',
+    '2026-12-26T08:00:00Z',
+    498,
+    'other',
+    doc2,
+    'the date goes back'
   );
 
 update t_fix7_1b

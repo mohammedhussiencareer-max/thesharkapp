@@ -679,7 +679,10 @@ select
     )
   );
 
--- Correct waste: reduce 6 -> 2 AND change reason spoilage -> other (creates both dependent return AND dependent reclassification heads + non-span accrual version!)
+-- The audit needs a return head, a reclassification head and a non-span accrual version. One correction
+-- that changes reason and quantity replaces the lines and makes none of them, so: first the reason
+-- alone (the paired reclassification), then the quantity 6 -> 2, so that the item ends as before.
+-- (The fixture's return head comes from the scenes above.)
 select
   app.record_waste (
     'f3000000-0000-4000-8000-000000000107',
@@ -699,6 +702,39 @@ select
       'other',
       'explanation',
       'f3 return and reclass',
+      'lines',
+      jsonb_build_array(
+        jsonb_build_object(
+          'item_id',
+          'f3000000-0000-4000-8000-000000000005',
+          'quantity',
+          '6',
+          'unit',
+          'kg'
+        )
+      )
+    )
+  );
+
+select
+  app.record_waste (
+    'f3000000-0000-4000-8000-000000000110',
+    jsonb_build_object(
+      'predecessor_id',
+      (
+        select
+          id::text
+        from
+          app.waste_documents
+        where
+          request_id = 'f3000000-0000-4000-8000-000000000107'
+      ),
+      'occurred_at',
+      '2026-11-11T14:00:00Z',
+      'reason_code',
+      'other',
+      'explanation',
+      'f3 return',
       'lines',
       jsonb_build_array(
         jsonb_build_object(

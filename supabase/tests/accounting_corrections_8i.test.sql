@@ -739,13 +739,19 @@ begin
   perform pg_temp.sync_pos (v_shift, jsonb_build_array(pg_temp.order_doc ('ord-8i-f2', 5001, 'shift-8i-f2', 'pos-8i-f2', 'complete', '2026-11-11T08:30:00Z', 5, 1, '2026-11-11T11:00:00Z')), null);
   perform pg_temp.drain_accounting ();
 
-  perform pg_temp.sync_pos (v_shift, jsonb_build_array(pg_temp.order_doc ('ord-8i-f2', 5001, 'shift-8i-f2', 'pos-8i-f2', 'canceled', '2026-11-11T08:30:00Z', 4, 2, '2026-11-11T12:00:00Z')), null);
+  -- The cancellation is stored first with the quantity unchanged: that is the paired
+  -- reclassification. A change of class together with a quantity replaces the lines
+  -- and would make no head at all.
+  perform pg_temp.sync_pos (v_shift, jsonb_build_array(pg_temp.order_doc ('ord-8i-f2', 5001, 'shift-8i-f2', 'pos-8i-f2', 'canceled', '2026-11-11T08:30:00Z', 5, 2, '2026-11-11T11:30:00Z')), null);
   perform pg_temp.drain_accounting ();
 
-  perform pg_temp.sync_pos (v_shift, jsonb_build_array(pg_temp.order_doc ('ord-8i-f2', 5001, 'shift-8i-f2', 'pos-8i-f2', 'canceled', '2026-11-11T08:30:00Z', 3, 3, '2026-11-11T13:00:00Z')), null);
+  perform pg_temp.sync_pos (v_shift, jsonb_build_array(pg_temp.order_doc ('ord-8i-f2', 5001, 'shift-8i-f2', 'pos-8i-f2', 'canceled', '2026-11-11T08:30:00Z', 4, 3, '2026-11-11T12:00:00Z')), null);
   perform pg_temp.drain_accounting ();
 
-  perform pg_temp.sync_pos (v_shift, jsonb_build_array(pg_temp.order_doc ('ord-8i-f2', 5001, 'shift-8i-f2', 'pos-8i-f2', 'canceled', '2026-11-11T09:30:00Z', 2, 4, '2026-11-11T14:00:00Z')), null);
+  perform pg_temp.sync_pos (v_shift, jsonb_build_array(pg_temp.order_doc ('ord-8i-f2', 5001, 'shift-8i-f2', 'pos-8i-f2', 'canceled', '2026-11-11T08:30:00Z', 3, 4, '2026-11-11T13:00:00Z')), null);
+  perform pg_temp.drain_accounting ();
+
+  perform pg_temp.sync_pos (v_shift, jsonb_build_array(pg_temp.order_doc ('ord-8i-f2', 5001, 'shift-8i-f2', 'pos-8i-f2', 'canceled', '2026-11-11T09:30:00Z', 2, 5, '2026-11-11T14:00:00Z')), null);
   perform pg_temp.drain_accounting ();
 end;
 $$;

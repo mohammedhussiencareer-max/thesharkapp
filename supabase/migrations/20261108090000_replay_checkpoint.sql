@@ -8457,7 +8457,8 @@ begin
       v_eff.source_id,
       v_inflow.item_id,
       v_inflow.occurred_at,
-      v_inflow.event_position,
+      -- A count stands after every ordinary event of its instant.
+      case when v_inflow.movement_type = 'count_adjustment'::app.movement_type then null else v_inflow.event_position end,
       v_def_meta.init_bucket,
       v_def_meta.init_reason,
       v_def_meta.init_report,
@@ -17220,6 +17221,11 @@ begin
               from ledger_scratch.recompute_row q
               where q.movement_id = p_movement_id;
 
+              -- A count stands after every ordinary event of its instant.
+              if p_type = 'count_adjustment'::app.movement_type then
+                v_inflow_event_pos := 9223372036854775807;
+              end if;
+
               select c.bucket, c.waste_reason, c.report_class
               into v_pend_cls
               from app.resolve_source_class (
@@ -17259,7 +17265,8 @@ begin
       from ledger_scratch.recompute_anchor a
       join app.accounting_piece_keys k on k.count_id = a.count_id and k.count_line_no = a.line_no
       where a.anchor_ord = -p_movement_id;
-      v_inflow_event_pos := 0;
+      -- A count stands after every ordinary event of its instant.
+      v_inflow_event_pos := 9223372036854775807;
     end if;
 
     if v_inflow_pk_id is not null then
@@ -18058,6 +18065,7 @@ declare
   v_run app.accounting_runs;
   v_change timestamptz;
   v_last_physical timestamptz;
+  v_settled_at timestamptz;
   v_effect_at timestamptz;
   v_shift text;
   v_piece integer := coalesce(p_piece_base, 0);
@@ -18127,7 +18135,30 @@ begin
     and sm.movement_type in ('sale'::app.movement_type, 'waste'::app.movement_type)
     and app.source_movement_is_living (p_source_kind, p_source_id, sm.item_id, sm.id);
 
-  v_effect_at := greatest(v_change, v_last_physical);
+  -- A receipt dated ahead of the decision can already have settled open units of
+  -- this entry. The saved state, from which the effect takes its basis, holds that
+  -- settlement, so the replay has to meet the receipt before the effect. A count
+  -- stands after every ordinary event of its instant.
+  with mine as (
+    select l.movement_id
+    from app.order_cost_movement_links l
+    where p_source_kind = 'order' and l.order_id = p_source_id
+    union
+    select pk.movement_id
+    from app.accounting_piece_keys pk
+    where pk.item_id = p_item_id
+      and pk.source_kind = p_source_kind
+      and pk.source_id = p_source_id
+  )
+  select max(i.occurred_at + case when i.ord_class = 1 then interval '1 microsecond' else interval '0' end)
+  into v_settled_at
+  from mine
+  join app.accounting_piece_keys d on d.movement_id = mine.movement_id and d.item_id = p_item_id
+  join app.deficit_settlements pair on pair.deficit_piece_id = d.id and pair.settled_qty > 0
+  join app.accounting_piece_keys i on i.id = pair.inflow_piece_id
+  where app.source_entry_end (p_source_kind, p_source_id, p_item_id, d.movement_id) is null;
+
+  v_effect_at := greatest(v_change, v_last_physical, v_settled_at);
 
   select coalesce(sum(c.quantity), 0)
   into v_rec_qty
@@ -18917,7 +18948,7 @@ begin
     v_add_val := pg_catalog.round(v_add_qty * v_unit, 2);
     v_piece := v_piece + 1;
     v_add_event := case
-      when v_reclass_event is not null or v_last_physical >= v_change then
+      when v_reclass_event is not null or v_last_physical >= v_change or v_settled_at >= v_change then
         pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'))
       else 0
     end;
@@ -22423,7 +22454,14 @@ begin
                 select
                   1
                 from
-                  app.source_unwind_effects ('order', p_order_id, null, v_live_phys_ids) e
+                  -- Only the items with a living movement: a frozen return of an
+                  -- item that the living entry does not hold says nothing here.
+                  app.source_unwind_effects (
+                    'order',
+                    p_order_id,
+                    array(select distinct sm.item_id from app.stock_movements sm where sm.id = any (v_live_phys_ids)),
+                    v_live_phys_ids
+                  ) e
                 where
                   e.effect_kind <> 'addition'
                   and e.effective_at < app.restatement_window_start ()
@@ -22554,7 +22592,9 @@ begin
           -- In-window same-time edit: route per item so unchanged-quantity
           -- reclassifications preserve deficit identity & FIFO position via
           -- paired reclassification, unchanged same-class items stay untouched,
-          -- and only real quantity changes replace their own movements.
+          -- and only real quantity changes replace their own movements, also when
+          -- the class changes with them: then the last word stands at the time of
+          -- the document, not an addition at the time of the decision.
           v_class_changed := (
             v_prev_app.disposition in ('sale', 'prepared_waste')
             and v_prev_app.disposition is distinct from v_disposition
@@ -22576,7 +22616,10 @@ begin
             )
             select
               coalesce(old_r.item_id, new_r.item_id) as item_id,
-              coalesce(old_r.qty, 0::numeric) as old_qty,
+              -- An item with no living movement and no recognized quantity has
+              -- nothing left: a quantity of it is a new entry, as if the finished
+              -- one had never existed.
+              case when standing.has then coalesce(old_r.qty, 0::numeric) else 0::numeric end as old_qty,
               coalesce(new_r.qty, 0::numeric) as new_qty,
               new_r.raw_elem,
               (
@@ -22585,7 +22628,7 @@ begin
                 where sm.id = any (coalesce(v_live_phys_ids, '{}'::bigint[]))
                   and sm.item_id = coalesce(old_r.item_id, new_r.item_id)
               ) as live_ids,
-              exists (
+              standing.has and exists (
                 select 1
                 from app.dependent_operation_heads h
                 where h.source_kind = 'order'
@@ -22599,11 +22642,30 @@ begin
               ) as has_return
             from old_r
             full outer join new_r on new_r.item_id = old_r.item_id
+            cross join lateral (
+              select
+                exists (
+                  select 1
+                  from app.stock_movements sm
+                  where sm.id = any (coalesce(v_live_phys_ids, '{}'::bigint[]))
+                    and sm.item_id = coalesce(old_r.item_id, new_r.item_id)
+                )
+                or coalesce(
+                  (
+                    select sum(c.quantity) <> 0
+                    from app.recognized_contribution c
+                    where c.source_kind = 'order'
+                      and c.source_id = p_order_id
+                      and c.item_id = coalesce(old_r.item_id, new_r.item_id)
+                  ),
+                  false
+                ) as has
+            ) standing
             order by coalesce(old_r.item_id, new_r.item_id)
           loop
             if not v_class_changed and v_item_row.old_qty > 0 and v_item_row.new_qty = v_item_row.old_qty then
               continue;
-            elsif (v_class_changed and v_item_row.old_qty > 0 and v_item_row.new_qty > 0)
+            elsif (v_class_changed and v_item_row.old_qty > 0 and v_item_row.new_qty = v_item_row.old_qty)
             or v_item_row.has_return
             or (v_item_row.old_qty > 0 and coalesce(pg_catalog.array_length(v_item_row.live_ids, 1), 0) = 0) then
               v_dep_reqs := v_dep_reqs || pg_catalog.jsonb_build_array(
@@ -32001,7 +32063,9 @@ begin
       into v_bucket, v_reason, v_class
       from app.resolve_source_class (
         v_def_src_kind, v_def_src_id, p_deficit.item_id,
-        p_inflow.occurred_at, p_inflow.event_position,
+        p_inflow.occurred_at,
+        -- A count (ord_class 1) stands after every ordinary event of its instant.
+        case when p_inflow.ord_class = 1 then null else p_inflow.event_position end,
         p_deficit.initial_bucket, p_deficit.initial_waste_reason, p_deficit.initial_report_class,
         p_deficit.movement_id
       ) c;
@@ -35935,7 +35999,9 @@ begin
         )
         select
           coalesce(old_l.item_id, new_l.item_id) as item_id,
-          coalesce(old_l.qty, 0::numeric) as old_qty,
+          -- As in the order planner: without a living movement and without a
+          -- recognized quantity a new quantity is a new entry.
+          case when standing.has then coalesce(old_l.qty, 0::numeric) else 0::numeric end as old_qty,
           coalesce(new_l.qty, 0::numeric) as new_qty,
           new_l.raw_elem,
           (
@@ -35944,7 +36010,7 @@ begin
             where sm.id = any (coalesce(v_old_ids, '{}'::bigint[]))
               and sm.item_id = coalesce(old_l.item_id, new_l.item_id)
           ) as live_ids,
-          exists (
+          standing.has and exists (
             select 1
             from app.dependent_operation_heads h
             where h.source_kind = 'waste'
@@ -35958,11 +36024,30 @@ begin
           ) as has_return
         from old_l
         full outer join new_l on new_l.item_id = old_l.item_id
+        cross join lateral (
+          select
+            exists (
+              select 1
+              from app.stock_movements sm
+              where sm.id = any (coalesce(v_old_ids, '{}'::bigint[]))
+                and sm.item_id = coalesce(old_l.item_id, new_l.item_id)
+            )
+            or coalesce(
+              (
+                select sum(c.quantity) <> 0
+                from app.recognized_contribution c
+                where c.source_kind = 'waste'
+                  and c.source_id = v_root::text
+                  and c.item_id = coalesce(old_l.item_id, new_l.item_id)
+              ),
+              false
+            ) as has
+        ) standing
         order by coalesce(old_l.item_id, new_l.item_id)
       loop
         if not v_class_changed and v_item_row.old_qty > 0 and v_item_row.new_qty = v_item_row.old_qty then
           continue;
-        elsif (v_class_changed and v_item_row.old_qty > 0 and v_item_row.new_qty > 0)
+        elsif (v_class_changed and v_item_row.old_qty > 0 and v_item_row.new_qty = v_item_row.old_qty)
         or v_item_row.has_return
         or (v_item_row.old_qty > 0 and coalesce(pg_catalog.array_length(v_item_row.live_ids, 1), 0) = 0) then
           v_dep_res := v_dep_res || pg_catalog.jsonb_build_array(

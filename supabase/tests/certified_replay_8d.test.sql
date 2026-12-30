@@ -450,6 +450,30 @@ begin
 end;
 $$;
 
+-- Since round 8t a change of class together with a quantity inside the window replaces
+-- the lines and makes no return. B4b, B8 and the silent B9 are about what a standing
+-- return does under later walks, so their first such reduction is saved alone at a
+-- clock at which the order has left the window (a closed correction: the return) and
+-- the clock then goes back; the change of class follows with the quantity unchanged.
+-- A clock does not go back in production: there a return beside living lines comes
+-- from a date that left the window and came back (dependent_valuation_8c, FIX5-B).
+create function pg_temp.return_after_window (
+  p_order_id text,
+  p_shift_id text,
+  p_at timestamptz,
+  p_pos_item text,
+  p_qty numeric,
+  p_clock timestamptz default '2026-11-20 12:00:00+00'
+) returns void language plpgsql as $$
+declare
+  v_now timestamptz := current_setting ('app.test_clock')::timestamptz;
+begin
+  perform pg_temp.pin_time (p_clock);
+  perform pg_temp.post_pos_order (p_order_id, p_shift_id, p_at, p_pos_item, p_qty);
+  perform pg_temp.pin_time (v_now);
+end;
+$$;
+
 create function pg_temp.certify_now (p_items uuid[]) returns void language sql as $$
   select app.replay_execute (p_items, '[]'::jsonb, gen_random_uuid (), true);
 $$;
@@ -4108,7 +4132,9 @@ begin
 
   -- Day 2 (still in-window): O1 reclassifies cogs -> prepared_waste AND partially returns 4 kg (11 -> 7; D1 10 -> 6).
   perform pg_temp.pin_time ('2026-10-02 12:00:00+00');
+  perform pg_temp.return_after_window ('ord-8d-b4b-o1-f', 'shift-8d-d2', '2026-10-01 09:00:00+00', 'pos-8d-b4b-f', 7);
   perform pg_temp.post_pos_order ('ord-8d-b4b-o1-f', 'shift-8d-d2', '2026-10-01 09:00:00+00', 'pos-8d-b4b-f', 7, 'canceled');
+  perform pg_temp.return_after_window ('ord-8d-b4b-o1-r', 'shift-8d-d2', '2026-10-01 09:00:00+00', 'pos-8d-b4b-r', 7);
   perform pg_temp.post_pos_order ('ord-8d-b4b-o1-r', 'shift-8d-d2', '2026-10-01 09:00:00+00', 'pos-8d-b4b-r', 7, 'canceled');
   perform pg_temp.decide_order ('ord-8d-b4b-o1-f', 'made');
   perform pg_temp.decide_order ('ord-8d-b4b-o1-r', 'made');
@@ -4117,7 +4143,9 @@ begin
 
   -- Day 10 (still in-window): O_other reclassifies + partially returns 6 kg (7 -> 1) -> R_other (+6/+120) covers D1 (6/60) -> +60 cover on O1!
   perform pg_temp.pin_time ('2026-10-10 12:00:00+00');
+  perform pg_temp.return_after_window ('ord-8d-b4b-oth-f', 'shift-8d-d2', '2026-10-01 08:30:00+00', 'pos-8d-b4b-f', 1);
   perform pg_temp.post_pos_order ('ord-8d-b4b-oth-f', 'shift-8d-d2', '2026-10-01 08:30:00+00', 'pos-8d-b4b-f', 1, 'canceled');
+  perform pg_temp.return_after_window ('ord-8d-b4b-oth-r', 'shift-8d-d2', '2026-10-01 08:30:00+00', 'pos-8d-b4b-r', 1);
   perform pg_temp.post_pos_order ('ord-8d-b4b-oth-r', 'shift-8d-d2', '2026-10-01 08:30:00+00', 'pos-8d-b4b-r', 1, 'canceled');
   perform pg_temp.decide_order ('ord-8d-b4b-oth-f', 'made');
   perform pg_temp.decide_order ('ord-8d-b4b-oth-r', 'made');
@@ -5224,6 +5252,7 @@ begin
     (select on_hand_value from app.item_balances where item_id = p_x));
   -- step 6: O1 amended to 7, cancelled, made
   perform pg_temp.pin_time ('2026-10-02 12:00:00+00');
+  perform pg_temp.return_after_window (v_o1, 'shift-8d-d2', '2026-10-01 09:00:00+00', v_posx, 7);
   perform pg_temp.post_pos_order (v_o1, 'shift-8d-d2', '2026-10-01 09:00:00+00', v_posx, 7, 'canceled');
   perform pg_temp.decide_order (v_o1, 'made');
   perform pg_temp.certify_now (array[p_x, p_y]);
@@ -5232,6 +5261,7 @@ begin
   if p_variant = 'waste' then
     v_w2 := pg_temp.waste_doc (p_x, '2026-10-01T08:30:00Z', 1, 'spoilage', v_w1);
   else
+    perform pg_temp.return_after_window (v_oth, 'shift-8d-d2', '2026-10-01 08:30:00+00', v_posx, 1);
     perform pg_temp.post_pos_order (v_oth, 'shift-8d-d2', '2026-10-01 08:30:00+00', v_posx, 1, 'canceled');
     perform pg_temp.decide_order (v_oth, 'made');
   end if;
@@ -5461,6 +5491,7 @@ begin
     perform pg_temp.post_pos_order (v_o1, 'shift-8d-d2', '2026-10-03 09:00:00+00', v_posx, 10);
 
     perform pg_temp.pin_time ('2026-10-04 12:00:00+00');
+    perform pg_temp.return_after_window (v_oth, 'shift-8d-d2', '2026-10-01 09:00:00+00', v_posx, 5, '2026-11-06 12:00:00+00');
     perform pg_temp.post_pos_order (v_oth, 'shift-8d-d2', '2026-10-01 09:00:00+00', v_posx, 5, 'canceled');
     perform pg_temp.decide_order (v_oth, 'made');
 
