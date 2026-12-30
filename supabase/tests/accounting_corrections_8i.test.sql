@@ -1271,7 +1271,7 @@ select
   is (
     pg_temp.bal ('e9000000-0000-4000-8000-000000000001'),
     '[0,0,20,false]'::jsonb,
-    '[8i-1a] V1 cap lifts 0/-200 with no open deficit to 0/0.00 (avg 20)'
+    '[8i-1a] the 5 returned units are the 5 open ones: 0/0.00 (avg 20)'
   );
 
 select
@@ -1290,8 +1290,8 @@ select
         h.item_id = 'e9000000-0000-4000-8000-000000000001'
         and h.operation_kind = 'return'
     ),
-    '[300,0,200,200]'::jsonb,
-    '[8i-1a] return head records receipt=300, F=0, H=200, K=200'
+    '[500,0,0,0]'::jsonb,
+    '[8i-1a] return head records receipt=500 (5 open units at 100) and no held effect or cap'
   );
 
 select
@@ -1367,8 +1367,8 @@ select
 select
   is (
     pg_temp.bal ('e9000000-0000-4000-8000-000000000011'),
-    '[5,300,60,false]'::jsonb,
-    '[8i-1a] voiding remaining 5 leaves 5/300.00 with avg 60 (V2: 300/5 = 60)'
+    '[5,100,20,false]'::jsonb,
+    '[8i-1a] voiding remaining 5 leaves the 5 units that were bought for 100.00 (avg 20)'
   );
 
 select

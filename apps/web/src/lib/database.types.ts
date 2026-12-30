@@ -2924,7 +2924,7 @@ isOneToOne: true
 { Args: { "p_amount"?: number,"p_category_id": string,"p_driver_label"?: string,"p_expense_date"?: string,"p_hourly_rate"?: number,"p_hours"?: number,"p_is_estimate"?: boolean,"p_note"?: string,"p_paid_on"?: string,"p_period_month"?: string,"p_request_id"?: string }; Returns: string
                            },
 "add_recompute_source_diff":
-{ Args: { "p_bucket": string,"p_delta_amount": number,"p_item_id": string,"p_report_class": string,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
+{ Args: { "p_bucket": string,"p_delta_amount": number,"p_item_id": string,"p_movement_id": number,"p_report_class": string,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
                            },
 "add_unit_conversion":
 { Args: { "p_expected_base_unit": string,"p_factor": number,"p_item_id": string,"p_unit": string }; Returns: undefined
@@ -3047,7 +3047,7 @@ isOneToOne: true
 { Args: { "p_payload": Json,"p_request_id": string }; Returns: Json
                            },
 "compute_dependent_return_vector":
-{ Args: { "p_basis_qty": number,"p_classes": Json,"p_return_qty": number }; Returns: {
+{ Args: { "p_basis_qty": number,"p_classes": Json,"p_own"?: Json,"p_own_open_qty"?: number,"p_own_returned_qty"?: number,"p_return_qty": number }; Returns: {
               "basis_amount": number,"bucket": string,"report_class": string,"required_amount": number,"waste_reason": string
             }[]
                            },
@@ -3360,6 +3360,11 @@ isOneToOne: true
 "order_settlement_shifts":
 { Args: { "p_order_id": string }; Returns: {
               "shift_id": string
+            }[]
+                           },
+"own_open_units":
+{ Args: { "p_at": string,"p_item_id": string,"p_movement_id": number,"p_pos": number,"p_replayed": boolean,"p_return_qty": number,"p_source_id": string,"p_source_kind": string }; Returns: {
+              "open_qty": number,"own": Json,"returned_qty": number
             }[]
                            },
 "owner_reversal_settlement_splits":
@@ -4060,8 +4065,19 @@ isOneToOne: true
 "sort_family_ids":
 { Args: { "p_item_id": string }; Returns: (string)[]
                            },
+"source_entry_end":
+{ Args: { "p_item_id": string,"p_movement_id": number,"p_source_id": string,"p_source_kind": string }; Returns: number
+                           },
+"source_movement_is_living":
+{ Args: { "p_item_id": string,"p_movement_id": number,"p_source_id": string,"p_source_kind": string }; Returns: boolean
+                           },
 "source_recognized_vector":
 { Args: { "p_source_id": string,"p_source_kind": string }; Returns: Json
+                           },
+"source_unwind_effects":
+{ Args: { "p_item_ids": (string)[],"p_retired_ids": (number)[],"p_source_id": string,"p_source_kind": string }; Returns: {
+              "effect_id": number,"effect_kind": string,"effective_at": string
+            }[]
                            },
 "split_money":
 { Args: { "p_total": number,"p_weights": (number)[] }; Returns: (number)[]

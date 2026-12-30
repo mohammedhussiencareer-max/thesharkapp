@@ -414,8 +414,8 @@ select
         sm.item_id = pg_temp.id ('B')
         and sm.movement_type = 'cost_adjustment'
     ) || ' ' || pg_temp.told (),
-    'waste/prepared_waste cogs=70.00 waste=100.00 audit=0',
-    '[old cover] the cover of the old entry keeps its class'
+    'waste/prepared_waste, cogs/ cogs=70.00 waste=100.00 audit=0',
+    '[old cover] the cover of the old entry keeps its class; its return covers the new entry in the class of that one'
   );
 
 do $$
@@ -459,7 +459,7 @@ begin
       pg_temp.told (),
       (select count(*) from app.accounting_work_queue q where q.eligible),
       (
-        select coalesce(-sum(sm.total_cost), 0)
+        select coalesce(-sum(sm.total_cost), 0)::numeric(14, 2)
         from app.stock_movements sm
         where sm.closed_bucket is not null
           and sm.occurred_at < '2026-11-09 22:00:00+00'

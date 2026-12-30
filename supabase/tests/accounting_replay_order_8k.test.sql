@@ -754,10 +754,9 @@ select
   );
 
 -- LATER 4(a) Day 43: void W4 (6 -> 0):
---   Recognized waste = -111.00 => receipt = 0 (qty +6), F = -111.00.
---   Shelf value before F = 500.00 >= 111.00 => UNCAPPED: H = -111.00, K = 0.00!
---   Ending stock = 16 / 389.00 (avg = round(389 / 16, 6) = 24.312500).
---   Conservation: purchases 605.00 = stock 389.00 + waste 0.00 + COGS 216.00.
+--   Recognized waste = 105.00, what was paid for the 6 units => receipt 6/105.00 (8r).
+--   Ending stock = 16 / 605.00 (avg = 37.812500).
+--   Conservation: purchases 605.00 = stock 605.00, waste and COGS 0.00.
 select
   set_config('app.test_clock', '2026-11-13 12:00:00+00', true);
 
@@ -782,8 +781,8 @@ select
 select
   is (
     pg_temp.bal ('8f000000-0000-4000-8000-000000000004'),
-    '[16, 389, 24.3125, false]'::jsonb,
-    '[8k-L4a] uncapped negative return credit (F=-111) lands at stock 16/389.00 (avg 24.3125)'
+    '[16, 605, 37.8125, false]'::jsonb,
+    '[8k-L4a] the void gives the stock back everything that was paid (16/605.00)'
   );
 
 select
@@ -802,8 +801,8 @@ select
         h.item_id = '8f000000-0000-4000-8000-000000000004'
         and h.quantity_intent = 6
     ),
-    '[0, -111, -111, 0]'::jsonb,
-    '[8k-L4a] uncapped negative return head has receipt=0, F=-111, H=-111, K=0'
+    '[105, 0, 0, 0]'::jsonb,
+    '[8k-L4a] return head has receipt=105 and no signed credit, held effect or cap'
   );
 
 select

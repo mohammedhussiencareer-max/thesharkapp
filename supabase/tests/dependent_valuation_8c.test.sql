@@ -5882,7 +5882,7 @@ select
   );
 
 -- ============================================================================
--- [F11a] Row 11a — Negative return credit (mutable, uncapped)
+-- [F11a] Row 11a — A partial return takes its open units at their own value (8r)
 -- ============================================================================
 select
   pg_temp.pin_time ('2026-10-01 12:00:00+00');
@@ -5928,7 +5928,7 @@ set
     doc1
   );
 
--- Day 41: partial return 10 -> 6 (4/256, Q6 cancels D1 4/40, waste 6/384).
+-- Day 41: partial return 10 -> 6 (4/40: exactly the open D1 4/40, waste 6/600).
 select
   pg_temp.pin_time ('2026-11-11 12:00:00+00');
 
@@ -5945,7 +5945,7 @@ set
     doc2
   );
 
--- Day 43: full void 6 -> 0 (booked 6/384).
+-- Day 43: full void 6 -> 0 (booked 6/600).
 select
   pg_temp.pin_time ('2026-11-13 12:00:00+00');
 
@@ -5964,11 +5964,10 @@ select
   );
 
 -- Backdate Day 42 purchase 5@1 (5/5) between partial and full returns.
--- Under V0: Day 41 partial return 4/256 cancels D1 4/40 (Q6 P-V = 40-256 = -216 -> H=K=-216,
--- COGS +216), leaving stock -5/-500 (D2 5/500). Day 42 buy 5@1 settles D2 (A=+495 -> waste 6/-111)
--- and leaves stock 0/0.00 (no +216 residual). Day 43 full void has receipt 0, F=-111 which caps
--- at W=0 -> H=0, K=+111 (COGS -111), closing stock at 6/0.00. Conservation: purchases 105 =
--- stock 0 + waste 0 + COGS (216 - 111 = 105).
+-- Day 41 returns 4 units that nobody has paid, for the 40 they stand at: stock -5/-500 (D2 5/500),
+-- no difference is left. Day 42 buy 5@1 settles D2 (A=+495 -> waste 6/105) and leaves stock 0/0.00.
+-- Day 43 returns the 6 paid units for what was paid: 6/105. Conservation: purchases 105 = stock 105,
+-- waste 0 and COGS 0, as if the waste had never been entered.
 select
   pg_temp.buy (
     '8c000000-0000-4000-8000-00000000011a',
@@ -5980,8 +5979,8 @@ select
 select
   is (
     pg_temp.bal ('8c000000-0000-4000-8000-00000000011a'),
-    '[6,0,0,false]'::jsonb,
-    '[F11a] under V0 negative return caps at W=0 and closes stock at 6/0.00 (avg 0)'
+    '[6,105,17.5,false]'::jsonb,
+    '[F11a] the void gives the stock back everything that was paid (6/105.00)'
   );
 
 select
@@ -6006,8 +6005,8 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000011a'
         and h.operation_kind = 'return'
     ),
-    '[[4,256,0,-216,-216],[6,0,-111,0,111]]'::jsonb,
-    '[F11a] partial 4/256 has Q6 H=K=-216; full void has receipt 0, F=-111, H=0, K=+111'
+    '[[4,40,0,0,0],[6,105,0,0,0]]'::jsonb,
+    '[F11a] partial 4/40 and full void 6/105, neither with a signed credit, a held effect or a cap'
   );
 
 select
@@ -6065,12 +6064,12 @@ select
           pg_temp.profit_balanced ('8c000000-0000-4000-8000-00000000011a')
         )
     ),
-    '[-384,-111,0,0,true]'::jsonb,
-    '[F11a] folded receipt -384, signed source -111, zero pair from signed leg, recognized waste 0.00, balanced'
+    '[-495,0,0,0,true]'::jsonb,
+    '[F11a] folded receipt -495 (600 -> 105), no signed source, recognized waste 0.00, balanced'
   );
 
 -- ============================================================================
--- [F11b] Row 11b — Negative return credit (mutable cap binds: W=50, F=-111 -> H=-50, K=+61)
+-- [F11b] Row 11b — The same with a sale between the two returns (8r)
 -- ============================================================================
 select
   pg_temp.pin_time ('2026-10-01 12:00:00+00');
@@ -6116,7 +6115,7 @@ set
     doc1
   );
 
--- Day 41: partial return 9 -> 5 (4/264.44, Q6 cancels D1 4/40, waste 5/330.56).
+-- Day 41: partial return 9 -> 5 (4/40: exactly the open D1 4/40, waste 5/555).
 select
   pg_temp.pin_time ('2026-11-11 12:00:00+00');
 
@@ -6184,7 +6183,8 @@ select
     )
   );
 
--- Backdate Day 42.0 purchase 4 @ 0.61 (2.44) covering D2 4/444 -> A=+441.56, waste 5/-111.00, post-Day-42.3 stock 1/50.00.
+-- Backdate Day 42.0 purchase 4 @ 0.61 (2.44) covering D2 4/444 -> A=+441.56, waste 5/113.44, post-Day-42.3 stock 1/50.00.
+-- The void returns 5/113.44: stock 6/163.44 = purchases 173.44 - 10.00 sold.
 select
   pg_temp.buy (
     '8c000000-0000-4000-8000-00000000011b',
@@ -6196,8 +6196,8 @@ select
 select
   is (
     pg_temp.bal ('8c000000-0000-4000-8000-00000000011b'),
-    '[6,0,0,false]'::jsonb,
-    '[F11b] capped negative return closes stock at 6/0.00 (avg 0)'
+    '[6,163.44,27.24,false]'::jsonb,
+    '[F11b] the void gives the stock back everything that was paid and not sold (6/163.44)'
   );
 
 select
@@ -6216,8 +6216,8 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000011b'
         and h.quantity_intent = 5
     ),
-    '[0,-111,-50,61]'::jsonb,
-    '[F11b] return head has receipt=0, F=-111.00, H=-50.00, K=+61.00 (H = F + K)'
+    '[113.44,0,0,0]'::jsonb,
+    '[F11b] return head has receipt=113.44 and no signed credit, held effect or cap'
   );
 
 select
@@ -6259,12 +6259,12 @@ select
             and h.quantity_intent = 5
         )
     ),
-    '[0,61,true,true,true,true,true,0,true]'::jsonb,
-    '[F11b] cap_offset +61.00 net posts to COGS with 0 qty, no pair FK, 0 source-recognition effect, balanced'
+    '[null,null,null,null,null,null,null,0,true]'::jsonb,
+    '[F11b] nothing is posted to COGS without a source: no cap row, recognized waste 0.00, balanced'
   );
 
 -- ============================================================================
--- [F11c] Row 11c — Zero-value receipt Q6 own-source then FIFO allocation
+-- [F11c] Row 11c — Q6 own-source at its own value, then FIFO allocation (8r)
 -- ============================================================================
 select
   pg_temp.pin_time ('2026-10-01 12:00:00+00');
@@ -6359,7 +6359,7 @@ select
     )
   );
 
--- Backdate Day 42 purchase 4 @ 0.50 (2.00) -> covers 4/400 of D2 (A=+398), leaving D2=1/100 and waste 6/-14.00.
+-- Backdate Day 42 purchase 4 @ 0.50 (2.00) -> covers 4/400 of D2 (A=+398), leaving D2=1/100 and waste 6/202.00.
 select
   pg_temp.buy (
     '8c000000-0000-4000-8000-00000000011c',
@@ -6397,16 +6397,15 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000011c'
         and h.quantity_intent = 6
     ),
-    '[["own_source",1,100,0,0],["fifo",2,200,0,200]]'::jsonb,
-    '[F11c] zero-value 6/0 receipt allocates Q6 own_source (1/100, A=0) first, then FIFO (2/200, A=+200)'
+    '[["own_source",1,100,100,0],["fifo",2,200,40.8,159.2]]'::jsonb,
+    '[F11c] the receipt 6/202 cancels its own 1/100 for 100 (P = V), then FIFO 2/200 for 40.80 (A=+159.20)'
   );
 
--- Under V0: Day 41 partial return 4/256 cancels D1 4/40 (Q6 P-V=-216 -> COGS +216, stock -5/-500).
--- Day 41.5 sale 2@100 -> D_other 2/200 (COGS +200, stock -7/-700). Day 42 buy 4@0.50 (2.00) covers
--- 4/400 of D2 (A=+398 -> waste 6/-14, stock -3/-300). Day 43 void 6/0 covers D2 1/100 via Q6
--- (P-V = +100) and D_other 2/200 via FIFO (A=+200, COGS -200), bringing stock to 3/0.00 before F=-14;
--- F=-14 caps at W=0 -> held_F=0, H = +100 + 0 = +100, K = H - F = +114 (COGS -114), stock 3/0.00.
--- Conservation: purchases 102 = stock 0 + waste 0 + COGS (216 + 200 - 200 - 114 = 102).
+-- Day 41 partial return 4/40 cancels D1 4/40 (stock -5/-500). Day 41.5 sale 2@100 -> D_other 2/200
+-- (COGS +200, stock -7/-700). Day 42 buy 4@0.50 (2.00) covers 4/400 of D2 (A=+398 -> waste 6/202,
+-- stock -3/-300). Day 43 void 6/202: 1 unit cancels D2 1/100 for 100, the other 5 are worth the 102
+-- that was paid (20.40 each), 2 of them cover D_other (COGS 40.80), 3 stay on the shelf (61.20).
+-- Conservation: purchases 102 = stock 61.20 + waste 0 + COGS 40.80.
 select
   is (
     (
@@ -6434,12 +6433,12 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000011c'
         and h.quantity_intent = 6
     ),
-    '[0,-14,100,114,0,true]'::jsonb,
-    '[F11c] under V0 after Q6(+100)+FIFO(+200) on 6/0 receipt, F=-14 caps at W=0 (H=100, K=114), waste 0.00'
+    '[202,0,0,0,0,true]'::jsonb,
+    '[F11c] return head has receipt=202 and no signed credit, held effect or cap, waste 0.00'
   );
 
 -- ============================================================================
--- [F13a] Row 13a — Cap transition boundary (q_after > 0, W=-0.50, F=0 -> K=+0.50)
+-- [F13a] Row 13a — Two partial returns of dear and cheap open units (8r)
 -- ============================================================================
 select
   pg_temp.pin_time ('2026-10-01 12:00:00+00');
@@ -6485,9 +6484,8 @@ set
     doc1
   );
 
--- Day 41: partial return 12 -> 7 (5/102.50, Q6 cancels D1 5/176.00; symmetric Q6
--- reconciliation posts P - V = 176.00 - 102.50 = +73.50 as K = +73.50, COGS -73.50,
--- leaving stock -5/-50.00 = -uncovered(D2 5/50.00), waste 7/143.50).
+-- Day 41: partial return 12 -> 7 (5/176.00: exactly the open D1 5/176.00), leaving stock
+-- -5/-50.00 = -uncovered(D2 5/50.00), waste 7/70.00.
 select
   pg_temp.pin_time ('2026-11-11 12:00:00+00');
 
@@ -6504,10 +6502,9 @@ set
     doc2
   );
 
--- Day 42: partial return 7 -> 1 (6/123.00 @ 20.50/unit). Q6 cancels D2 5/50.00 using
--- 5 returned units (102.50), leaving 1/20.50 on shelf. Symmetric Q6 reconciliation posts
--- P - V = 50.00 - 102.50 = -52.50 as H = K = -52.50 (COGS +52.50 at Day 42's key).
--- Stock: 1/20.50 (avg 20.50). Waste: 1/20.50. Conservation: 20.50 + (-73.50 + 52.50) + 20.50 = 20.00.
+-- Day 42: partial return 7 -> 1 (6/60.00): 5 units cancel D2 5/50.00 for 50.00, the sixth is
+-- one of the 2 paid units (20.00) and goes back to the shelf for 10.00.
+-- Stock: 1/10.00. Waste: 1/10.00. COGS 0. Conservation: 10.00 + 10.00 = 20.00.
 select
   pg_temp.pin_time ('2026-11-12 12:00:00+00');
 
@@ -6528,8 +6525,8 @@ select
 select
   is (
     pg_temp.bal ('8c000000-0000-4000-8000-00000000013a'),
-    '[1,20.5,20.5,false]'::jsonb,
-    '[F13a] symmetric Q6 reconciliation (V0): Day 41 K=+73.50, Day 42 K=-52.50 -> stock 1/20.50 (avg 20.50)'
+    '[1,10,10,false]'::jsonb,
+    '[F13a] after both partial returns the shelf holds one paid unit (1/10.00)'
   );
 
 select
@@ -6559,12 +6556,12 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000013a'
         and h.quantity_intent = 6
     ),
-    '[123,0,-52.5,-52.5,20.5,true]'::jsonb,
-    '[F13a] Day 42 return head records receipt=123, F=0, H=-52.50, K=-52.50 (COGS +52.50); recognized waste 20.50'
+    '[60,0,0,0,10,true]'::jsonb,
+    '[F13a] Day 42 return head records receipt=60 and no signed credit, held effect or cap; recognized waste 10.00'
   );
 
 -- ============================================================================
--- [F13b] Row 13b — Cap transition boundary (nonpositive qty control: q_after=-1 <= 0)
+-- [F13b] Row 13b — The same with a stock that stays below zero (q_after=-1 <= 0) (8r)
 -- ============================================================================
 select
   pg_temp.pin_time ('2026-10-01 12:00:00+00');
@@ -6624,10 +6621,8 @@ set
     doc2
   );
 
--- Day 42: partial return 7 -> 3 (4/82.00 @ 20.50/unit). Q6 cancels 4 of D2 (4/40.00)
--- using 4/82.00; symmetric Q6 reconciliation posts P - V = 40.00 - 82.00 = -42.00 as
--- H = K = -42.00 (COGS +42.00 at Day 42's key). Stock: -1/-10.00 (avg 10, D2 1/10 open).
--- Waste: 3/61.50. Conservation: 61.50 + (-73.50 + 42.00) + (-10.00) = 20.00.
+-- Day 42: partial return 7 -> 3 (4/40.00: 4 units of the open D2). Stock: -1/-10.00
+-- (avg 10, D2 1/10 open). Waste: 3/30.00. COGS 0. Conservation: 30.00 - 10.00 = 20.00.
 select
   pg_temp.pin_time ('2026-11-12 12:00:00+00');
 
@@ -6649,7 +6644,7 @@ select
   is (
     pg_temp.bal ('8c000000-0000-4000-8000-00000000013b'),
     '[-1,-10,10,true]'::jsonb,
-    '[F13b] symmetric Q6 reconciliation (V0): Day 41 K=+73.50, Day 42 K=-42.00 -> stock -1/-10.00 (D2 1/10 open)'
+    '[F13b] after both partial returns the stock is -1/-10.00 (D2 1/10 open)'
   );
 
 select
@@ -6678,8 +6673,8 @@ select
         h.item_id = '8c000000-0000-4000-8000-00000000013b'
         and h.quantity_intent = 4
     ),
-    '[82,0,-42,-42,61.5]'::jsonb,
-    '[F13b] Day 42 return head records receipt=82, F=0, H=-42.00, K=-42.00 (COGS +42.00); recognized waste 61.50'
+    '[40,0,0,0,30]'::jsonb,
+    '[F13b] Day 42 return head records receipt=40 and no signed credit, held effect or cap; recognized waste 30.00'
   );
 
 -- ============================================================================
@@ -8310,8 +8305,8 @@ select
   );
 
 -- Void on 2026-11-16 (inside shift-8c-parity-cap), then backdate Day 42.0 purchase 4@0.61 ->
--- shift-8c-parity-cap has booked +330.56 waste, folded -330.56 waste, signed_source -111 waste (+111 waste diff),
--- and cap_offset +61 cogs (-61 cogs diff), net inv -50, net profit -50!
+-- shift-8c-parity-cap takes back the waste of 113.44 that was paid for the 5 units:
+-- waste diff -113.44, cogs 0, stock and profit +113.44.
 select
   pg_temp.waste_doc (
     '8c000000-0000-4000-8000-00000016b503',
@@ -8337,8 +8332,8 @@ select
 select
   is (
     pg_temp.reader_parity ('shift-8c-parity-cap'),
-    '{"view":[-61,111,0,-50,-50],"status":[-61,111,0,-50,-50],"equal":true}'::jsonb,
-    '[F16b-5c] both shift readers agree on cap_offset (-61 cogs) + signed_source (+111 waste, -50 inv, -50 profit)'
+    '{"view":[0,-113.44,0,113.44,113.44],"status":[0,-113.44,0,113.44,113.44],"equal":true}'::jsonb,
+    '[F16b-5c] both shift readers agree on the return: 113.44 out of waste, into stock and profit, nothing in cogs'
   );
 
 -- (d) Pinned NULL shift attribution stays NULL even after a shift later appears covering economic_at!
@@ -12936,7 +12931,7 @@ select
 -- [FIX6-2] Reversing a cap_allocation entry must reverse stock & report rows
 --          WITHOUT adding to source recognized_class_amounts / recognized_contribution.
 --   1. Provisional waste 5@100, then purchase 4@1 -> stock -1/-100, waste 104.
---   2. Edit waste to 3 with reason change -> return 2/41.60 + value cap 58.40.
+--   2. Edit waste to 3 with reason change -> return 2/101 (1 open unit for 100, 1 paid unit for 1).
 --   3. Move waste time inside window -> cogs recognized MUST stay 0 (NOT 58.40).
 -- ============================================================================
 select
@@ -13110,8 +13105,8 @@ select
           pg_temp.profit_balanced ('8c000000-0000-4000-8000-000000f62001')
         )
     ),
-    '[1,1,0,0,0,3,0,2,true]'::jsonb,
-    '[FIX6-2-cap-unwind] moving waste time after Q6 cap_allocation reverses stock+report rows (net 0) with zero cogs recognition (not +58.40)'
+    '[1,1,0,0,0,3,0,0,true]'::jsonb,
+    '[FIX6-2-cap-unwind] moving waste time after an own-source return keeps cogs recognition zero, and no cap row was ever needed'
   );
 
 update t_fix6_2
@@ -14346,10 +14341,10 @@ select
               'app.resolve_source_class(text,text,uuid,timestamp with time zone,bigint,text,text,text,bigint)'::regprocedure
             ),
             (
-              'app.add_recompute_source_diff(text,text,uuid,text,text,text,numeric)'::regprocedure
+              'app.add_recompute_source_diff(text,text,uuid,text,text,text,numeric,bigint)'::regprocedure
             ),
             (
-              'app.compute_dependent_return_vector(numeric,numeric,jsonb)'::regprocedure
+              'app.compute_dependent_return_vector(numeric,numeric,jsonb,jsonb,numeric,numeric)'::regprocedure
             ),
             (
               'app.apply_dependent_source_change(uuid,text,text,uuid,numeric,text,text,text,text,uuid,bigint,integer)'::regprocedure
@@ -14399,10 +14394,10 @@ select
                     'app.resolve_source_class(text,text,uuid,timestamp with time zone,bigint,text,text,text,bigint)'::regprocedure
                   ),
                   (
-                    'app.add_recompute_source_diff(text,text,uuid,text,text,text,numeric)'::regprocedure
+                    'app.add_recompute_source_diff(text,text,uuid,text,text,text,numeric,bigint)'::regprocedure
                   ),
                   (
-                    'app.compute_dependent_return_vector(numeric,numeric,jsonb)'::regprocedure
+                    'app.compute_dependent_return_vector(numeric,numeric,jsonb,jsonb,numeric,numeric)'::regprocedure
                   ),
                   (
                     'app.apply_dependent_source_change(uuid,text,text,uuid,numeric,text,text,text,text,uuid,bigint,integer)'::regprocedure
@@ -15015,8 +15010,8 @@ select
           pg_temp.inventory_equation_holds ('8c000000-0000-4000-8000-000000f71003')
         )
     ),
-    '[true, 0, 1, 498, 0, 0, 1, 0, true]'::jsonb,
-    '[FIX7-1b-r0kpos-unwind] R=0 K=1.00 unwind attaches -2 effective_receipt to waste (not cogs), restores waste qty=498, leaves cogs=0 and net cap=0'
+    '[false, 0, 1, 498, 0, 0, 1, 0, true]'::jsonb,
+    '[FIX7-1b-r0kpos-unwind] unwind (since 8r without a cap row) attaches -2 effective_receipt to waste (not cogs), restores waste qty=498, leaves cogs=0 and net cap=0'
   );
 
 update t_fix7_1b

@@ -229,8 +229,8 @@ begin
 end;
 $$;
 
--- The order gives 2 kg back: 1 kg covers its own deficit of 40.00 at 10.75, so the stock goes from
--- -1/-40.00 to 1/10.75, and the difference to the credit of 21.50 is a cost of the day.
+-- The order gives 2 kg back: 1 kg cancels its own open deficit for the 40.00 it stands at, the other
+-- is one of its 3 kg that were bought for 1.00 each. The stock goes from -1/-40.00 to 1/1.00.
 select
   is (
     (
@@ -251,7 +251,7 @@ select
       from
         app.order_disposition_applications a
     ),
-    '-4.00 -160.00 0.00 160.00 -160.00 | 2.00 50.75 -29.25 -21.50 50.75',
+    '-4.00 -160.00 0.00 160.00 -160.00 | 2.00 41.00 0.00 -41.00 41.00',
     '[own deficit] the decision holds the whole effect of the changed recipe'
   );
 
@@ -265,7 +265,7 @@ select
       where
         q.order_id = 'ord-r3-1'
     ),
-    '-109.25 -109.25',
+    '-119.00 -119.00',
     '[own deficit] and the owner sees it'
   );
 

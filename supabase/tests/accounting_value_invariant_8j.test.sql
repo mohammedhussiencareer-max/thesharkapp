@@ -872,8 +872,8 @@ begin
     ('f13b_2', pg_temp.waste ('8e000000-0000-4000-8000-000000000012', '2026-10-01T10:00:00Z', 12, (select id from t_docs where lbl = 'f13b_1'))),
     ('t2_2',   pg_temp.waste ('8e000000-0000-4000-8000-000000000022', '2026-10-01T10:00:00Z', 12, (select id from t_docs where lbl = 't2_1')));
 
-  -- T1: closed waste correction 5 -> 3 (returns 2 units @ 22.00 = 44.00; Q6 cancels D=2/20 ->
-  -- P - V = 20 - 44 = -24.00 -> H = K = -24.00, stock 0/0.00!)
+  -- T1: closed waste correction 5 -> 3 (returns the 2 open units for the 20.00 they stand at ->
+  -- stock 0/0.00, waste keeps the 90.00 that was paid for the other 3)
   insert into t_docs values
     ('t1_2', pg_temp.waste ('8e000000-0000-4000-8000-000000000021', '2026-10-01T09:00:00Z', 3, (select id from t_docs where lbl = 't1_1')));
 
@@ -903,7 +903,7 @@ select
   is (
     pg_temp.bal ('8e000000-0000-4000-8000-000000000021'),
     '[0,0,30,false]'::jsonb,
-    '[8j-T1] closed waste correction down (Q6 V=44 > P=20) ends at 0/0.00 (no +24 residual)'
+    '[8j-T1] closed waste correction down returns the open units (2/20.00) and ends at 0/0.00'
   );
 
 select
@@ -912,7 +912,7 @@ select
     '[8j-T1] V0 holds after closed return'
   );
 
--- T1 continuation: closed waste void (3 -> 0) returns 3/66.00 to shelf (3/66.00, avg 22.00)
+-- T1 continuation: closed waste void (3 -> 0) returns the 3 paid units to the shelf (3/90.00, avg 30.00)
 select
   pg_temp.waste (
     '8e000000-0000-4000-8000-000000000021',
@@ -931,8 +931,8 @@ select
 select
   is (
     pg_temp.bal ('8e000000-0000-4000-8000-000000000021'),
-    '[3,66,22,false]'::jsonb,
-    '[8j-T1] subsequent closed waste void lands at 3/66.00 (avg 22.00)'
+    '[3,90,30,false]'::jsonb,
+    '[8j-T1] subsequent closed waste void lands at 3/90.00, what was paid (avg 30.00)'
   );
 
 select
@@ -992,7 +992,7 @@ select
 
 do $$
 begin
-  -- B2 F13a, F13b, T2 Day 41: partial return 12 -> 7 (5/102.50, Q6 cancels D1 5/176 -> K=+73.50)
+  -- B2 F13a, F13b, T2 Day 41: partial return 12 -> 7 (5/176.00, exactly the open D1 5/176)
   insert into t_docs values
     ('f13a_3', pg_temp.waste ('8e000000-0000-4000-8000-000000000011', '2026-10-01T10:00:00Z', 7, (select id from t_docs where lbl = 'f13a_2'))),
     ('f13b_3', pg_temp.waste ('8e000000-0000-4000-8000-000000000012', '2026-10-01T10:00:00Z', 7, (select id from t_docs where lbl = 'f13b_2'))),
@@ -1014,7 +1014,7 @@ select
   is (
     pg_temp.bal ('8e000000-0000-4000-8000-000000000011'),
     '[-5,-50,10,true]'::jsonb,
-    '[8j-B2] Day 41: K=+73.50 (COGS -73.50), stock -5/-50.00'
+    '[8j-B2] Day 41: stock -5/-50.00'
   );
 
 -- Check T4
@@ -1080,8 +1080,8 @@ $$;
 select
   is (
     pg_temp.bal ('8e000000-0000-4000-8000-000000000011'),
-    '[1,20.5,20.5,false]'::jsonb,
-    '[8j-B2-F13a] Day 42 balance is 1/20.50 (avg 20.50)'
+    '[1,10,10,false]'::jsonb,
+    '[8j-B2-F13a] Day 42 balance is 1/10.00, one of the 2 paid units'
   );
 
 select
@@ -1122,8 +1122,8 @@ select
       where
         pr.item_id = '8e000000-0000-4000-8000-000000000011'
     ),
-    '{"cogs_day41": -73.50, "cogs_day42": 52.50, "waste_total": 20.50}'::jsonb,
-    '[8j-B2-F13a] Day 41 COGS -73.50, Day 42 COGS +52.50 at Day 42 key, waste 20.50 (conservation = 20.00)'
+    '{"cogs_day41": 0, "cogs_day42": 0, "waste_total": 10.00}'::jsonb,
+    '[8j-B2-F13a] a waste document alone never touches COGS, waste 10.00 (conservation = 20.00)'
   );
 
 select
@@ -1183,8 +1183,8 @@ select
       where
         pr.item_id = '8e000000-0000-4000-8000-000000000012'
     ),
-    '{"cogs_day41": -73.50, "cogs_day42": 42.00, "waste_total": 61.50}'::jsonb,
-    '[8j-B2-F13b] Day 41 COGS -73.50, Day 42 COGS +42.00 at Day 42 key, waste 61.50 (conservation = 20.00)'
+    '{"cogs_day41": 0, "cogs_day42": 0, "waste_total": 30.00}'::jsonb,
+    '[8j-B2-F13b] a waste document alone never touches COGS, waste 30.00 (conservation = 20.00)'
   );
 
 select
