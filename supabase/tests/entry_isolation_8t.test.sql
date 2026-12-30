@@ -605,6 +605,9 @@ begin
   perform pg_temp.sell('o1', '2026-11-09 22:01:00+00', '{"A": 12}', 1);
   perform pg_temp.at('2026-11-09 21:59:30+00');
   perform pg_temp.sell('o1', '2026-11-09 22:01:00+00', '{"A": 12}', 2, 'canceled');
+  -- The order is due at 22:01 by the ledger clock; until then it waits (8u T4).
+  perform pg_temp.at('2026-11-09 22:01:00+00');
+  perform pg_temp.drain();
   perform pg_temp.at('2026-11-09 23:00:00+00');
   if p_first = 'count' then
     perform pg_temp.count('2026-11-09 22:01:00+00', '{"A": 0}');

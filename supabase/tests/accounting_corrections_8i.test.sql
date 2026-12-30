@@ -1308,7 +1308,8 @@ select
 
 -- Continuation A: purchase 1@20, then waste 1
 select
-  pg_temp.pin_time ('2026-12-25 14:00:00+00');
+  -- 8u rule T1: the purchase below is dated 15:00.
+  pg_temp.pin_time ('2026-12-25 15:00:00+00');
 
 select
   pg_temp.buy (

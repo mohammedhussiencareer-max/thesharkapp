@@ -1,9 +1,10 @@
 // Local history gate for one component. Synthetic catalog only.
 // Historical orders are frozen activation inputs, posted by app.run_accounting_work
-// one committed call at a time, and the history ends yesterday. The measured
-// calls are top-level statements: a new order today, a selective deficit
-// restore, a large-share deficit restore, then record_purchase today covering
-// a deficit from 40 days ago. statement_timeout is set on the session before
+// one committed call at a time, and the history ends the day before the
+// measured day (yesterday). The measured calls are top-level statements: a new
+// order of that day, a selective deficit restore, a large-share deficit
+// restore, then record_purchase of that day covering a deficit from 40 days
+// before it. statement_timeout is set on the session before
 // each measured statement. 2 seconds is soft and 6 seconds is the hard gate.
 // A restore may sequence-scan replay_checkpoint_deficits. The gate is latency,
 // a checkpoint cut on every measured call, a frozen prefix that is not walked,
@@ -40,8 +41,10 @@ const BENCH_META_SCHEMA = 'bench_internal';
 const RESUME_REFUSAL =
   '--resume is supported only before measurement starts. A committed measurement needs pnpm db:reset and a rerun.';
 
-// Cairo midnight of the run, captured once. History ends yesterday. The
-// measured order and the aged-deficit purchase are today.
+// Cairo midnight of the measured day, captured once. The measured day is
+// yesterday, because the ledger refuses a document whose time has not come:
+// at any hour of the run every time of the measured day has passed. History
+// ends on the day before it.
 function openingAt(anchor, days) {
   return `timestamptz '${anchor}' - ${days} * interval '1 day' + interval '7 hours'`;
 }
@@ -936,6 +939,8 @@ declare
 begin
   for d in 0..${history.days - 1} loop
     v_at := ${sortAt(anchor, history.days, 0)} + d * interval '1 day';
+    -- Each sort is written at its own time: no document is later than the clock.
+    perform pg_catalog.set_config('app.test_clock', v_at::text, true);
     perform app.post_sort(
       '${history.mixed}',
       v_at,
@@ -2084,7 +2089,7 @@ function writeResults(rows, note) {
   const body = [
     '# Accounting history benchmark',
     '',
-    'Synthetic catalog. Each history ends yesterday: past orders are frozen activation inputs and post on their own day. The measured order is a new order today, timed by a top-level statement after the session statement timeout is set to 6 seconds. Its probe is read before any later restore. A selective restore and a large-share restore are timed on their own, and each keeps the plan and buffers of the restore insert that ran inside that call. Every measured call must resume from a checkpoint. A sequence scan of about half the deficit table is accepted. The restore gate is latency (2 seconds soft, 6 seconds hard), shared hit plus read pages below 5000, and a frozen prefix that is not walked. The measured order suffix arms must be index scans on their own. The aged cover is record_purchase, the production purchase RPC. Daily fish counts and weekly counts are anchors. Checkpoints are published by the confirming walk. --resume is supported only before measurement starts; a committed measurement needs `pnpm db:reset` and a rerun. The sort-traversal case holds suffix and open deficits fixed while a frozen mixed/size sort history grows (35-day, 1-year, 2-year, at least one sort per day). Each sort-traversal RPC measurement runs after a rolled-back warmup record_purchase on the same session, so its reported buffers and seconds are warmed steady-state figures (not like-for-like with earlier cold-backend figures). Its gate is the whole RPC shared hit plus read pages below 5000 and 2 seconds, and the 2-year case may use at most 10% more buffers than the 35-day case.',
+    'Synthetic catalog. The measured day is yesterday, so that every time of it has passed, and each history ends the day before it: past orders are frozen activation inputs and post on their own day. The measured order is a new order of the measured day, timed by a top-level statement after the session statement timeout is set to 6 seconds. Its probe is read before any later restore. A selective restore and a large-share restore are timed on their own, and each keeps the plan and buffers of the restore insert that ran inside that call. Every measured call must resume from a checkpoint. A sequence scan of about half the deficit table is accepted. The restore gate is latency (2 seconds soft, 6 seconds hard), shared hit plus read pages below 5000, and a frozen prefix that is not walked. The measured order suffix arms must be index scans on their own. The aged cover is record_purchase, the production purchase RPC. Daily fish counts and weekly counts are anchors. Checkpoints are published by the confirming walk. --resume is supported only before measurement starts; a committed measurement needs `pnpm db:reset` and a rerun. The sort-traversal case holds suffix and open deficits fixed while a frozen mixed/size sort history grows (35-day, 1-year, 2-year, at least one sort per day). Each sort-traversal RPC measurement runs after a rolled-back warmup record_purchase on the same session, so its reported buffers and seconds are warmed steady-state figures (not like-for-like with earlier cold-backend figures). Its gate is the whole RPC shared hit plus read pages below 5000 and 2 seconds, and the 2-year case may use at most 10% more buffers than the 35-day case.',
     '',
     ...merged.map((row) =>
       row.error
@@ -2506,7 +2511,7 @@ async function run() {
   }
 
   const anchorResult = await psqlCaptured(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const anchorMatch = anchorResult.out.match(
     /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}/,
@@ -2537,14 +2542,18 @@ async function run() {
   let sortFailed = false;
   if (plan.runSorts) {
     // Create the owner and build anchor without posting real-clock deficits,
-    // then build sort histories from oldest (2-year) to newest (35-day) so the
-    // accounting window watermark only moves forward.
+    // then build sort histories from oldest (2-year) to newest (35-day). The
+    // clock follows the sorts of one history to its end, so the next history
+    // starts from its own window again, as the order histories do.
     await psqlCaptured(setupOwnerSql(anchor));
     const failedSortBuilds = new Set();
     for (const history of [...sortHistories].reverse()) {
       process.stderr.write(`\nbuilding ${history.name}\n`);
       try {
         if (!(await sortCatalogReady(history))) {
+          await psqlCaptured(
+            rewindWatermarkForSeparateHistorySql(anchor, history.days),
+          );
           await psqlCaptured(sortHistorySql(history, anchor));
         }
       } catch (error) {

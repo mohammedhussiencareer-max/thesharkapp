@@ -3,7 +3,7 @@
 begin;
 
 select
-  set_config('app.test_clock', '2026-11-15 12:00:00+00', true);
+  set_config('app.test_clock', '2030-05-02 12:00:00+00', true);
 
 select
   no_plan ();
@@ -197,6 +197,22 @@ begin
   );
 end;
 $$;
+
+-- 8u rule T4: an order is not due before the ledger clock reaches its time, and
+-- a document is not written for a later time. The orders of this file are dated
+-- after its first pin, so the pinned clock follows each order into the queue.
+create function pg_temp.clock_follows_orders () returns trigger language plpgsql as $$
+begin
+  if new.due_at > current_setting('app.test_clock')::timestamptz then
+    perform set_config('app.test_clock', new.due_at::text, true);
+  end if;
+  return new;
+end;
+$$;
+
+create trigger clock_follows_orders
+after insert or update on app.accounting_work_queue for each row
+execute function pg_temp.clock_follows_orders ();
 
 create function pg_temp.mk_order (
   p_id text,
@@ -2211,7 +2227,7 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000003', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 1, 'unit_cost', 33.34)
+        'occurred_at', '2030-05-20T00:00:00Z', 'quantity', 1, 'unit_cost', 33.34)
     ))$$,
     'f3: 1 kg of fish c is bought at 33.34'
   );
@@ -2245,7 +2261,7 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000003', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-02T00:00:00Z', 'quantity', 2, 'unit_cost', 33.335)
+        'occurred_at', '2030-05-21T00:00:00Z', 'quantity', 2, 'unit_cost', 33.335)
     ))$$,
     'f3: a backdated purchase of 2 kg for 66.67 arrives'
   );
@@ -2597,7 +2613,7 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000004', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 1, 'unit_cost', 0.33)
+        'occurred_at', '2030-05-20T00:00:00Z', 'quantity', 1, 'unit_cost', 0.33)
     ))$$,
     'g1: 1 kg of fish d is bought at 0.33'
   );
@@ -2615,6 +2631,10 @@ select
 
 select
   pg_temp.drain ();
+
+-- 8u rule T1: the two movements below are dated 12 June 13:00 and 13 June.
+select
+  set_config('app.test_clock', '2030-06-13 00:00:00+00', true);
 
 select
   lives_ok (
@@ -3416,9 +3436,9 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000005', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 20, 'unit_cost', 4),
+        'occurred_at', '2030-05-20T00:00:00Z', 'quantity', 20, 'unit_cost', 4),
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000006', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 20, 'unit_cost', 5)
+        'occurred_at', '2030-05-20T00:00:00Z', 'quantity', 20, 'unit_cost', 5)
     ))$$,
     'j5: fish e and f are bought'
   );

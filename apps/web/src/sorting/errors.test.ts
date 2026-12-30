@@ -15,6 +15,7 @@ import {
   sizeNotChildMessage,
   sizesExceedMessage,
 } from '@/sorting/errors';
+import { futureTimeMessage, futureTimeServerMessage } from '@/lib/future-time';
 
 describe('mapSortError', () => {
   it('translates the stable sort failures', () => {
@@ -106,5 +107,13 @@ describe('write outcome re-export', () => {
   it('shares the allow-list classifier', () => {
     expect(exportedUnknownOutcome).toBe(isUnknownOutcome);
     expect(exportedDefiniteRefusal).toBe(isDefiniteRefusal);
+  });
+});
+
+describe('a time in the future', () => {
+  it('tells the owner to check the date and hour', () => {
+    expect(
+      mapSortError({ code: '22023', message: futureTimeServerMessage }),
+    ).toBe(futureTimeMessage);
   });
 });

@@ -3,7 +3,7 @@
 begin;
 
 select
-  set_config('app.test_clock', '2026-11-15 12:00:00+00', true);
+  set_config('app.test_clock', '2030-05-01 12:00:00+00', true);
 
 select
   no_plan ();
@@ -304,6 +304,22 @@ begin
   );
 end;
 $$;
+
+-- 8u rule T4: an order is not due before the ledger clock reaches its time, and
+-- a document is not written for a later time. The orders of this file are dated
+-- after its first pin, so the pinned clock follows each order into the queue.
+create function pg_temp.clock_follows_orders () returns trigger language plpgsql as $$
+begin
+  if new.due_at > current_setting('app.test_clock')::timestamptz then
+    perform set_config('app.test_clock', new.due_at::text, true);
+  end if;
+  return new;
+end;
+$$;
+
+create trigger clock_follows_orders
+after insert or update on app.accounting_work_queue for each row
+execute function pg_temp.clock_follows_orders ();
 
 create function pg_temp.mk_order (
   p_id text,
@@ -2616,7 +2632,7 @@ select
     'shift-e0',
     'complete',
     'hall',
-    '2029-12-31T10:00:00Z',
+    '2030-05-31T10:00:00Z',
     'pos-a',
     1
   );
@@ -3701,6 +3717,8 @@ select
 
 -- ---------------------------------------------------------------------------
 -- Bulk span: keyset pages of 100.
+-- 8u: dated the day before stock start, so that they are inside the restatement
+-- window of the clock, which by here stands in June.
 -- ---------------------------------------------------------------------------
 select
   pg_temp.mk_order (
@@ -3708,7 +3726,7 @@ select
     'shift-e0',
     'complete',
     'hall',
-    '2029-12-31T09:00:00Z'::timestamptz + n * interval '1 second',
+    '2030-05-31T09:00:00Z'::timestamptz + n * interval '1 second',
     'pos-bulk',
     1
   )
@@ -3720,8 +3738,8 @@ select
     'pos-bulk',
     'a5400000-0000-4000-8000-00000000000a',
     '1',
-    '2029-12-01T00:00:00Z',
-    '2030-01-01T00:00:00Z'
+    '2030-05-01T00:00:00Z',
+    '2030-06-01T00:00:00Z'
   );
 
 set
@@ -3751,7 +3769,7 @@ select
   results_eq (
     $$select orders_enqueued, completed_at is null
       from app.accounting_rederive_spans
-      where family = 'pos_map' and effective_to = '2030-01-01T00:00:00Z'$$,
+      where family = 'pos_map' and effective_to = '2030-06-01T00:00:00Z'$$,
     $$values (100::bigint, true)$$,
     'a call with no order still expands at most 100 orders of a span'
   );
@@ -3780,7 +3798,7 @@ select
   results_eq (
     $$select orders_enqueued, completed_at is not null
       from app.accounting_rederive_spans
-      where family = 'pos_map' and effective_to = '2030-01-01T00:00:00Z'$$,
+      where family = 'pos_map' and effective_to = '2030-06-01T00:00:00Z'$$,
     $$values (121::bigint, true)$$,
     'the next call finishes the span with the keyset cursor'
   );
@@ -4152,6 +4170,10 @@ select
     '1',
     '2030-01-01T00:00:00Z'
   );
+
+-- 8u rule T1: the movements below are dated 2030-07-02 08:00.
+select
+  set_config('app.test_clock', '2030-07-02 08:00:00+00', true);
 
 select
   lives_ok (
@@ -4587,6 +4609,10 @@ select
     $$select 1 from app.replay_components(null)$$,
     'a missing list has no component'
   );
+
+-- 8u rule T1: the movements below are dated 2030-08-01 08:00.
+select
+  set_config('app.test_clock', '2030-08-01 08:00:00+00', true);
 
 select
   lives_ok (

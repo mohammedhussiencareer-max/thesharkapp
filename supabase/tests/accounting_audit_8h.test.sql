@@ -393,7 +393,8 @@ on conflict (order_id) do nothing;
 -- and the whole difference is a sort share.
 -- ============================================================================
 select
-  pg_temp.pin_time ('2026-10-01 12:00:00+00');
+  -- 8u rule T1: the documents below are dated up to 3 October 10:00.
+  pg_temp.pin_time ('2026-10-03 12:00:00+00');
 
 select
   pg_temp.mk_item (

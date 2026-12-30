@@ -399,7 +399,8 @@ declare
   v_anchor_item uuid := 'ef800000-0000-4000-8000-0000000000ff';
   v_pos_item text := 'pos-8k-fuzz-item';
   v_total_inflow numeric(14, 2) := 0;
-  v_now timestamptz := '2026-10-01 12:00:00+00';
+  -- 8u rule T1: the last purchase of day 1 is dated 12:30.
+  v_now timestamptz := '2026-10-01 12:30:00+00';
   v_start timestamptz := '2026-10-01 08:00:00+00';
   v_log text := '';
   v_step integer;

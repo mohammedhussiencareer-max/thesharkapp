@@ -6,7 +6,7 @@ select
   no_plan ();
 
 select
-  set_config('app.test_clock', '2026-10-01 12:00:00+00', true);
+  set_config('app.test_clock', '2026-10-01 12:30:00+00', true);
 
 insert into
   auth.users (

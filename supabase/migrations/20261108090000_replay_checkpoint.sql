@@ -783,6 +783,8 @@ values
   (1, 0);
 
 create table app.accounting_work_queue (
+  -- Rule T4: the latest POS time of the order. It is offered only once due.
+  due_at timestamptz,
   order_id text primary key,
   occurrence_at timestamptz null,
   has_new boolean not null,
@@ -2927,6 +2929,67 @@ from
   authenticated,
   service_role;
 
+-- ----------------------------------------------------------------------------
+-- Rule T (round 8u): no event of the ledger is later than the moment it is
+-- written. Every writer of a dated document (purchase, waste, sort, count,
+-- opening stock, and the generic movement and sort writers) passes its time
+-- through this one helper, and later writers (corrections of purchases, sorts,
+-- openings and counts) must do the same.
+--   T1: more than 10 minutes after the ledger clock is refused (22023
+--       'document time is in the future') before anything is written.
+--   T2: up to 10 minutes ahead (two computers' clocks differ) the document is
+--       stored at the ledger clock. The caller holds the ledger lock, so no
+--       later decision is stamped before that instant.
+--   T3: request binding stays on what was sent: a writer stores the sent time
+--       in requested_at when the stored one differs, and compares that.
+--   T4: a POS order dated after the ledger clock is not due: see
+--       accounting_pending_orders and process_order_accounting.
+-- ----------------------------------------------------------------------------
+create function app.ledger_document_time (p_at timestamptz) returns timestamptz language plpgsql volatile security definer
+set
+  search_path = '' as $$
+declare
+  v_now timestamptz;
+begin
+  perform app.assert_ledger_lock_held ();
+
+  v_now := app.note_change_instant ();
+
+  if p_at > v_now + interval '10 minutes' then
+    raise exception 'document time is in the future'
+      using errcode = '22023';
+  end if;
+
+  return least(p_at, v_now);
+end;
+$$;
+
+comment on function app.ledger_document_time (timestamptz) is 'Private. The time at which a document dated p_at is stored: refused when more than 10 minutes after the ledger clock, never later than the ledger clock. Caller holds the ledger lock.';
+
+revoke all on function app.ledger_document_time (timestamptz)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+-- The time as sent, only where the stored time is not the sent one (T3).
+alter table app.purchases
+add column requested_at timestamptz;
+
+alter table app.opening_stocks
+add column requested_at timestamptz;
+
+alter table app.sort_batches
+add column requested_at timestamptz;
+
+alter table app.stock_counts
+add column requested_at timestamptz;
+
+-- The stored time of a prepared count, decided at its first preparation (T3).
+alter table app.stock_count_requests
+add column counted_at_ledger timestamptz;
+
 create function app.note_change_instant () returns timestamptz language plpgsql security definer
 set
   search_path = ''
@@ -4534,6 +4597,7 @@ declare
   v_eff integer;
   v_failed timestamptz;
   v_occurrence timestamptz;
+  v_due timestamptz;
   v_eligible boolean;
   v_was boolean;
 begin
@@ -4598,8 +4662,10 @@ begin
   end if;
 
   select
-    least(latest.ordered_at, owner_row.occurred_at)
-  into v_occurrence
+    least(latest.ordered_at, owner_row.occurred_at),
+    latest.ordered_at
+  into v_occurrence,
+  v_due
   from
     (
       select
@@ -4634,7 +4700,8 @@ begin
       occurrence_at,
       has_new,
       eff_generation,
-      eligible
+      eligible,
+      due_at
     )
   values
     (
@@ -4642,14 +4709,16 @@ begin
       v_occurrence,
       v_has_new,
       coalesce(v_eff, 1),
-      true
+      true,
+      v_due
     )
   on conflict (order_id) do update
   set
     occurrence_at = excluded.occurrence_at,
     has_new = excluded.has_new,
     eff_generation = excluded.eff_generation,
-    eligible = true;
+    eligible = true,
+    due_at = excluded.due_at;
 
   if v_was is null then
     update app.accounting_queue_stats stats
@@ -12152,6 +12221,37 @@ begin
 end;
 $$;
 
+-- ----------------------------------------------------------------------------
+-- Rule V (round 8u): the pieces of one item in one event (same instant, class
+-- and event position) share one price, that of the balance before the first of
+-- them. A waste or sale stored as a piece from stock and a provisional piece is
+-- replayed to the values it has when written as one line after the same stock:
+--   V1: a provisional part costs the average before the event; a part from
+--       stock takes its share of that balance's value, and the one that empties
+--       the stock takes the exact rest. Both are rounded cumulatively, so the
+--       pieces add up to the unsplit amount. Forced and certified values stay.
+--   V2: an event that leaves nothing keeps the average from before it.
+--   V3: a checkpoint cut is an instant (every row at it is inside the state,
+--       only later rows are loaded), so no cut falls between two pieces and
+--       nothing below is carried over one.
+--   V4: the event's start is kept on the scratch balance row, read and written
+--       by the statements that already touch it.
+--   V5: the start holds only while the balance is the one the previous piece
+--       left. After an inflow, a closed row or a value that was given (forced
+--       or certified), the next piece is priced from the balance it finds.
+-- ----------------------------------------------------------------------------
+alter table ledger_scratch.recompute_bal
+add column event_at timestamptz,
+add column event_ord integer,
+add column event_id bigint,
+add column event_qty numeric(20, 6),
+add column event_value numeric(14, 2),
+add column event_avg numeric(20, 6),
+add column event_stock_qty numeric(20, 6),
+add column event_short_qty numeric(20, 6),
+add column event_left_qty numeric(20, 6),
+add column event_left_value numeric(14, 2);
+
 -- Preserve the outflow walk from order_dispositions with a guarded scratch sequence update.
 create or replace function app.replay_outflow (
   p_movement_id bigint,
@@ -12188,21 +12288,34 @@ declare
   v_ord integer;
   v_event bigint;
   v_row_piece integer;
+  v_start record;
 begin
   select
     b.on_hand_qty,
     b.on_hand_value,
     b.avg_cost,
-    b.cost_known
+    b.cost_known,
+    b.event_at,
+    b.event_ord,
+    b.event_id,
+    b.event_qty,
+    b.event_value,
+    b.event_avg,
+    b.event_stock_qty,
+    b.event_short_qty,
+    b.event_left_qty,
+    b.event_left_value
   into
-    v_qty,
-    v_value,
-    v_avg,
-    v_known
+    v_start
   from
     ledger_scratch.recompute_bal b
   where
     b.item_id = p_item_id;
+
+  v_qty := v_start.on_hand_qty;
+  v_value := v_start.on_hand_value;
+  v_avg := v_start.avg_cost;
+  v_known := v_start.cost_known;
 
   select
     coalesce(q.engine_valued, false),
@@ -12224,7 +12337,21 @@ begin
   v_ord := coalesce(v_ord, 0);
   v_event := coalesce(v_event, p_movement_id);
   v_row_piece := coalesce(v_row_piece, 0);
-  v_unit := app.assert_recompute_range (v_avg, 6, false);
+
+  -- Rule V: the first piece of an event fixes the balance all of them see.
+  if v_start.event_at is distinct from p_occurred_at
+  or v_start.event_ord is distinct from v_ord
+  or v_start.event_id is distinct from v_event
+  or v_start.event_left_qty is distinct from v_qty
+  or v_start.event_left_value is distinct from v_value then
+    v_start.event_qty := v_qty;
+    v_start.event_value := v_value;
+    v_start.event_avg := v_avg;
+    v_start.event_stock_qty := 0;
+    v_start.event_short_qty := 0;
+  end if;
+
+  v_unit := app.assert_recompute_range (v_start.event_avg, 6, false);
   v_prov_unit := v_unit;
 
   if not p_is_pending and p_movement_id > 0 and p_forced_total is null
@@ -12263,7 +12390,11 @@ begin
       if v_normal_qty = v_qty then
         v_normal_cost := -v_value;
       else
-        v_normal_cost := -pg_catalog.round(v_value * v_normal_qty / v_qty, 2);
+        v_normal_cost := pg_catalog.round(v_start.event_value * v_start.event_stock_qty / v_start.event_qty, 2)
+          - pg_catalog.round(
+            v_start.event_value * (v_start.event_stock_qty + v_normal_qty) / v_start.event_qty,
+            2
+          );
       end if;
     else
       v_normal_cost := 0;
@@ -12276,7 +12407,8 @@ begin
     end if;
 
     if v_prov_qty > 0 then
-      v_prov_cost := -pg_catalog.round(v_prov_qty * v_prov_unit, 2);
+      v_prov_cost := pg_catalog.round(v_start.event_short_qty * v_prov_unit, 2)
+        - pg_catalog.round((v_start.event_short_qty + v_prov_qty) * v_prov_unit, 2);
     else
       v_prov_cost := 0;
     end if;
@@ -12518,8 +12650,21 @@ begin
         6,
         false
       )
-      else avg_cost
-    end
+      else v_start.event_avg
+    end,
+    event_at = case
+      when v_certified.piece_id is null
+      and p_forced_total is null then p_occurred_at
+    end,
+    event_ord = v_ord,
+    event_id = v_event,
+    event_qty = v_start.event_qty,
+    event_value = v_start.event_value,
+    event_avg = v_start.event_avg,
+    event_stock_qty = v_start.event_stock_qty + v_normal_qty,
+    event_short_qty = v_start.event_short_qty + v_prov_qty,
+    event_left_qty = on_hand_qty - p_out_qty,
+    event_left_value = on_hand_value + v_base
   where
     item_id = p_item_id;
 
@@ -21685,6 +21830,11 @@ begin
   where
     s.id = v_input.snapshot_id;
 
+  -- Rule T4: nothing is posted for an order before its own time has come.
+  if v_snap.ordered_at > app.note_change_instant () then
+    return pg_catalog.jsonb_build_object('outcome', 'none', 'reason', 'not_due');
+  end if;
+
   insert into
     app.order_cost_state (order_id)
   values
@@ -24595,6 +24745,7 @@ declare
   v_request_id uuid;
   v_existing_id uuid;
   v_existing_at timestamptz;
+  v_requested_at timestamptz;
   v_existing_supplier text;
   v_existing_invoice text;
   v_existing_note text;
@@ -24791,7 +24942,7 @@ begin
     v_request_id := v_request_text::uuid;
     select
       p.id,
-      p.purchased_at,
+      coalesce(p.requested_at, p.purchased_at),
       p.supplier,
       p.invoice_no,
       p.note
@@ -24846,6 +24997,9 @@ begin
   end if;
 
   -- First post for this request. Catalog reads stay under the posting lock.
+  v_requested_at := v_purchased_at;
+  v_purchased_at := app.ledger_document_time (v_purchased_at);
+
   for v_i in 1..v_n loop
     v_item_id := v_item_ids[v_i];
     v_qty := v_qtys[v_i];
@@ -25104,7 +25258,8 @@ begin
       note,
       total_paid,
       batch_id,
-      created_by
+      created_by,
+      requested_at
     )
   values
     (
@@ -25116,7 +25271,8 @@ begin
       v_note,
       v_total,
       v_batch_id,
-      auth.uid ()
+      auth.uid (),
+      nullif(v_requested_at, v_purchased_at)
     );
 
   for v_i in 1..v_n loop
@@ -25272,6 +25428,11 @@ begin
     if v_item_id is null or v_type_text is null or v_occurred_at is null or v_raw_qty is null then
       raise exception 'item_id, movement_type, occurred_at, and quantity are required'
         using errcode = '22023';
+    end if;
+
+    -- Rule T. A non-finite time is refused below with its own message.
+    if pg_catalog.isfinite(v_occurred_at) then
+      v_occurred_at := app.ledger_document_time (v_occurred_at);
     end if;
 
     if v_raw_qty in ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric) then
@@ -25620,6 +25781,7 @@ declare
   v_expected_factor numeric;
   v_existing_id uuid;
   v_existing_at timestamptz;
+  v_stored_at timestamptz;
 begin
   perform app.assert_ledger_write_allowed ();
 
@@ -25772,7 +25934,7 @@ begin
   -- double-post. Quantity 0 lines were skipped above and are not compared.
   select
     o.id,
-    o.occurred_at
+    coalesce(o.requested_at, o.occurred_at)
   into
     v_existing_id,
     v_existing_at
@@ -25812,7 +25974,9 @@ begin
     return v_existing_id;
   end if;
 
-  if p_occurred_at < app.restatement_window_start () then
+  v_stored_at := app.ledger_document_time (p_occurred_at);
+
+  if v_stored_at < app.restatement_window_start () then
     raise exception 'opening stock date is before the restatement window'
       using errcode = '22023';
   end if;
@@ -25865,7 +26029,7 @@ begin
           using errcode = '22023';
       end if;
 
-      v_factor := app.item_factor_at(v_item_id, v_resolved_unit, p_occurred_at);
+      v_factor := app.item_factor_at(v_item_id, v_resolved_unit, v_stored_at);
     end if;
 
     v_base_qty := pg_catalog.round(v_qty * v_factor, 6);
@@ -25925,7 +26089,7 @@ begin
         'movement_type',
         'opening',
         'occurred_at',
-        p_occurred_at,
+        v_stored_at,
         'quantity',
         v_qtys[v_i],
         'unit',
@@ -25944,9 +26108,9 @@ begin
   perform app.post_movements_with_batch(v_movements, v_batch_id);
 
   insert into
-    app.opening_stocks (id, request_id, occurred_at, created_by)
+    app.opening_stocks (id, request_id, occurred_at, created_by, requested_at)
   values
-    (v_batch_id, p_request_id, p_occurred_at, auth.uid ());
+    (v_batch_id, p_request_id, v_stored_at, auth.uid (), nullif(p_occurred_at, v_stored_at));
 
   for v_i in 1..v_count loop
     insert into
@@ -26475,6 +26639,10 @@ begin
       using errcode = '22023';
   end if;
 
+  if pg_catalog.isfinite(p_occurred_at) then
+    p_occurred_at := app.ledger_document_time (p_occurred_at);
+  end if;
+
   v_qty_taken := pg_catalog.round(p_qty_taken, 6);
 
   if v_qty_taken <= 0 then
@@ -26853,6 +27021,7 @@ declare
   v_existing_id uuid;
   v_existing_mixed uuid;
   v_existing_at timestamptz;
+  v_requested_at timestamptz;
   v_existing_qty numeric(20, 6);
   v_existing_note text;
   v_sizes jsonb;
@@ -27059,7 +27228,7 @@ begin
   select
     batch.id,
     batch.mixed_item_id,
-    batch.occurred_at,
+    coalesce(batch.requested_at, batch.occurred_at),
     batch.qty_taken,
     batch.note
   into
@@ -27130,6 +27299,9 @@ begin
       pg_catalog.unnest(v_qtys)
     ) with ordinality as u (size_item_id, quantity, line_no);
 
+  v_requested_at := v_occurred_at;
+  v_occurred_at := app.ledger_document_time (v_occurred_at);
+
   v_posting_token := app.open_accounting_posting('record_sort', v_request_id);
 
   begin
@@ -27179,7 +27351,8 @@ begin
       occurred_at,
       qty_taken,
       note,
-      created_by
+      created_by,
+      requested_at
     )
   values
     (
@@ -27189,7 +27362,8 @@ begin
       v_occurred_at,
       v_qty_taken,
       v_note,
-      auth.uid ()
+      auth.uid (),
+      nullif(v_requested_at, v_occurred_at)
     );
 
   for v_i in 1..v_n loop
@@ -27311,6 +27485,8 @@ declare
   v_frequency text;
   v_at_text text;
   v_counted_at timestamptz;
+  v_requested_at timestamptz;
+  v_stored_at timestamptz;
   v_note text;
   v_elem jsonb;
   v_item_text text;
@@ -27565,7 +27741,7 @@ begin
   select
     counted.id,
     counted.frequency,
-    counted.counted_at,
+    coalesce(counted.requested_at, counted.counted_at),
     counted.note
   into
     v_existing_id,
@@ -27627,16 +27803,24 @@ begin
 
   select
     request.payload,
-    request.prepared_at
+    request.prepared_at,
+    request.counted_at_ledger
   into
     v_stored_payload,
-    v_prepared
+    v_prepared,
+    v_stored_at
   from
     app.stock_count_requests request
   where
     request.request_id = v_request_id;
 
+  -- Rule T3: the time of a count is decided once, by its first preparation,
+  -- and every later call of the same request uses that one.
+  v_requested_at := v_counted_at;
+
   if not found then
+    v_counted_at := app.ledger_document_time (v_counted_at);
+
     if exists (
       select
         1
@@ -27703,14 +27887,16 @@ begin
       request_id,
       payload,
       prepared_at,
-      created_by
+      created_by,
+      counted_at_ledger
     )
     values
       (
         v_request_id,
         v_payload,
         pg_catalog.clock_timestamp(),
-        auth.uid()
+        auth.uid(),
+        v_counted_at
       );
 
     return pg_catalog.jsonb_build_object('status', 'waiting_for_sync');
@@ -27720,6 +27906,8 @@ begin
     raise exception 'request_id already used for a different count'
       using errcode = '22023';
   end if;
+
+  v_counted_at := coalesce(v_stored_at, app.ledger_document_time (v_counted_at));
 
   -- Overlapping shifts are possible, so take the latest close stamp of every
   -- shift opened at or before the count, not the stamp of the latest-opened
@@ -28041,7 +28229,8 @@ begin
       frequency,
       counted_at,
       note,
-      created_by
+      created_by,
+      requested_at
     )
   values
     (
@@ -28050,7 +28239,8 @@ begin
       v_frequency,
       v_counted_at,
       v_note,
-      auth.uid ()
+      auth.uid (),
+      nullif(v_requested_at, v_counted_at)
     );
 
   for v_i in 1..v_n loop
@@ -28967,6 +29157,14 @@ set
     app.accounting_work_queue queue
   where
     queue.eligible
+    -- Rule T4: an order dated after the ledger clock waits; it stays queued.
+    and (
+      queue.due_at is null
+      or queue.due_at <= (
+        select
+          app.note_change_instant ()
+      )
+    )
   order by
     queue.occurrence_at nulls last,
     queue.order_id
@@ -28984,7 +29182,14 @@ set
     app.accounting_work_queue queue
   where
     queue.order_id = p_order_id
-    and queue.eligible;
+    and queue.eligible
+    and (
+      queue.due_at is null
+      or queue.due_at <= (
+        select
+          app.note_change_instant ()
+      )
+    );
 $$;
 
 create function app.owner_reversal_settlement_splits (p_movement_id bigint) returns table (bucket text, amount numeric) language sql stable security definer
@@ -35711,6 +35916,8 @@ begin
     v_expl := v_prev.explanation;
     v_shift := v_prev.shift_id;
   else
+    -- Rule T. The request hash above stays on the sent time.
+    v_at := app.ledger_document_time (v_at);
     v_shift := app.resolve_shift_id (v_at);
 
     for v_elem, v_ord in

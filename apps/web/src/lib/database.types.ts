@@ -195,14 +195,14 @@ isOneToOne: false
                   ]
                 },"accounting_work_queue": {
                   Row: {
-                    "eff_generation": number,"eligible": boolean,"has_new": boolean,"occurrence_at": string | null,"order_id": string
+                    "due_at": string | null,"eff_generation": number,"eligible": boolean,"has_new": boolean,"occurrence_at": string | null,"order_id": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "eff_generation": number,"eligible": boolean,"has_new": boolean,"occurrence_at"?: string | null,"order_id": string
+                    "due_at"?: string | null,"eff_generation": number,"eligible": boolean,"has_new": boolean,"occurrence_at"?: string | null,"order_id": string
                   }
                   Update: {
-                    "eff_generation"?: number,"eligible"?: boolean,"has_new"?: boolean,"occurrence_at"?: string | null,"order_id"?: string
+                    "due_at"?: string | null,"eff_generation"?: number,"eligible"?: boolean,"has_new"?: boolean,"occurrence_at"?: string | null,"order_id"?: string
                   }
                   Relationships: [
                     
@@ -997,14 +997,14 @@ isOneToOne: false
                   ]
                 },"opening_stocks": {
                   Row: {
-                    "created_at": string,"created_by": string | null,"id": string,"occurred_at": string,"request_id": string
+                    "created_at": string,"created_by": string | null,"id": string,"occurred_at": string,"request_id": string,"requested_at": string | null
                   }
                   ComputedFields: never
                   Insert: {
-                    "created_at"?: string,"created_by"?: string | null,"id": string,"occurred_at": string,"request_id": string
+                    "created_at"?: string,"created_by"?: string | null,"id": string,"occurred_at": string,"request_id": string,"requested_at"?: string | null
                   }
                   Update: {
-                    "created_at"?: string,"created_by"?: string | null,"id"?: string,"occurred_at"?: string,"request_id"?: string
+                    "created_at"?: string,"created_by"?: string | null,"id"?: string,"occurred_at"?: string,"request_id"?: string,"requested_at"?: string | null
                   }
                   Relationships: [
                     
@@ -1717,14 +1717,14 @@ isOneToOne: false
                   ]
                 },"purchases": {
                   Row: {
-                    "batch_id": string,"created_at": string,"created_by": string | null,"id": string,"invoice_no": string | null,"note": string | null,"purchased_at": string,"request_id": string,"supplier": string | null,"total_paid": number
+                    "batch_id": string,"created_at": string,"created_by": string | null,"id": string,"invoice_no": string | null,"note": string | null,"purchased_at": string,"request_id": string,"requested_at": string | null,"supplier": string | null,"total_paid": number
                   }
                   ComputedFields: never
                   Insert: {
-                    "batch_id": string,"created_at"?: string,"created_by"?: string | null,"id"?: string,"invoice_no"?: string | null,"note"?: string | null,"purchased_at": string,"request_id": string,"supplier"?: string | null,"total_paid": number
+                    "batch_id": string,"created_at"?: string,"created_by"?: string | null,"id"?: string,"invoice_no"?: string | null,"note"?: string | null,"purchased_at": string,"request_id": string,"requested_at"?: string | null,"supplier"?: string | null,"total_paid": number
                   }
                   Update: {
-                    "batch_id"?: string,"created_at"?: string,"created_by"?: string | null,"id"?: string,"invoice_no"?: string | null,"note"?: string | null,"purchased_at"?: string,"request_id"?: string,"supplier"?: string | null,"total_paid"?: number
+                    "batch_id"?: string,"created_at"?: string,"created_by"?: string | null,"id"?: string,"invoice_no"?: string | null,"note"?: string | null,"purchased_at"?: string,"request_id"?: string,"requested_at"?: string | null,"supplier"?: string | null,"total_paid"?: number
                   }
                   Relationships: [
                     
@@ -2123,14 +2123,14 @@ isOneToOne: false
                   ]
                 },"sort_batches": {
                   Row: {
-                    "created_at": string,"created_by": string | null,"id": string,"mixed_item_id": string,"note": string | null,"occurred_at": string,"qty_taken": number,"request_id": string
+                    "created_at": string,"created_by": string | null,"id": string,"mixed_item_id": string,"note": string | null,"occurred_at": string,"qty_taken": number,"request_id": string,"requested_at": string | null
                   }
                   ComputedFields: never
                   Insert: {
-                    "created_at"?: string,"created_by"?: string | null,"id": string,"mixed_item_id": string,"note"?: string | null,"occurred_at": string,"qty_taken": number,"request_id": string
+                    "created_at"?: string,"created_by"?: string | null,"id": string,"mixed_item_id": string,"note"?: string | null,"occurred_at": string,"qty_taken": number,"request_id": string,"requested_at"?: string | null
                   }
                   Update: {
-                    "created_at"?: string,"created_by"?: string | null,"id"?: string,"mixed_item_id"?: string,"note"?: string | null,"occurred_at"?: string,"qty_taken"?: number,"request_id"?: string
+                    "created_at"?: string,"created_by"?: string | null,"id"?: string,"mixed_item_id"?: string,"note"?: string | null,"occurred_at"?: string,"qty_taken"?: number,"request_id"?: string,"requested_at"?: string | null
                   }
                   Relationships: [
                     {
@@ -2323,28 +2323,28 @@ isOneToOne: true
                   ]
                 },"stock_count_requests": {
                   Row: {
-                    "created_by": string | null,"payload": NonNullable<Json>,"prepared_at": string,"request_id": string
+                    "counted_at_ledger": string | null,"created_by": string | null,"payload": NonNullable<Json>,"prepared_at": string,"request_id": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "created_by"?: string | null,"payload": NonNullable<Json>,"prepared_at": string,"request_id": string
+                    "counted_at_ledger"?: string | null,"created_by"?: string | null,"payload": NonNullable<Json>,"prepared_at": string,"request_id": string
                   }
                   Update: {
-                    "created_by"?: string | null,"payload"?: NonNullable<Json>,"prepared_at"?: string,"request_id"?: string
+                    "counted_at_ledger"?: string | null,"created_by"?: string | null,"payload"?: NonNullable<Json>,"prepared_at"?: string,"request_id"?: string
                   }
                   Relationships: [
                     
                   ]
                 },"stock_counts": {
                   Row: {
-                    "counted_at": string,"created_at": string,"created_by": string | null,"frequency": string,"id": string,"note": string | null,"request_id": string
+                    "counted_at": string,"created_at": string,"created_by": string | null,"frequency": string,"id": string,"note": string | null,"request_id": string,"requested_at": string | null
                   }
                   ComputedFields: never
                   Insert: {
-                    "counted_at": string,"created_at"?: string,"created_by"?: string | null,"frequency": string,"id": string,"note"?: string | null,"request_id": string
+                    "counted_at": string,"created_at"?: string,"created_by"?: string | null,"frequency": string,"id": string,"note"?: string | null,"request_id": string,"requested_at"?: string | null
                   }
                   Update: {
-                    "counted_at"?: string,"created_at"?: string,"created_by"?: string | null,"frequency"?: string,"id"?: string,"note"?: string | null,"request_id"?: string
+                    "counted_at"?: string,"created_at"?: string,"created_by"?: string | null,"frequency"?: string,"id"?: string,"note"?: string | null,"request_id"?: string,"requested_at"?: string | null
                   }
                   Relationships: [
                     
@@ -3291,6 +3291,9 @@ isOneToOne: true
                            },
 "item_units_at":
 { Args: { "p_at": string,"p_item_ids": (string)[] }; Returns: Json
+                           },
+"ledger_document_time":
+{ Args: { "p_at": string }; Returns: string
                            },
 "legacy_costing_snapshot_work":
 { Args: { "p_at": string,"p_change_id": number }; Returns: Json

@@ -585,6 +585,8 @@ select
   );
 
 -- E2: pin the test clock to the June 2020 fixture timeline before purchases and opening stock.
+-- 8u rule T1: the factor changes at 06:00 and later purchases are dated 12:00, the
+-- pinned clock: a purchase cannot be dated a year after it.
 select
   set_config('app.test_clock', '2020-06-01 12:00:00+00', true);
 
@@ -650,7 +652,7 @@ select
     ),
     'علبة',
     10,
-    '2021-01-01T00:00:00Z',
+    '2020-06-01T06:00:00Z',
     null,
     (
       select
@@ -743,7 +745,7 @@ select
   app.record_purchase (
     jsonb_build_object(
       'purchased_at',
-      '2021-06-01T00:00:00Z',
+      '2020-06-01T12:00:00Z',
       'request_id',
       'd4000000-0000-4000-8000-000000000108',
       'lines',
@@ -837,7 +839,7 @@ select
   app.record_purchase (
     jsonb_build_object(
       'purchased_at',
-      '2021-06-01T00:00:00Z',
+      '2020-06-01T12:00:00Z',
       'request_id',
       'd4000000-0000-4000-8000-000000000109',
       'lines',
@@ -885,7 +887,7 @@ select
 select
   throws_ok (
     $$select app.record_purchase(jsonb_build_object(
-      'purchased_at', '2021-06-01T00:00:00Z',
+      'purchased_at', '2020-06-01T12:00:00Z',
       'request_id', 'd4000000-0000-4000-8000-00000000010a',
       'lines', jsonb_build_array(jsonb_build_object(
         'item_id', (select id from app.stock_items where name = 'صنف شراء'),

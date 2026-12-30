@@ -127,6 +127,19 @@ set
 where
   app.restatement_window_start (app.accounting_clock_now ()) > window_start + interval '60 days';
 
+-- 8u rule T1: no document is dated after the ledger clock. Where one is dated
+-- after the anchor, the pinned clock moves there for its writing and comes back,
+-- so what follows is asked at the anchor again.
+create function pg_temp.clock_at (p_offset interval) returns void language plpgsql as $f$
+declare v_at timestamptz := (select anchor.at + p_offset from f6_anchor anchor);
+begin
+  perform set_config('app.t_change_chosen', '', true);
+  perform set_config('app.test_clock', v_at::text, true);
+  delete from app.accounting_window_watermark
+  where window_start > app.restatement_window_start (v_at);
+end;
+$f$;
+
 create function pg_temp.post_opening_at_clock (p_movements jsonb) returns uuid language plpgsql as $f$
 declare
   v_prev text := coalesce(pg_catalog.current_setting('app.test_clock', true), '');
@@ -4523,6 +4536,10 @@ select
     )
   );
 
+-- 8u: the document below is dated 1 hour after the anchor.
+select
+  pg_temp.clock_at (interval '1 hour');
+
 select
   app.post_sort (
     'f6e00000-0000-4000-8000-000000000015',
@@ -4542,6 +4559,9 @@ select
       )
     )
   );
+
+select
+  pg_temp.clock_at (interval '0');
 
 select
   is (
@@ -11556,6 +11576,10 @@ select
     )
   );
 
+-- 8u: the document below is dated 1 hour after the anchor.
+select
+  pg_temp.clock_at (interval '1 hour');
+
 select
   app.post_movements (
     jsonb_build_array(
@@ -11595,6 +11619,9 @@ select
       )
     )
   );
+
+select
+  pg_temp.clock_at (interval '0');
 
 create temp table p22_before as
 select
@@ -13057,6 +13084,10 @@ select
     true
   );
 
+-- 8u: the document below is dated 1 hour after the anchor.
+select
+  pg_temp.clock_at (interval '1 hour');
+
 select
   app.post_movements (
     jsonb_build_array(
@@ -13079,6 +13110,9 @@ select
       )
     )
   );
+
+select
+  pg_temp.clock_at (interval '0');
 
 delete from app.replay_read_probe;
 
@@ -14235,6 +14269,10 @@ select
     true
   );
 
+-- 8u: the document below is dated 14 hours after the anchor.
+select
+  pg_temp.clock_at (interval '14 hours');
+
 select
   app.record_purchase (
     pg_catalog.jsonb_build_object (
@@ -14271,6 +14309,9 @@ select
       )
     )
   );
+
+select
+  pg_temp.clock_at (interval '0');
 
 create function pg_temp.explain_post_cut_sort_edge () returns jsonb language plpgsql as $$
 declare
@@ -14376,6 +14417,8 @@ declare
   v_line text;
   v_plan text := '';
 begin
+  -- 8u rule T1: the document below is dated 13 hours after the anchor.
+  perform pg_temp.clock_at (interval '13 hours');
   select
     to_char (
       (anchor.at + interval '13 hours') at time zone 'UTC',
@@ -14414,6 +14457,7 @@ begin
     v_plan := v_plan || v_line || e'\n';
   end loop;
 
+  perform pg_temp.clock_at (interval '0');
   return v_plan;
 end;
 $$;
@@ -15006,6 +15050,10 @@ select
     true
   );
 
+-- 8u: the document below is dated 14 hours after the anchor.
+select
+  pg_temp.clock_at (interval '14 hours');
+
 select
   app.record_purchase (
     pg_catalog.jsonb_build_object (
@@ -15043,6 +15091,9 @@ select
     )
   );
 
+select
+  pg_temp.clock_at (interval '0');
+
 create function pg_temp.measure_flat_sort_purchase () returns text language plpgsql as $$
 declare
   v_at text;
@@ -15050,6 +15101,8 @@ declare
   v_plan text := '';
   v_buffers bigint;
 begin
+  -- 8u rule T1: the document below is dated 13 hours after the anchor.
+  perform pg_temp.clock_at (interval '13 hours');
   select
     to_char (
       (anchor.at + interval '13 hours') at time zone 'UTC',
@@ -15097,6 +15150,7 @@ begin
   exception
     when sqlstate 'P0001' then
       if sqlerrm like 'flat_sort_probe:%' then
+        perform pg_temp.clock_at (interval '0');
         return substr(sqlerrm, length('flat_sort_probe:') + 1);
       end if;
       raise;

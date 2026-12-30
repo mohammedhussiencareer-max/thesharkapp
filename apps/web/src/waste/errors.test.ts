@@ -20,6 +20,7 @@ import {
   syncRunningMessage,
 } from '@/waste/errors';
 import { itemA, itemB } from '@/waste/test-fixtures';
+import { futureTimeMessage, futureTimeServerMessage } from '@/lib/future-time';
 
 describe('waste errors', () => {
   it('already corrected is a known stale write with the 40001 code', () => {
@@ -106,5 +107,13 @@ describe('waste errors', () => {
       genericCatalogError,
     );
     expect(mapWasteError({})).toBe(genericCatalogError);
+  });
+});
+
+describe('a time in the future', () => {
+  it('tells the owner to check the date and hour', () => {
+    expect(
+      mapWasteError({ code: '22023', message: futureTimeServerMessage }),
+    ).toBe(futureTimeMessage);
   });
 });

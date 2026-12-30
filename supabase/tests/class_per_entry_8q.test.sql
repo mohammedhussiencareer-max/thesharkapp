@@ -451,6 +451,9 @@ begin
     perform pg_temp.sell('ord-ahead', '2026-11-09 22:01:00+00', '{"A": 2}', 1);
     perform pg_temp.at('2026-11-09 21:59:30+00');
     perform pg_temp.sell('ord-ahead', '2026-11-09 22:01:00+00', '{"A": 2}', 2, 'canceled');
+    -- The order is due at 22:01 by the ledger clock; until then it waits (8u T4).
+    perform pg_temp.at('2026-11-09 22:01:00+00');
+    perform pg_temp.drain();
     perform pg_temp.at(p_change);
     perform pg_temp.sell('ord-ahead', '2026-11-09 22:01:00+00', p_lines, 3, p_status);
     perform pg_temp.sell('ord-next', p_change - interval '1 hour', '{"A": 1}', 1);

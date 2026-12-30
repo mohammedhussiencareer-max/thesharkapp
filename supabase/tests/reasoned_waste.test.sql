@@ -2,7 +2,7 @@
 begin;
 
 select
-  set_config('app.test_clock', '2026-11-15 12:00:00+00', true);
+  set_config('app.test_clock', '2030-06-02 12:00:00+00', true);
 
 select
   no_plan ();
@@ -919,6 +919,10 @@ where
   item_id = pg_temp.u (4)
   and effective_from = '2030-07-01T00:00:00Z';
 
+-- 8u rule T1: the document below is dated 10 June 10:00.
+select
+  set_config('app.test_clock', '2030-06-10 10:00:00+00', true);
+
 select
   app.record_waste (
     pg_temp.u (130),
@@ -930,6 +934,10 @@ select
       jsonb_build_array(pg_temp.ln (4, '5', 'piece'))
     )
   );
+
+-- 8u rule T1: the document below is dated 5 July 10:00.
+select
+  set_config('app.test_clock', '2030-07-05 10:00:00+00', true);
 
 select
   app.record_waste (
@@ -1947,7 +1955,7 @@ select
         'movement_type',
         'opening',
         'occurred_at',
-        '2030-05-01T00:00:00Z',
+        '2030-06-01T00:00:00Z',
         'quantity',
         1,
         'unit_cost',
@@ -1977,7 +1985,7 @@ select
         'movement_type',
         'purchase',
         'occurred_at',
-        '2030-05-15T00:00:00Z',
+        '2030-06-01T12:00:00Z',
         'quantity',
         2,
         'unit_cost',
@@ -2139,7 +2147,7 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', pg_temp.u(9), 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 1, 'unit_cost', 0.33)
+        'occurred_at', '2030-06-01T00:00:00Z', 'quantity', 1, 'unit_cost', 0.33)
     ))$$,
     'd-s1: 1 kg of fish is bought at 0.33'
   );

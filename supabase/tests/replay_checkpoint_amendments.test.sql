@@ -697,6 +697,8 @@ select
     )
   );
 
+-- 8u rule T1: the purchase below is dated at the pinned clock, the latest time
+-- a document can have.
 select
   app.post_movements (
     jsonb_build_array(
@@ -706,7 +708,7 @@ select
         'movement_type',
         'purchase',
         'occurred_at',
-        '2030-02-01T08:00:00Z',
+        '2026-11-15T12:00:00Z',
         'quantity',
         5,
         'unit_cost',
@@ -793,6 +795,7 @@ select
   );
 
 -- E. A closed purchase wakes an order parked on missing_cost_basis.
+-- 8u: the order is dated before the pinned clock; a later one would not be due.
 insert into
   app.costing_changes (request_id, kind, payload, result)
 values
@@ -825,9 +828,9 @@ insert into
 values
   (
     'c53-shift',
-    '2030-06-01T08:00:00Z',
+    '2026-11-15T08:00:00Z',
     false,
-    '2030-06-01T08:00:00Z'
+    '2026-11-15T08:00:00Z'
   );
 
 select
@@ -835,14 +838,14 @@ select
     'c5300000-0000-4000-8000-000000000301'::uuid,
     'c53-pos',
     '["none"]'::jsonb,
-    '2030-01-01T00:00:00Z',
+    '2026-11-15T12:00:00Z',
     null,
     'none_expected',
     (
       select
         app.pos_base_schedule ('c53-pos', '["none"]'::jsonb) ->> 'token'
     ),
-    null
+    'c53 fixture'
   );
 
 select
@@ -850,14 +853,14 @@ select
     'c5300000-0000-4000-8000-000000000302'::uuid,
     'c53-pos',
     '["none"]'::jsonb,
-    '2030-01-01T00:00:00Z',
+    '2026-11-15T12:00:00Z',
     null,
     '{"none": true}'::jsonb,
     (
       select
         app.packaging_base_schedule ('c53-pos', '["none"]'::jsonb) ->> 'token'
     ),
-    null
+    'c53 fixture'
   );
 
 select
@@ -865,7 +868,7 @@ select
     'c5300000-0000-4000-8000-000000000303'::uuid,
     'c53-pos',
     '["none"]'::jsonb,
-    '2030-01-01T00:00:00Z',
+    '2026-11-15T12:00:00Z',
     null,
     jsonb_build_object(
       'stock_item_id',
@@ -879,21 +882,21 @@ select
       select
         app.pos_base_schedule ('c53-pos', '["none"]'::jsonb) ->> 'token'
     ),
-    null
+    'c53 fixture'
   );
 
 select
   app.set_order_type_packaging (
     'c5300000-0000-4000-8000-000000000304'::uuid,
     'hall',
-    '2030-01-01T00:00:00Z',
+    '2026-11-15T12:00:00Z',
     null,
     '{"none": true}'::jsonb,
     (
       select
         app.packaging_order_type_schedule ('hall') ->> 'token'
     ),
-    null
+    'c53 fixture'
   );
 
 insert into
@@ -939,14 +942,14 @@ values
     'c53-shift',
     'complete',
     'hall',
-    '2030-06-14T10:00:00Z',
+    '2026-11-15T12:00:00Z',
     0,
     0,
     0,
     0,
     0,
     0,
-    '2030-06-14T10:00:00Z',
+    '2026-11-15T12:00:00Z',
     rpad(md5('c53-nocost'), 64, 'a'),
     false
   );
@@ -1005,7 +1008,7 @@ insert into
 values
   (
     'c5300000-0000-4000-8000-000000000004',
-    '2030-01-01T00:00:00Z'
+    '2026-11-15T12:00:00Z'
   );
 
 select

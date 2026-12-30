@@ -6,6 +6,7 @@ import {
   mapPurchaseError,
   permissionMessage,
 } from '@/purchases/errors';
+import { futureTimeMessage, futureTimeServerMessage } from '@/lib/future-time';
 
 describe('mapPurchaseError', () => {
   it('names the item on a back-dated ledger error', () => {
@@ -102,5 +103,13 @@ describe('mapPurchaseError', () => {
     );
     expect(mapPurchaseError({ message: 'boom' })).toBe(genericPurchaseError);
     expect(mapPurchaseError(null)).toBe(genericPurchaseError);
+  });
+});
+
+describe('a time in the future', () => {
+  it('tells the owner to check the date and hour', () => {
+    expect(
+      mapPurchaseError({ code: '22023', message: futureTimeServerMessage }),
+    ).toBe(futureTimeMessage);
   });
 });

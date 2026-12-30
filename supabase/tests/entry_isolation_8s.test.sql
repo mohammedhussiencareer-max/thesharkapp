@@ -606,6 +606,9 @@ begin
     perform pg_temp.at('2026-11-09 21:59:30+00');
   end if;
   perform pg_temp.sell('ord-ahead', '2026-11-09 22:01:00+00', '{"A": 2}', 2, p_status);
+  -- The order is due at 22:01 by the ledger clock; until then it waits (8u T4).
+  perform pg_temp.at('2026-11-09 22:01:00+00');
+  perform pg_temp.drain();
   if p_how <> 'purchase first' then
     perform pg_temp.at(case when p_how = '35 days later' then '2026-12-14 12:00:00+00'::timestamptz else '2026-11-10 12:00:00+00' end);
     perform pg_temp.buy('2026-11-09 22:00:00+00', '{"A": [10, 300]}');
@@ -792,6 +795,8 @@ begin
       if v_rev = 0 or pg_temp.r(p_seed, i, 'move', 3) = 0 then v_oat := v_at; end if;
       v_rev := v_rev + 1;
       perform pg_temp.sell('ord-r', v_oat, jsonb_build_object('A', v_oqty), v_rev, v_ost);
+      -- An order dated ahead is posted when its time has come (8u T4).
+      if v_oat > v_now then perform pg_temp.at(v_oat); end if;
       v_log := v_log || format(' | %s order %s %s at %s', to_char(v_now, 'MM-DD HH24'), v_oqty, v_ost, to_char(v_oat, 'MM-DD HH24:MI'));
     elsif i = 2 or v_op < 7 then
       v_kg := pg_temp.r(p_seed, i, 'wqty', 7);

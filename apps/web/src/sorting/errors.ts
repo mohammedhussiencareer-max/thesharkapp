@@ -1,3 +1,5 @@
+import { futureTimeMessage, futureTimeServerMessage } from '@/lib/future-time';
+
 export const genericSortError = 'حصل خطأ. حاول تاني.';
 
 export const permissionMessage = 'مفيش صلاحية للعملية دي';
@@ -88,6 +90,7 @@ const exactReasons: ReadonlyArray<readonly [string, string]> = [
   ['occurred_at must be a finite timestamp', timeInvalidMessage],
   ['mixed_item_id is required', mixedRequiredMessage],
   ['mixed_item_id must be a uuid', mixedRequiredMessage],
+  [futureTimeServerMessage, futureTimeMessage],
   [phoneMessage, phoneMessage],
 ];
 

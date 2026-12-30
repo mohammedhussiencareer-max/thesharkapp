@@ -549,7 +549,8 @@ declare
   v_bal jsonb;
 begin
   begin
-    perform set_config('app.test_clock', '2026-10-01 12:00:00+00', true);
+    -- 8u rule T1: the last purchase of day 1 is dated 12:30.
+    perform set_config('app.test_clock', '2026-10-01 12:30:00+00', true);
     perform set_config('app.t_change_chosen', '', true);
 
     -- Day 1: (9@80, 9@5, 10@120) with wastes W1=9 (11:00) and W2=9 (12:00)
@@ -656,7 +657,8 @@ begin
     when others then
       if sqlerrm <> 's241_rb' then raise; end if;
   end;
-  perform set_config('app.test_clock', '2026-10-01 08:00:00+00', true);
+  -- 8u rule T1: the blocks below enter documents dated up to 14:30.
+  perform set_config('app.test_clock', '2026-10-01 14:30:00+00', true);
   perform set_config('app.t_change_chosen', '', true);
   insert into t8l_s241_res values (v_audit, v_audit_detail, v_r0, v_v0, v_bal);
 end;

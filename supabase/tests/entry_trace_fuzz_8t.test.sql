@@ -11,7 +11,7 @@ set
   extensions;
 
 select
-  plan (24);
+  plan (40);
 
 select
   set_config('app.test_clock', '2026-10-01 08:00:00+00', true);
@@ -412,7 +412,7 @@ declare
   v_st text;
   v_lines jsonb;
   v_item text;
-  v_kg int;
+  v_kg numeric;
 begin
   for i in 1..9 loop
     v_now := v_now + case
@@ -462,15 +462,22 @@ begin
       v_ops := v_ops || jsonb_build_array(v_doc);
     elsif v_op < 16 then
       v_item := case when pg_temp.r(p_seed, i, 'item', 3) = 0 then 'B' else 'A' end;
-      v_kg := 1 + pg_temp.r(p_seed, i, 'kg', 6);
+      -- Fractions make a late purchase leave a small rest in the middle of a
+      -- line that is stored in two pieces.
+      v_kg := 1 + pg_temp.r(p_seed, i, 'kg', 6)
+        + (array[0, 0.1, 0.35, 0.7])[1 + pg_temp.r(p_seed, i, 'part', 4)];
       if pg_temp.r(p_seed, i, 'late', 2) = 0 then v_at := least(v_at, v_now);
       elsif v_at <= v_now then v_at := v_now;
       end if;
       -- At the very instant of a sale, the one entered first stands first; a
       -- ledger of last words enters them in another order (rule b).
-      if not p_wide then v_at := v_at + interval '1 second'; end if;
-      v_ops := v_ops || jsonb_build_array(jsonb_build_object('k', 'buy', 'wall', v_now, 'at', v_at,
-        'item', v_item, 'qty', v_kg, 'amt', v_kg * (3 + pg_temp.r(p_seed, i, 'price', 60))));
+      if not p_wide then v_at := least(v_at + interval '1 second', v_now + interval '10 minutes'); end if;
+      v_ops := v_ops || jsonb_build_array(jsonb_build_object('k', 'buy',
+        -- The ledger stores no time ahead of its clock (8u): the purchase of the
+        -- next second is written in that second.
+        'wall', case when not p_wide and v_at = v_now + interval '1 second' then v_at else v_now end, 'at', v_at,
+        'item', v_item, 'qty', v_kg, 'amt', round(v_kg * (3 + pg_temp.r(p_seed, i, 'price', 60))
+          + 0.01 * pg_temp.r(p_seed, i, 'cents', 100), 2)));
     elsif v_op < 19 then
       v_at := case when pg_temp.r(p_seed, i, 'atsale', 2) = 0 and cardinality(v_sales) > 0
         then v_sales[1 + pg_temp.r(p_seed, i, 'sale', cardinality(v_sales))]
@@ -782,6 +789,46 @@ begin
 end;
 $$;
 
+-- c (8u). One outflow, one price: more goes out than there is, and a purchase of
+-- a fractional quantity dated before it is entered after it. The books are those
+-- of the purchase entered on time, to the piaster. A small rest left by the
+-- first piece of the outflow is where a price of its own would show.
+create function pg_temp.buy_of (
+  p_seed int,
+  p_k text,
+  p_whole int,
+  p_wall timestamptz,
+  p_at timestamptz
+) returns jsonb language sql immutable as $$
+  select jsonb_build_object('k', 'buy', 'wall', p_wall, 'at', p_at, 'item', 'A', 'qty', q.qty,
+    'amt', round(q.qty * (3 + pg_temp.r(p_seed, 0, p_k || 'price', 60)) + 0.01 * pg_temp.r(p_seed, 0, p_k || 'cents', 100), 2))
+  from (select p_whole + (array[0.1, 0.13, 0.35, 0.7])[1 + pg_temp.r(p_seed, 0, p_k || 'part', 4)] as qty) q;
+$$;
+
+create function pg_temp.rule_c (p_seed int, p_walks boolean default false) returns text language plpgsql as $$
+declare
+  v_first jsonb := pg_temp.buy_of(p_seed, 'first', 1 + pg_temp.r(p_seed, 0, 'n', 5), '2026-10-02 09:00+00', '2026-10-02 08:00+00');
+  v_out jsonb := jsonb_build_object('k', case when pg_temp.r(p_seed, 0, 'k', 2) = 0 then 'order' else 'waste' end, 'id', 'o1',
+    'wall', '2026-10-03T12:00:00+00:00', 'at', '2026-10-03T11:00:00+00:00', 'st', 'complete', 'reason', 'spoilage',
+    'lines', jsonb_build_object('A', 17 + pg_temp.r(p_seed, 0, 'out', 9)));
+  v_on_time jsonb := pg_temp.buy_of(p_seed, 'late', 0, '2026-10-03 10:00+00', '2026-10-03 10:00+00');
+  v_late jsonb := v_on_time || '{"wall": "2026-10-04T09:00:00+00:00"}';
+  v_a jsonb;
+  v_b jsonb;
+  v_bad text;
+begin
+  v_a := pg_temp.state_of(jsonb_build_array(v_first, v_out, v_late), null, p_walks);
+  v_b := pg_temp.state_of(jsonb_build_array(v_first, v_on_time, v_out));
+  v_bad := concat_ws(' | ',
+    nullif('late: ' || (v_a ->> 'wrong'), 'late: '),
+    nullif('on time: ' || (v_b ->> 'wrong'), 'on time: '));
+  if v_bad = '' then
+    v_bad := pg_temp.differences(v_a, v_b, true, 0);
+  end if;
+  return case when v_bad = '' then 'ok' else v_bad end;
+end;
+$$;
+
 -- a: an episode with its own id, a reused id of the story and a waste document;
 -- with and without events between; soon and after the 35 days.
 select
@@ -801,6 +848,15 @@ select
   )
 from
   unnest(array[1, 2, 3, 4, 8, 12, 17, 24, 30, 32, 39, 40]) k (seed);
+
+select
+  is (
+    pg_temp.rule_c (k.seed, k.seed in (2, 5)),
+    'ok',
+    format('[one price] %s', k.seed)
+  )
+from
+  generate_series(1, 16) k (seed);
 
 select
   *

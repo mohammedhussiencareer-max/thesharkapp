@@ -149,6 +149,17 @@ begin
 end;
 $$;
 
+-- 8u rule T1: a document is not dated after the ledger clock. Several sections
+-- pin the clock at noon of one day and enter documents of the next days, so the
+-- pinned clock first moves to the time of the document.
+create function pg_temp.reach (p_at timestamptz) returns void language plpgsql as $$
+begin
+  if p_at > current_setting('app.test_clock')::timestamptz then
+    perform set_config('app.test_clock', p_at::text, true);
+  end if;
+end;
+$$;
+
 create function pg_temp.mk_item (
   p_id uuid,
   p_name text,
@@ -175,6 +186,7 @@ create function pg_temp.open_item (
   p_qty numeric,
   p_unit_cost numeric
 ) returns uuid language sql as $$
+  select pg_temp.reach (p_at);
   select app.record_opening_stock (
     p_at,
     jsonb_build_array(jsonb_build_object(
@@ -192,6 +204,7 @@ create function pg_temp.buy (
   p_qty numeric,
   p_amount_paid numeric
 ) returns uuid language sql as $$
+  select pg_temp.reach (p_at);
   select app.record_purchase (jsonb_build_object(
     'request_id', gen_random_uuid (),
     'purchased_at', p_at,
@@ -211,6 +224,7 @@ create function pg_temp.waste_doc (
   p_pred bigint default null,
   p_expl text default null
 ) returns bigint language sql as $$
+  select pg_temp.reach (p_at::timestamptz);
   select (app.record_waste (
     gen_random_uuid (),
     case
@@ -682,6 +696,9 @@ select
   pg_temp.pin_time ('2026-11-11 12:00:00+00');
 
 select
+  pg_temp.reach ('2026-11-11T10:00:00Z');
+
+select
   app.record_sort (
     jsonb_build_object(
       'request_id',
@@ -902,6 +919,9 @@ select
 -- mixed is at 0/0 after the closed sort and output holds 5/90.
 select
   pg_temp.pin_time ('2026-12-25 10:00:00+00');
+
+select
+  pg_temp.reach ('2026-11-11T10:00:00Z');
 
 select
   app.record_sort (
@@ -1177,6 +1197,9 @@ select
   pg_temp.pin_time ('2026-10-02 12:00:00+00');
 
 select
+  pg_temp.reach ('2026-10-02T08:00:00Z');
+
+select
   app.record_sort (
     jsonb_build_object(
       'request_id',
@@ -1210,6 +1233,9 @@ select
     5,
     50
   );
+
+select
+  pg_temp.reach ('2026-10-04T08:00:00Z');
 
 select
   app.record_sort (
@@ -1578,6 +1604,9 @@ select
   pg_temp.pin_time ('2026-11-11 12:00:00+00');
 
 select
+  pg_temp.reach ('2026-11-11T08:00:00Z');
+
+select
   app.record_sort (
     jsonb_build_object(
       'request_id',
@@ -1611,6 +1640,9 @@ select
     5,
     50
   );
+
+select
+  pg_temp.reach ('2026-11-13T08:00:00Z');
 
 select
   app.record_sort (
@@ -1863,6 +1895,9 @@ select
   pg_temp.pin_time ('2026-11-11 12:00:00+00');
 
 select
+  pg_temp.reach ('2026-11-11T08:00:00Z');
+
+select
   app.record_sort (
     jsonb_build_object(
       'request_id',
@@ -1887,6 +1922,9 @@ select
 
 select
   pg_temp.pin_time ('2026-11-12 12:00:00+00');
+
+select
+  pg_temp.reach ('2026-11-12T08:00:00Z');
 
 select
   app.record_sort (
@@ -2441,6 +2479,9 @@ select
   pg_temp.pin_time ('2026-11-16 10:00:00+00');
 
 select
+  pg_temp.reach ('2026-10-02T10:00:00Z');
+
+select
   app.record_sort (
     jsonb_build_object(
       'request_id',
@@ -2470,6 +2511,9 @@ select
   );
 
 select
+  pg_temp.reach ('2026-10-02T10:00:00Z');
+
+select
   app.record_sort (
     jsonb_build_object(
       'request_id',
@@ -2497,6 +2541,9 @@ select
       )
     )
   );
+
+select
+  pg_temp.reach ('2026-10-02T10:00:00Z');
 
 select
   app.record_sort (
@@ -3121,6 +3168,9 @@ select
 -- Day 85: Day 46 return is FROZEN (< window_start). Post a VALID CLOSED sort via PUBLIC app.record_sort!
 select
   pg_temp.pin_time ('2026-12-25 10:00:00+00');
+
+select
+  pg_temp.reach ('2026-11-17T10:00:00Z');
 
 select
   app.record_sort (
@@ -8745,6 +8795,9 @@ select
 
 -- Sort 10 kg mixed into 3/3/3 sizes + 1 kg loss (tests piaster remainder on last output!).
 select
+  pg_temp.reach ('2026-11-05T10:00:00Z');
+
+select
   app.record_sort (
     jsonb_build_object(
       'request_id',
@@ -9044,6 +9097,9 @@ select
   );
 
 select
+  pg_temp.reach ('2026-10-02T08:00:00Z');
+
+select
   app.record_sort (
     jsonb_build_object(
       'request_id',
@@ -9107,6 +9163,9 @@ select
     9,
     0
   );
+
+select
+  pg_temp.reach ('2026-10-02T08:00:00Z');
 
 select
   app.record_sort (

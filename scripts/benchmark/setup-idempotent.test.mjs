@@ -113,7 +113,7 @@ test('startup metadata queries return empty with no SQL errors when metadata tab
 
 test('benchmark setup can run again after a committed fixture', async () => {
   const anchor = await psql(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   await psql(setupSql(anchor));
   await psql(setupSql(anchor));
@@ -129,7 +129,7 @@ test('benchmark setup can run again after a committed fixture', async () => {
 
 test('resume reuses an unprocessed late fixture', async () => {
   const anchor = await psql(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const history = {
     name: 'idempotent-late',
@@ -160,7 +160,7 @@ on conflict (id) do nothing;
 
 test('resume creates a fresh late order after the previous one posted', async () => {
   const anchor = await psql(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const history = {
     name: 'idempotent-posted',
@@ -223,7 +223,7 @@ where input.order_id = '${history.prefix}-late';
 
 test('--resume refuses after committed measurement fixtures', async () => {
   const anchor = await psql(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const history = {
     name: 'resume-guard',
@@ -776,7 +776,7 @@ test('resume metadata tables live in a non-exposed private schema with API-role 
 
 test('sort build interruption between history commit and suffix commit is resumable', async () => {
   const anchor = await psql(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const history = {
     name: 'interrupted suffix sorts',
@@ -820,7 +820,7 @@ test('sort build interruption between history commit and suffix commit is resuma
 
 test('sort acceptance checks the committed suffix and reports the cut used by the RPC', async () => {
   const anchor = await psql(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const history = {
     name: 'acceptance test sorts',
@@ -885,7 +885,7 @@ test('sort acceptance checks the committed suffix and reports the cut used by th
 
 test('order day-end stop rolls back the last order with its count so resume writes the anchor', async () => {
   const anchor = await psql(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const history = {
     name: 'atomic-day-count',
@@ -963,10 +963,10 @@ test('order day-end stop rolls back the last order with its count so resume writ
 
 test('sort build resumed after Cairo midnight reuses the persisted build anchor', async () => {
   const todayAnchor = await psql(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const prevDayAnchor = await psql(
-    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '2 days') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const history = {
     name: 'cross-midnight sorts',
@@ -1040,7 +1040,7 @@ test('sort build resumed after Cairo midnight reuses the persisted build anchor'
 
 test('resume metadata tables are not in public and deny API-role read and write access', async () => {
   const prevDayAnchor = await psql(
-    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '2 days') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   const history = {
     name: 'cross-midnight sorts',
@@ -1231,7 +1231,7 @@ test('benchmark CLI refuses committed measurements before sort skip or --skip-bu
 
 test('benchmark CLI refuses full --resume when committed sort results failed the sort gate', async () => {
   const anchor = await psql(
-    `select to_char((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
+    `select to_char(((date_trunc('day', pg_catalog.clock_timestamp() at time zone 'Africa/Cairo') - interval '1 day') at time zone 'Africa/Cairo'), 'YYYY-MM-DD HH24:MI:SSOF');`,
   );
   await psql(setupSql(anchor));
   // Mark order build started and commit all 3 sort purchases with a failing 2-year
