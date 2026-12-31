@@ -111,6 +111,7 @@ function idOf(result, label) {
 
 async function main() {
   container = await containerName();
+  // Three past days: no document may be dated after the ledger clock.
   const clock = await psql(`
 select
   to_char(day + interval '11 hours', 'YYYY-MM-DD HH24:MI:SS+00'),
@@ -120,7 +121,7 @@ select
   to_char((day + interval '2 days 20 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
   to_char(day + interval '2 days 9 hours', 'YYYY-MM-DD HH24:MI:SS+00')
 from (
-  select date_trunc('day', clock_timestamp() at time zone 'Africa/Cairo')
+  select (date_trunc('day', clock_timestamp() at time zone 'Africa/Cairo') - interval '3 days')
     at time zone 'Africa/Cairo' as day
 ) cairo;
 `);
