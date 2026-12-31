@@ -2479,14 +2479,14 @@ isOneToOne: false
                   ]
                 },"waste_documents": {
                   Row: {
-                    "actor": string,"batch_id": string | null,"created_at": string,"event_position": number,"explanation": string | null,"id": number,"is_void": boolean,"occurred_at": string,"predecessor_id": number | null,"reason_code": string,"request_id": string,"retire_batch_id": string | null,"shift_id": string | null
+                    "actor": string,"batch_id": string | null,"created_at": string,"event_position": number,"explanation": string | null,"id": number,"is_void": boolean,"occurred_at": string,"predecessor_id": number | null,"reason_code": string,"replaced_values": Json | null,"request_id": string,"retire_batch_id": string | null,"shift_id": string | null
                   }
                   ComputedFields: never
                   Insert: {
-                    "actor": string,"batch_id"?: string | null,"created_at"?: string,"event_position": number,"explanation"?: string | null,"id"?: never,"is_void"?: boolean,"occurred_at": string,"predecessor_id"?: number | null,"reason_code": string,"request_id": string,"retire_batch_id"?: string | null,"shift_id"?: string | null
+                    "actor": string,"batch_id"?: string | null,"created_at"?: string,"event_position": number,"explanation"?: string | null,"id"?: never,"is_void"?: boolean,"occurred_at": string,"predecessor_id"?: number | null,"reason_code": string,"replaced_values"?: Json | null,"request_id": string,"retire_batch_id"?: string | null,"shift_id"?: string | null
                   }
                   Update: {
-                    "actor"?: string,"batch_id"?: string | null,"created_at"?: string,"event_position"?: number,"explanation"?: string | null,"id"?: never,"is_void"?: boolean,"occurred_at"?: string,"predecessor_id"?: number | null,"reason_code"?: string,"request_id"?: string,"retire_batch_id"?: string | null,"shift_id"?: string | null
+                    "actor"?: string,"batch_id"?: string | null,"created_at"?: string,"event_position"?: number,"explanation"?: string | null,"id"?: never,"is_void"?: boolean,"occurred_at"?: string,"predecessor_id"?: number | null,"reason_code"?: string,"replaced_values"?: Json | null,"request_id"?: string,"retire_batch_id"?: string | null,"shift_id"?: string | null
                   }
                   Relationships: [
                     {
@@ -3182,7 +3182,7 @@ isOneToOne: true
 { Args: { "p_at": string,"p_bucket": string,"p_item_id": string,"p_movement_id": number,"p_operation_id": number,"p_pos": number,"p_report_class": string,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
                            },
 "entry_position":
-{ Args: { "p_first_position": number,"p_fresh_position": number,"p_keeps_first": boolean }; Returns: number
+{ Args: { "p_first_position": number,"p_fresh_position": number,"p_item_id": string,"p_posted_before": boolean,"p_source_id": string,"p_source_kind": string }; Returns: number
                            },
 "expand_recipe":
 { Args: { "p_at": string,"p_output_qty": number,"p_output_unit": string,"p_recipe_id": string }; Returns: Json
@@ -3374,9 +3374,6 @@ isOneToOne: true
               "lines_covered": number,"lines_denom": number,"ready": number
             }[]
                            },
-"order_entry_remains":
-{ Args: { "p_item_id": string,"p_order_id": string }; Returns: boolean
-                           },
 "order_processing_input_id":
 { Args: { "p_order_id": string }; Returns: number
                            },
@@ -3393,6 +3390,11 @@ isOneToOne: true
 "owner_reversal_settlement_splits":
 { Args: { "p_movement_id": number }; Returns: {
               "amount": number,"bucket": string
+            }[]
+                           },
+"owner_waste_chain_value":
+{ Args: { "p_document_id": number }; Returns: {
+              "amount": number,"item_id": string
             }[]
                            },
 "packaging_apply":
@@ -3994,6 +3996,11 @@ isOneToOne: true
                            },
 "retry_accounting_work":
 { Args: { "p_order_id": string }; Returns: Json
+                           },
+"revision_entry":
+{ Args: { "p_closed_bucket": string,"p_movement_type": Database["app"]['Enums']["movement_type"],"p_posting_bucket": string,"p_split_amount": number,"p_split_bucket": string,"p_target_closed_bucket": string,"p_target_type": Database["app"]['Enums']["movement_type"],"p_total_cost": number }; Returns: {
+              "amount": number,"bucket": string,"is_closed": boolean
+            }[]
                            },
 "round_order_requirements":
 { Args: { "p_exact": Json }; Returns: Json

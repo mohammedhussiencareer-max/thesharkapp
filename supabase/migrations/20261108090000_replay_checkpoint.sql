@@ -2788,7 +2788,8 @@ begin
 
   -- Only the holder of the ledger lock decides anything with it.
   -- While the ledger has no posting, an instant more than 60 days ahead of this
-  -- reading came from a wrong clock: nothing posted depends on it, so it goes.
+  -- reading, or a window border of a later day, came from a wrong clock: nothing
+  -- posted depends on it, so it goes.
   if exists (
     select 1
     from pg_catalog.pg_locks held
@@ -2800,13 +2801,17 @@ begin
       and held.objid = (7342750000000000001::bigint & 4294967295::bigint)::oid
   ) then
     -- Asked first: the ledger tables are looked at only when it is so.
+    -- The border is compared by Cairo dates: a count dated back keeps an
+    -- instant of the right day while its border comes from the wrong clock, and
+    -- a border ahead of this reading's refuses every posting.
     if exists (
       select 1 from app.accounting_window_watermark w
       where w.last_instant > v_at + interval '60 days'
+        or (w.window_start at time zone 'Africa/Cairo')::date
+          > (app.restatement_window_start (v_at) at time zone 'Africa/Cairo')::date
     ) then
       delete from app.accounting_window_watermark w
-      where w.last_instant > v_at + interval '60 days'
-        and not exists (select 1 from app.stock_movements)
+      where not exists (select 1 from app.stock_movements)
         and not exists (select 1 from app.opening_stocks);
     end if;
 
@@ -22110,47 +22115,71 @@ begin
 end;
 $$;
 
--- Rule E (round 8x), one for orders and documents: what stands of an item keeps
--- its position. Anything else is a new entry and takes a fresh one, except
--- where no earlier entry of the item can be met in the ledger: the source's
--- first posting, and an order whose earlier rows of the item were all taken back
--- by reversal (an incomplete spell), which keep the order's own position.
+-- Rule E (round 8y), one for orders and documents, decided by the item alone
+-- (what stands of it is handled by standing_position before this is asked):
+--   the source has posted nothing yet: the source's own position;
+--   the item was posted, every physical row of it was reversed and nothing of it
+--     is recognized through closed rows: the position of its own last entry, as
+--     if it had never left;
+--   anything else (never posted in a source that has posted, or rows of it
+--     remain): a new entry, a fresh position.
 create function app.entry_position (
-  p_keeps_first boolean,
+  p_source_kind text,
+  p_source_id text,
+  p_item_id uuid,
+  p_posted_before boolean,
   p_first_position bigint,
   p_fresh_position bigint
-) returns bigint language sql immutable
-set
-  search_path = '' as $$
-  select case when p_keeps_first then p_first_position else p_fresh_position end;
-$$;
-
-comment on function app.entry_position (boolean, bigint, bigint) is 'Private. The event position of a new entry of a source.';
-
--- True when rows of an earlier entry of this item of an order are still in the
--- ledger: posted and never reversed (returned through closed rows, say).
-create function app.order_entry_remains (p_order_id text, p_item_id uuid) returns boolean language sql stable security definer
+) returns bigint language sql stable security definer
 set
   search_path = ''
 set
   enable_seqscan = off as $$
-  select exists (
-    select 1
+  with own as (
+    select sm.id, sm.event_position
     from app.order_cost_movement_links l
     join app.stock_movements sm on sm.id = l.movement_id
-    where l.order_id = p_order_id
+    where p_source_kind = 'order'
+      and l.order_id = p_source_id
       and sm.item_id = p_item_id
       and sm.movement_type in ('sale'::app.movement_type, 'waste'::app.movement_type)
+    union all
+    select sm.id, sm.event_position
+    from app.accounting_piece_keys k
+    join app.stock_movements sm on sm.id = k.movement_id
+    where p_source_kind = 'waste'
+      and k.source_kind = 'waste'
+      and k.source_id = p_source_id
+      and k.item_id = p_item_id
+      and sm.movement_type = 'waste'::app.movement_type
+  )
+  select case
+    when not p_posted_before then p_first_position
+    when exists (select 1 from own)
       and not exists (
         select 1
-        from app.stock_movements rev
-        where rev.reverses_movement_id = sm.id
-          and rev.reverses_movement_id is not null
+        from own
+        where not exists (
+          select 1
+          from app.stock_movements rev
+          where rev.reverses_movement_id = own.id
+            and rev.reverses_movement_id is not null
+        )
       )
-  );
+      and not exists (
+        select 1
+        from app.recognized_contribution c
+        where c.source_kind = p_source_kind
+          and c.source_id = p_source_id
+          and c.item_id = p_item_id
+          and (c.quantity <> 0 or c.amount <> 0)
+      )
+    then (select coalesce(own.event_position, own.id) from own order by own.id desc limit 1)
+    else p_fresh_position
+  end;
 $$;
 
-comment on function app.order_entry_remains (text, uuid) is 'Private. True when an earlier entry of the item of an order is still in the ledger.';
+comment on function app.entry_position (text, text, uuid, boolean, bigint, bigint) is 'Private. The event position of a new entry of an item of an order or a waste document.';
 
 create function app.standing_position (p_movement_ids bigint[], p_item_id uuid) returns bigint language sql stable security definer
 set
@@ -22195,8 +22224,7 @@ $$;
 
 comment on function app.source_closed_items (text, text, bigint[], timestamptz) is 'Private. The standing items of a source whose correction goes through closed rows.';
 
-revoke all on function app.entry_position (boolean, bigint, bigint),
-app.order_entry_remains (text, uuid),
+revoke all on function app.entry_position (text, text, uuid, boolean, bigint, bigint),
 app.standing_position (bigint[], uuid),
 app.source_closed_items (text, text, bigint[], timestamptz)
 from
@@ -23472,8 +23500,7 @@ begin
             v_event
           );
 
-          -- Rule N: as for a waste document. Only the first posting of an order
-          -- takes the order's own position for every item.
+          -- Rule E: as for a waste document, decided by each item alone.
           v_new_event := pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'));
 
           select pg_catalog.jsonb_agg(
@@ -23482,8 +23509,11 @@ begin
               coalesce(
                 app.standing_position (v_retire_ids, (line.value ->> 'item_id')::uuid),
                 app.entry_position (
-                  v_owner_id is null
-                  and not app.order_entry_remains (p_order_id, (line.value ->> 'item_id')::uuid),
+                  'order',
+                  p_order_id,
+                  (line.value ->> 'item_id')::uuid,
+                  -- The links of this posting are written after it.
+                  exists (select 1 from app.order_cost_movement_links l where l.order_id = p_order_id),
                   v_event,
                   v_new_event
                 )
@@ -25122,6 +25152,7 @@ declare
   v_item uuid;
   v_start timestamptz;
   v_obs timestamptz;
+  v_zero boolean;
   v_move_open timestamptz;
   v_open timestamptz;
   v_new_open timestamptz;
@@ -25140,8 +25171,8 @@ begin
     from
       pg_catalog.unnest(p_item_ids) as t (item_id)
   loop
-    select o.observed_at
-    into v_obs
+    select o.observed_at, o.explicit_zero
+    into v_obs, v_zero
     from app.inventory_opening_observations o
     where o.item_id = v_item;
 
@@ -25154,7 +25185,12 @@ begin
       sm.item_id = v_item
       and sm.movement_type = 'opening';
 
-    v_open := greatest(v_start, v_obs, v_move_open);
+    -- An item that started at zero has its own floor, its first movement when
+    -- that is earlier than the stock start (greatest ignores nulls).
+    v_open := case
+      when v_zero then coalesce(v_move_open, v_obs)
+      else greatest(v_start, v_obs, v_move_open)
+    end;
 
     -- A stored opening / observation / activation stock start is the floor.
     -- A pending opening supplies one only before activation when the item has none yet.
@@ -26856,11 +26892,19 @@ begin
       using errcode = '22023';
   end if;
 
+  -- Without any opening line, what was entered before (a purchase of the only
+  -- item, say) starts from zero: an opening could not be recorded any more.
   if not exists (
     select
       1
     from
       app.opening_stock_lines
+  )
+  and not exists (
+    select
+      1
+    from
+      app.stock_movements
   ) then
     raise exception 'a positive opening is required'
       using errcode = '22023';
@@ -26877,17 +26921,6 @@ begin
       count(*) > 1
   ) then
     raise exception 'repeated opening'
-      using errcode = '22023';
-  end if;
-
-  if exists (
-    select
-      1
-    from
-      pg_catalog.unnest (p_explicit_zero_item_ids) z (item_id)
-      join app.stock_movements sm on sm.item_id = z.item_id
-  ) then
-    raise exception 'explicit zero item has movements'
       using errcode = '22023';
   end if;
 
@@ -26989,6 +27022,16 @@ begin
     app.opening_stocks os
     join app.opening_stock_lines line on line.opening_id = os.id;
 
+  -- No opening at all: the stock starts with the first movement, or with the
+  -- window when that one is older than it.
+  if v_start is null then
+    select
+      greatest (min(sm.occurred_at), app.restatement_window_start ())
+    into v_start
+    from
+      app.stock_movements sm;
+  end if;
+
   if v_start < app.restatement_window_start () then
     raise exception 'stock start is before the restatement window'
       using errcode = '22023';
@@ -27042,8 +27085,20 @@ begin
     earliest.opening_id is null,
     earliest.opening_id,
     earliest.line_no,
+    -- Zero at the start: before its first movement, if that one is earlier
+    -- than the stock start.
     case
-      when earliest.opening_id is null then v_start
+      when earliest.opening_id is null then least (
+        v_start,
+        (
+          select
+            min(sm.occurred_at)
+          from
+            app.stock_movements sm
+          where
+            sm.item_id = si.id
+        )
+      )
       else earliest.occurred_at
     end
   from
@@ -29891,6 +29946,170 @@ grant
 execute on function app.owner_reversal_settlement_splits (bigint) to authenticated,
 service_role;
 
+-- ----------------------------------------------------------------------------
+-- One resolution of a period revision into profit lines (round 8y), for the two
+-- shift readers and for the effect that a receipt names: a split reversal is
+-- read per split, else the movement's posting bucket, closed bucket or type, and
+-- for an old cost adjustment the type of the movement it adjusts.
+-- No SET clause and not SECURITY DEFINER, so that it is inlined; it reads no
+-- table and every name in it is qualified.
+-- ----------------------------------------------------------------------------
+create function app.revision_entry (
+  p_split_bucket text,
+  p_split_amount numeric,
+  p_posting_bucket text,
+  p_movement_type app.movement_type,
+  p_closed_bucket text,
+  p_total_cost numeric,
+  p_target_type app.movement_type,
+  p_target_closed_bucket text
+) returns table (bucket text, amount numeric, is_closed boolean) language sql immutable as $$
+  select
+    case
+      when p_split_bucket is not null then case
+        when p_split_bucket in ('cogs', 'waste', 'count', 'inventory') then p_split_bucket
+      end
+      when p_posting_bucket is not null then case
+        when p_posting_bucket in ('cogs', 'waste', 'count', 'inventory') then p_posting_bucket
+      end
+      when p_movement_type = 'closed_period'::app.movement_type then case
+        when p_closed_bucket in ('cogs', 'waste', 'count', 'inventory') then p_closed_bucket
+      end
+      when p_movement_type in ('sale'::app.movement_type, 'sale_reversal'::app.movement_type) then 'cogs'
+      when p_movement_type in (
+        'waste'::app.movement_type,
+        'waste_reversal'::app.movement_type,
+        'sort_loss'::app.movement_type
+      ) then 'waste'
+      when p_movement_type in (
+        'count_adjustment'::app.movement_type,
+        'count_compensation'::app.movement_type
+      ) then 'count'
+      else case
+        when p_target_type in ('sale'::app.movement_type, 'sale_reversal'::app.movement_type) then 'cogs'
+        when p_target_type in (
+          'waste'::app.movement_type,
+          'waste_reversal'::app.movement_type,
+          'sort_loss'::app.movement_type
+        ) then 'waste'
+        when p_target_type in (
+          'count_adjustment'::app.movement_type,
+          'count_compensation'::app.movement_type
+        ) then 'count'
+        when p_target_type = 'closed_period'::app.movement_type then case
+          when p_target_closed_bucket in ('cogs', 'waste', 'count', 'inventory') then p_target_closed_bucket
+        end
+      end
+    end,
+    coalesce(p_split_amount, p_total_cost),
+    (
+      p_split_bucket is null
+      and p_movement_type = 'closed_period'::app.movement_type
+    );
+$$;
+
+comment on function app.revision_entry (
+  text,
+  numeric,
+  text,
+  app.movement_type,
+  text,
+  numeric,
+  app.movement_type,
+  text
+) is 'Pure. The profit line, amount and closed flag of one period revision (or of one split of a reversal).';
+
+revoke all on function app.revision_entry (
+  text,
+  numeric,
+  text,
+  app.movement_type,
+  text,
+  numeric,
+  app.movement_type,
+  text
+)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+grant
+execute on function app.revision_entry (
+  text,
+  numeric,
+  text,
+  app.movement_type,
+  text,
+  numeric,
+  app.movement_type,
+  text
+) to authenticated,
+service_role;
+
+-- The receipt of a decision or a document reads the revisions of its two batches
+-- the way the shift readers do. Stock quantity and value stay plain sums over the
+-- movements, so that expanded splits cannot multiply them.
+create or replace function app.disposition_effect (p_retire uuid, p_post uuid) returns table (
+  stock_qty_delta numeric,
+  stock_value_delta numeric,
+  cogs_cost_delta numeric,
+  waste_cost_delta numeric,
+  profit_delta numeric
+) language sql stable security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+  with
+    stock as (
+      select
+        coalesce(sum(sm.quantity), 0) as qty,
+        coalesce(sum(sm.total_cost), 0) as value
+      from
+        app.stock_movements sm
+      where
+        sm.batch_id in (p_retire, p_post)
+    ),
+    profit as (
+      select
+        coalesce(sum(entry.amount) filter (where entry.bucket = 'cogs'), 0) as cogs,
+        coalesce(sum(entry.amount) filter (where entry.bucket = 'waste'), 0) as waste,
+        coalesce(sum(entry.amount) filter (where entry.bucket in ('cogs', 'waste', 'count')), 0) as total
+      from
+        app.period_revisions revision
+        join app.stock_movements movement on movement.id = revision.source_movement_id
+        left join app.stock_movements legacy_target on legacy_target.id = movement.adjusts_movement_id
+        and movement.movement_type = 'cost_adjustment'::app.movement_type
+        and movement.posting_bucket is null
+        and movement.settlement_event_id is null
+        and movement.dependent_operation_id is null
+        left join app.reversal_settlement_splits split on split.reversal_movement_id = movement.id
+        cross join lateral app.revision_entry (
+          split.bucket,
+          split.amount,
+          movement.posting_bucket,
+          movement.movement_type,
+          movement.closed_bucket,
+          movement.total_cost,
+          legacy_target.movement_type,
+          legacy_target.closed_bucket
+        ) entry
+      where
+        revision.cause_batch_id in (p_retire, p_post)
+    )
+  select
+    stock.qty,
+    stock.value,
+    - profit.cogs,
+    - profit.waste,
+    profit.total
+  from
+    stock,
+    profit;
+$$;
+
 create or replace view app.accounting_revision_differences
 with
   (security_invoker = true) as
@@ -30019,51 +30238,15 @@ with
         from
           app.owner_reversal_settlement_splits (movement.id) split
       ) split on true
-      cross join lateral (
-        select
-          case
-            when split.bucket is not null then case
-              when split.bucket in ('cogs', 'waste', 'count', 'inventory') then split.bucket
-            end
-            when movement.posting_bucket is not null then case
-              when movement.posting_bucket in ('cogs', 'waste', 'count', 'inventory') then movement.posting_bucket
-            end
-            when movement.movement_type = 'closed_period'::app.movement_type then case
-              when movement.closed_bucket in ('cogs', 'waste', 'count', 'inventory') then movement.closed_bucket
-            end
-            when movement.movement_type in (
-              'sale'::app.movement_type,
-              'sale_reversal'::app.movement_type
-            ) then 'cogs'
-            when movement.movement_type in (
-              'waste'::app.movement_type,
-              'waste_reversal'::app.movement_type,
-              'sort_loss'::app.movement_type
-            ) then 'waste'
-            when movement.movement_type in (
-              'count_adjustment'::app.movement_type,
-              'count_compensation'::app.movement_type
-            ) then 'count'
-            when legacy_target.id is not null then case legacy_target.movement_type
-              when 'sale'::app.movement_type then 'cogs'
-              when 'sale_reversal'::app.movement_type then 'cogs'
-              when 'waste'::app.movement_type then 'waste'
-              when 'waste_reversal'::app.movement_type then 'waste'
-              when 'sort_loss'::app.movement_type then 'waste'
-              when 'count_adjustment'::app.movement_type then 'count'
-              when 'count_compensation'::app.movement_type then 'count'
-              when 'closed_period'::app.movement_type then case
-                when legacy_target.closed_bucket in ('cogs', 'waste', 'count', 'inventory') then legacy_target.closed_bucket
-              end
-              else null
-            end
-            else null
-          end as bucket,
-          coalesce(split.amount, movement.total_cost) as amount,
-          (
-            split.bucket is null
-            and movement.movement_type = 'closed_period'::app.movement_type
-          ) as is_closed
+      cross join lateral app.revision_entry (
+        split.bucket,
+        split.amount,
+        movement.posting_bucket,
+        movement.movement_type,
+        movement.closed_bucket,
+        movement.total_cost,
+        legacy_target.movement_type,
+        legacy_target.closed_bucket
       ) entry
       left join receipts receipt on receipt.batch_id = revision.cause_batch_id
     where
@@ -30787,38 +30970,15 @@ begin
                   where
                     split.reversal_movement_id = movement.id
                 ) split on true
-                cross join lateral (
-                  select
-                    case
-                      when split.bucket is not null then
-                        case when split.bucket in ('cogs', 'waste', 'count', 'inventory') then split.bucket end
-                      when movement.posting_bucket is not null then
-                        case when movement.posting_bucket in ('cogs', 'waste', 'count', 'inventory') then movement.posting_bucket end
-                      when movement.movement_type = 'closed_period'::app.movement_type then
-                        case when movement.closed_bucket in ('cogs', 'waste', 'count', 'inventory') then movement.closed_bucket end
-                      when movement.movement_type in ('sale'::app.movement_type, 'sale_reversal'::app.movement_type) then 'cogs'
-                      when movement.movement_type in ('waste'::app.movement_type, 'waste_reversal'::app.movement_type, 'sort_loss'::app.movement_type) then 'waste'
-                      when movement.movement_type in ('count_adjustment'::app.movement_type, 'count_compensation'::app.movement_type) then 'count'
-                      when legacy_target.id is not null then
-                        case legacy_target.movement_type
-                          when 'sale'::app.movement_type then 'cogs'
-                          when 'sale_reversal'::app.movement_type then 'cogs'
-                          when 'waste'::app.movement_type then 'waste'
-                          when 'waste_reversal'::app.movement_type then 'waste'
-                          when 'sort_loss'::app.movement_type then 'waste'
-                          when 'count_adjustment'::app.movement_type then 'count'
-                          when 'count_compensation'::app.movement_type then 'count'
-                          when 'closed_period'::app.movement_type then
-                            case when legacy_target.closed_bucket in ('cogs', 'waste', 'count', 'inventory') then legacy_target.closed_bucket end
-                          else null
-                        end
-                      else null
-                    end as bucket,
-                    coalesce(split.amount, movement.total_cost) as amount,
-                    (
-                      split.bucket is null
-                      and movement.movement_type = 'closed_period'::app.movement_type
-                    ) as is_closed
+                cross join lateral app.revision_entry (
+                  split.bucket,
+                  split.amount,
+                  movement.posting_bucket,
+                  movement.movement_type,
+                  movement.closed_bucket,
+                  movement.total_cost,
+                  legacy_target.movement_type,
+                  legacy_target.closed_bucket
                 ) entry
                 left join receipts receipt on receipt.batch_id = revision.cause_batch_id
               where
@@ -36592,6 +36752,7 @@ declare
   v_item_row record;
   v_comp record;
   v_uw_chain uuid;
+  v_replaced jsonb;
 begin
   if coalesce(app.is_owner (), false) is not true then
     raise exception 'insufficient_privilege'
@@ -36888,6 +37049,14 @@ begin
     join app.stock_movements sm on sm.id = wm.movement_id
     where wm.document_id = any (coalesce(v_chain_doc_ids, '{}'::bigint[]))
       and app.source_movement_is_living ('waste', v_root::text, sm.item_id, sm.id);
+
+    -- What the replaced document is worth now, before anything moves: the value
+    -- that app.waste_history keeps showing for it.
+    select
+      coalesce(pg_catalog.jsonb_object_agg(w.item_id, w.amount), '{}'::jsonb)
+    into v_replaced
+    from
+      app.owner_waste_chain_value (v_pred) w;
   end if;
 
   if v_void then
@@ -36896,8 +37065,12 @@ begin
     v_expl := v_prev.explanation;
     v_shift := v_prev.shift_id;
   else
-    -- Rule T. The request hash above stays on the sent time.
-    v_at := app.ledger_document_time (v_at);
+    -- Rule T. The request hash above stays on the sent time. A time that is
+    -- already stored (a correction that keeps the predecessor's) was normalized
+    -- when it was stored and is not normalized again.
+    if v_pred is null or v_at is distinct from v_prev.occurred_at then
+      v_at := app.ledger_document_time (v_at);
+    end if;
     v_shift := app.resolve_shift_id (v_at);
 
     for v_elem, v_ord in
@@ -37385,8 +37558,8 @@ begin
   if not v_void
   and not v_closed_waste
   and pg_catalog.jsonb_array_length(v_engine_res) > 0 then
-    -- Rule N: an item with nothing standing in the document is a new entry and
-    -- takes a new position; a standing one keeps the position it stands at.
+    -- Rule E: a standing item keeps the position it stands at; for the others
+    -- app.entry_position decides, by the item alone.
     v_new_event := pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'));
 
     -- A line with the same item, time and base quantity as before reposts each previous piece, in order.
@@ -37437,7 +37610,7 @@ begin
           'event_position',
           coalesce(
             app.standing_position (v_phys_retire_ids, req.item_id::uuid),
-            app.entry_position (v_pred is null, v_event, v_new_event)
+            app.entry_position ('waste', v_root::text, req.item_id::uuid, v_pred is not null, v_event, v_new_event)
           )
         )
         order by
@@ -37588,7 +37761,8 @@ begin
       event_position,
       batch_id,
       retire_batch_id,
-      actor
+      actor,
+      replaced_values
     )
   overriding system value
   values
@@ -37604,7 +37778,8 @@ begin
       v_event,
       v_batch,
       v_retire_batch,
-      auth.uid ()
+      auth.uid (),
+      v_replaced
     );
 
   insert into
@@ -37793,6 +37968,156 @@ end;
 $$;
 
 comment on function app.record_waste (uuid, jsonb) is 'Owner only. A correction or cancellation of a waste document dated before the window posts the contribution difference and leaves the original rows. An in-window correction still retires and reposts.';
+
+-- ----------------------------------------------------------------------------
+-- What a waste document is worth (round 8y): one source, what the ledger has
+-- recognized for the chain per item. A document keeps lines that an earlier one
+-- posted, and lines that are recognized through closed rows alone, so its own
+-- movements say nothing about its value.
+-- ----------------------------------------------------------------------------
+alter table app.waste_documents
+add column replaced_values jsonb;
+
+comment on column app.waste_documents.replaced_values is 'On a correction or a void: per item id, what the chain had recognized as waste just before this document replaced its predecessor. Null on a first document.';
+
+create function app.owner_waste_chain_value (p_document_id bigint) returns table (item_id uuid, amount numeric) language sql stable security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+  with recursive chain as (
+    select d.id, d.predecessor_id
+    from app.waste_documents d
+    where d.id = p_document_id
+    union all
+    select p.id, p.predecessor_id
+    from chain c
+    join app.waste_documents p on p.id = c.predecessor_id
+  )
+  select
+    c.item_id,
+    sum(c.amount)
+  from
+    app.recognized_contribution c
+  where
+    c.source_kind = 'waste'
+    and c.source_id = (select chain.id::text from chain where chain.predecessor_id is null)
+    and (
+      coalesce(app.is_owner (), false) is true
+      or pg_catalog.current_setting('role', true) = 'service_role'
+      or (
+        pg_catalog.current_setting('role', true) in ('', 'none')
+        and exists (
+          select
+            1
+          from
+            pg_catalog.pg_roles r
+          where
+            r.rolname = session_user
+            and r.rolsuper
+        )
+      )
+    )
+  group by
+    c.item_id;
+$$;
+
+comment on function app.owner_waste_chain_value (bigint) is 'Narrow owner-checked reader of app.recognized_contribution for one waste chain, positive for a loss. Behind the security_invoker view app.waste_history.';
+
+revoke all on function app.owner_waste_chain_value (bigint)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+grant
+execute on function app.owner_waste_chain_value (bigint) to authenticated,
+service_role;
+
+create or replace view app.waste_history
+with
+  (security_invoker = true) as
+select
+  d.id,
+  d.request_id,
+  d.occurred_at,
+  d.reason_code,
+  d.explanation,
+  d.shift_id,
+  d.predecessor_id,
+  succ.id as successor_id,
+  case
+    when d.is_void then 'void'
+    when d.predecessor_id is not null then 'correction'
+    else 'record'
+  end as kind,
+  d.is_void,
+  (
+    succ.id is null
+    and not d.is_void
+  ) as is_current,
+  d.created_at,
+  coalesce(ln.total, 0)::numeric(14, 2)::text as value,
+  coalesce(ln.lines, '[]'::jsonb) as lines
+from
+  app.waste_documents d
+  left join app.waste_documents succ on succ.predecessor_id = d.id
+  left join lateral (
+    -- A replaced document: what was saved when it was replaced. Else: now.
+    select
+      case
+        when d.is_void then null
+        when succ.id is not null then succ.replaced_values
+        else (
+          select
+            pg_catalog.jsonb_object_agg (w.item_id, w.amount)
+          from
+            app.owner_waste_chain_value (d.id) w
+        )
+      end as by_item
+  ) worth on true
+  left join lateral (
+    select
+      sum(
+        coalesce((worth.by_item ->> l.item_id::text)::numeric, 0)
+      ) as total,
+      pg_catalog.jsonb_agg (
+        pg_catalog.jsonb_build_object (
+          'line_no',
+          l.line_no,
+          'item_id',
+          l.item_id,
+          'name',
+          si.name,
+          'input_quantity',
+          pg_catalog.trim_scale (l.input_quantity)::text,
+          'input_unit',
+          l.input_unit,
+          'factor',
+          pg_catalog.trim_scale (l.factor)::text,
+          'factor_source',
+          l.factor_source,
+          'conversion_version_id',
+          l.conversion_version_id,
+          'base_unit',
+          l.base_unit,
+          'base_quantity',
+          pg_catalog.trim_scale (l.base_quantity)::text,
+          'value',
+          coalesce((worth.by_item ->> l.item_id::text)::numeric, 0)::numeric(14, 2)::text
+        )
+        order by
+          l.line_no
+      ) as lines
+    from
+      app.waste_lines l
+      join app.stock_items si on si.id = l.item_id
+    where
+      l.document_id = d.id
+  ) ln on true;
+
+comment on view app.waste_history is 'One row per waste document; callers page with order by id desc and id < after. successor_id names the correction that replaced it, if any; is_current marks the live document of a chain. A line value is the waste cost that the chain has recognized for the item (movements still standing, their later adjustments, closed-period rows and returns), positive for a loss, and value is the sum of the lines; decimal text. For the current document it is the cost now, whichever document of the chain posted it. For a replaced document it is what it was worth at the moment it was replaced, and it never changes again. A void is worth 0. security_invoker so owner-only RLS applies.';
 
 revoke all on function app.record_waste (uuid, jsonb)
 from
@@ -40061,8 +40386,9 @@ begin
         'source_recognized_vector', 'pos_shift_state', 'apply_outflow_movement', 'audit_accounting_state',
         'replay_apply_closed_sort', 'assert_accounting_clock_step',
         'ledger_clock_now', 'ledger_posting_instant', 'publish_order_work_state', 'spread_recompute_item', 'spread_open_events',
-        'ledger_reading', 'reserve_ledger_instant', 'entry_position', 'order_entry_remains', 'standing_position', 'source_closed_items', 'work_waits',
-        'apply_decision_work', 'current_decision_basis'
+        'ledger_reading', 'reserve_ledger_instant', 'entry_position', 'standing_position', 'source_closed_items', 'work_waits',
+        'apply_decision_work', 'current_decision_basis',
+        'disposition_effect'
       )
     loop
       execute pg_catalog.format('revoke all on function %s from backup_reader', v_helper);

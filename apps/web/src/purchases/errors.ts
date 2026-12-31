@@ -40,7 +40,7 @@ const namedReasons: ReadonlyArray<readonly [string, (name: string) => string]> =
     [
       'item already has movements: ',
       (name) =>
-        `مينفعش تسجّل رصيد افتتاحي لـ ${name} — الصنف عليه حركات قبل كده`,
+        `مينفعش تسجّل رصيد افتتاحي لـ ${name} — الصنف عليه حركات قبل كده. علّمه «صفر صريح» وقت تفعيل المخزون وبعدين ظبّط رصيده بجرد`,
     ],
     [
       'duplicate opening item: ',

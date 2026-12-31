@@ -196,11 +196,11 @@ async function pinForwardMarks() {
   const line = (
     await execOk(`
 select
-  to_char((t.base + interval '2 seconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  to_char((t.base + interval '200 milliseconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
   || '|' ||
-  to_char((t.base + interval '2 minutes') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  to_char((t.base + interval '400 milliseconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
   || '|' ||
-  to_char((t.base + interval '3 minutes') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  to_char((t.base + interval '600 milliseconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
 from (
   select greatest(
     app.restatement_window_start() + interval '1 day',
@@ -219,6 +219,12 @@ from (
   )
     .trim()
     .split('|');
+  // The marks must be past when they are used: an order dated after the ledger
+  // clock is not due and is never at the head of the queue, and a count time
+  // ahead of the clock is taken as the time of the call.
+  await execOk(`
+    select pg_sleep(greatest(0, extract(epoch from ('${line[2]}'::timestamptz - pg_catalog.clock_timestamp()))) + 0.05);
+  `);
   return { early: line[0], mid: line[1], late: line[2] };
 }
 

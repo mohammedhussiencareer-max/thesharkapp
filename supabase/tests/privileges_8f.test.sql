@@ -296,8 +296,8 @@ select
         has_function_privilege('authenticated', oid, 'execute')
         or has_function_privilege('service_role', oid, 'execute')
     ),
-    'app.current_decision_basis, app.owner_reversal_settlement_splits, app.recover_accounting_attempt',
-    'only the three reviewed readers are executable by authenticated or service_role'
+    'app.current_decision_basis, app.owner_reversal_settlement_splits, app.owner_waste_chain_value, app.recover_accounting_attempt, app.revision_entry',
+    'only the five reviewed readers are executable by authenticated or service_role'
   );
 
 select
