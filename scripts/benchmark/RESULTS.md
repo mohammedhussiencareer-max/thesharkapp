@@ -11,24 +11,24 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - stock_count_anchors: 35
 - weekly anchors: 5
 - events plus anchors: 3538
-- queue depth 1 ms: 0.494
-- queue depth 50000 ms: 0.285
+- queue depth 1 ms: 0.403
+- queue depth 50000 ms: 0.363
 - suffix index range: true
 - suffix rows: 4
 - time arm rows: 2
 - id arm rows: 2
 - time arm index: true
 - id arm index: true
-- confirming replay ms: 34.913
+- confirming replay ms: 24.581
 - prefix rows: 0
 - resumed from checkpoint: true
 - shared hit+read limit: 5000
 - fresh buffers: 3
-- selective restore seconds: 0.012
+- selective restore seconds: 0.014
 - selective restore crossed 2s: false
 - selective prefix rows: 0
 - selective deficit rows: 1
-- selective buffers: 10
+- selective buffers: 11
 - selective resumed: true
 - large-share restore seconds: 0.018
 - large-share restore crossed 2s: false
@@ -43,7 +43,7 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - receipt_kind: posting
 - per-item movement links match negated requirements: true
 - split normal and provisional: true
-- wall clock seconds: 0.138
+- wall clock seconds: 0.113
 - crossed 2s: false
 - aged cover seconds: 0.032
 - aged cover crossed 2s: false
@@ -63,15 +63,15 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - stock_count_anchors: 365
 - weekly anchors: 52
 - events plus anchors: 36868
-- queue depth 1 ms: 2.57
-- queue depth 50000 ms: 2.662
+- queue depth 1 ms: 3.493
+- queue depth 50000 ms: 2.837
 - suffix index range: true
 - suffix rows: 4
 - time arm rows: 2
 - id arm rows: 2
 - time arm index: true
 - id arm index: true
-- confirming replay ms: 36.576
+- confirming replay ms: 45.151
 - prefix rows: 0
 - resumed from checkpoint: true
 - shared hit+read limit: 5000
@@ -80,9 +80,9 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - selective restore crossed 2s: false
 - selective prefix rows: 0
 - selective deficit rows: 1
-- selective buffers: 11
+- selective buffers: 12
 - selective resumed: true
-- large-share restore seconds: 0.031
+- large-share restore seconds: 0.023
 - large-share restore crossed 2s: false
 - large-share prefix rows: 0
 - large-share deficit rows: 404
@@ -95,7 +95,7 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - receipt_kind: posting
 - per-item movement links match negated requirements: true
 - split normal and provisional: true
-- wall clock seconds: 0.127
+- wall clock seconds: 0.159
 - crossed 2s: false
 - aged cover seconds: 0.037
 - aged cover crossed 2s: false
@@ -115,26 +115,26 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - stock_count_anchors: 730
 - weekly anchors: 104
 - events plus anchors: 73733
-- queue depth 1 ms: 6.144
-- queue depth 50000 ms: 5.535
+- queue depth 1 ms: 5.346
+- queue depth 50000 ms: 6.389
 - suffix index range: true
 - suffix rows: 4
 - time arm rows: 2
 - id arm rows: 2
 - time arm index: true
 - id arm index: true
-- confirming replay ms: 105.259
+- confirming replay ms: 120.215
 - prefix rows: 0
 - resumed from checkpoint: true
 - shared hit+read limit: 5000
 - fresh buffers: 4
-- selective restore seconds: 0.022
+- selective restore seconds: 0.015
 - selective restore crossed 2s: false
 - selective prefix rows: 0
 - selective deficit rows: 1
-- selective buffers: 11
+- selective buffers: 12
 - selective resumed: true
-- large-share restore seconds: 0.027
+- large-share restore seconds: 0.03
 - large-share restore crossed 2s: false
 - large-share prefix rows: 0
 - large-share deficit rows: 810
@@ -147,9 +147,9 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - receipt_kind: posting
 - per-item movement links match negated requirements: true
 - split normal and provisional: true
-- wall clock seconds: 0.242
+- wall clock seconds: 0.281
 - crossed 2s: false
-- aged cover seconds: 0.035
+- aged cover seconds: 0.032
 - aged cover crossed 2s: false
 - aged prefix rows: 0
 - aged deficit rows: 1
@@ -166,11 +166,11 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - open deficits: 3
 - resumed from checkpoint: true
 - checkpoint ID: 4
-- checkpoint cut: 2026-12-28T10:00:00+00:00
+- checkpoint cut: 2026-12-29T10:00:00+00:00
 - session warmup: rolled-back record_purchase (warmed)
 - shared hit+read limit: 5000
-- warmed rpc buffers: 2512
-- warmed rpc seconds: 0.029
+- warmed rpc buffers: 2600
+- warmed rpc seconds: 0.024
 - crossed 2s: false
 - gate: PASS
 
@@ -182,10 +182,10 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - open deficits: 3
 - resumed from checkpoint: true
 - checkpoint ID: 10
-- checkpoint cut: 2026-12-28T10:00:00+00:00
+- checkpoint cut: 2026-12-29T10:00:00+00:00
 - session warmup: rolled-back record_purchase (warmed)
 - shared hit+read limit: 5000
-- warmed rpc buffers: 2413
+- warmed rpc buffers: 2507
 - warmed rpc seconds: 0.027
 - crossed 2s: false
 - gate: PASS
@@ -198,12 +198,12 @@ Synthetic catalog. The measured day is yesterday, so that every time of it has p
 - open deficits: 3
 - resumed from checkpoint: true
 - checkpoint ID: 16
-- checkpoint cut: 2026-12-28T10:00:00+00:00
+- checkpoint cut: 2026-12-29T10:00:00+00:00
 - session warmup: rolled-back record_purchase (warmed)
 - shared hit+read limit: 5000
-- warmed rpc buffers: 2451
-- warmed rpc seconds: 0.027
+- warmed rpc buffers: 2545
+- warmed rpc seconds: 0.028
 - crossed 2s: false
 - gate: PASS
 
-The 35-day, 1-year, and 2-year histories passed the gate. --resume is supported only before measurement starts. A committed measurement needs pnpm db:reset and a rerun. Sort-traversal warmed RPC buffers stayed flat within 10%: 35-day sorts 2512 warmed buffers / 0.029s; 1-year sorts 2413 warmed buffers / 0.027s; 2-year sorts 2451 warmed buffers / 0.027s.
+The 35-day, 1-year, and 2-year histories passed the gate. --resume is supported only before measurement starts. A committed measurement needs pnpm db:reset and a rerun. Sort-traversal warmed RPC buffers stayed flat within 10%: 35-day sorts 2600 warmed buffers / 0.024s; 1-year sorts 2507 warmed buffers / 0.027s; 2-year sorts 2545 warmed buffers / 0.028s.
