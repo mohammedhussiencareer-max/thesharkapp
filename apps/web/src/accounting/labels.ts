@@ -86,6 +86,7 @@ export const movementLabels: Record<string, string> = {
   cost_adjustment: 'تعديل قيمة',
   count_adjustment: 'تسوية جرد',
   count_compensation: 'تعويض جرد',
+  closed_period: 'قيد على يوم مقفول',
 };
 
 const sqlstateLabels: Record<string, string> = {

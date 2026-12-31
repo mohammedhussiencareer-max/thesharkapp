@@ -310,7 +310,11 @@ export async function listSorts(
       sizesQty: exactDecimal(row.sizes_qty_text),
       lossQty: exactDecimal(row.loss_qty_text),
       lossValue: exactDecimal(row.loss_value_text),
-      costPerKg: exactDecimal(row.cost_per_kg_text),
+      // A figure that the ledger cannot give must not take the list down.
+      costPerKg:
+        row.cost_per_kg_text === null
+          ? null
+          : exactDecimal(row.cost_per_kg_text),
       lines: lines.get(row.id) ?? [],
     };
   });

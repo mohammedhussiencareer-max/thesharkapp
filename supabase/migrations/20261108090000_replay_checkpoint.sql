@@ -26811,7 +26811,7 @@ begin
     from
       app.stock_movements sm
     where
-      sm.movement_type in (
+      coalesce(sm.closed_economic_kind::text, sm.movement_type::text) in (
         'sale',
         'sale_reversal',
         'waste',
@@ -38118,6 +38118,1325 @@ from
   ) ln on true;
 
 comment on view app.waste_history is 'One row per waste document; callers page with order by id desc and id < after. successor_id names the correction that replaced it, if any; is_current marks the live document of a chain. A line value is the waste cost that the chain has recognized for the item (movements still standing, their later adjustments, closed-period rows and returns), positive for a loss, and value is the sum of the lines; decimal text. For the current document it is the cost now, whichever document of the chain posted it. For a replaced document it is what it was worth at the moment it was replaced, and it never changes again. A void is worth 0. security_invoker so owner-only RLS applies.';
+
+-- The legs of a sort entered after its day closed are closed_period rows that
+-- carry the leg in closed_economic_kind, so the list reads both. What revalues a
+-- leg later is its cost adjustments and, once its day is closed, the cover rows
+-- that point at it. Such a row is part of the sort only when it is booked in the
+-- leg's own line: stock for the fish taken and the sizes, waste for the loss.
+-- The price of a shortage that a later receipt paid for the fish taken is cost
+-- of goods, and the sort keeps the price that it was booked with.
+create or replace view app.sort_history
+with
+  (security_invoker = true) as
+select
+  batch.id,
+  batch.mixed_item_id,
+  item.name as mixed_item_name,
+  coalesce(moved.occurred_at, batch.occurred_at) as occurred_at,
+  batch.created_at,
+  batch.note,
+  coalesce(moved.qty_taken, 0::numeric(20, 6)) as qty_taken,
+  coalesce(moved.sizes_qty, 0::numeric(20, 6)) as sizes_qty,
+  coalesce(moved.loss_qty, 0::numeric(20, 6)) as loss_qty,
+  coalesce(moved.loss_value, 0::numeric(14, 2)) as loss_value,
+  moved.cost_per_kg
+from
+  app.sort_batches batch
+  join app.stock_items item on item.id = batch.mixed_item_id
+  join lateral (
+    select
+      min(sm.occurred_at) filter (
+        where
+          sm.movement_type = 'sort_out'
+      ) as occurred_at,
+      (
+        - sum(sm.quantity) filter (
+          where
+            leg.kind in ('sort_out', 'sort_loss')
+            and sm.item_id = batch.mixed_item_id
+        )
+      )::numeric(20, 6) as qty_taken,
+      coalesce(
+        sum(sm.quantity) filter (
+          where
+            leg.kind = 'sort_in'
+        ),
+        0
+      )::numeric(20, 6) as sizes_qty,
+      coalesce(
+        - sum(sm.quantity) filter (
+          where
+            leg.kind = 'sort_loss'
+        ),
+        0
+      )::numeric(20, 6) as loss_qty,
+      coalesce(
+        - sum(sm.total_cost + coalesce(later.total, 0)) filter (
+          where
+            leg.kind = 'sort_loss'
+        ),
+        0
+      )::numeric(14, 2) as loss_value,
+      (
+        round(
+          sum(sm.total_cost + coalesce(later.total, 0)) filter (
+            where
+              leg.kind = 'sort_out'
+              and sm.item_id = batch.mixed_item_id
+          ) / nullif(
+            sum(sm.quantity) filter (
+              where
+                leg.kind = 'sort_out'
+                and sm.item_id = batch.mixed_item_id
+            ),
+            0
+          ),
+          6
+        )
+      )::numeric(20, 6) as cost_per_kg
+    from
+      app.stock_movements sm
+      cross join lateral (
+        select
+          case
+            when sm.movement_type = 'closed_period' then sm.closed_economic_kind
+            else sm.movement_type::text
+          end as kind
+      ) leg
+      left join lateral (
+        select
+          sum(r.total_cost) as total
+        from
+          (
+            select
+              a.total_cost,
+              coalesce(a.posting_bucket, a.closed_bucket) as bucket
+            from
+              app.stock_movements a
+            where
+              a.adjusts_movement_id = sm.id
+              and a.movement_type = 'cost_adjustment'
+            union all
+            select
+              c.total_cost,
+              coalesce(c.posting_bucket, c.closed_bucket)
+            from
+              app.stock_movements c
+            where
+              c.cover_deficit_movement_id = sm.id
+              and c.cover_inflow_movement_id is not null
+          ) r
+        where
+          coalesce(r.bucket, '') not in ('cogs', 'count')
+          and (
+            leg.kind = 'sort_loss'
+            or coalesce(r.bucket, '') <> 'waste'
+          )
+      ) later on true
+    where
+      sm.batch_id = batch.id
+      and (
+        sm.movement_type in ('sort_out', 'sort_in', 'sort_loss')
+        or (
+          sm.movement_type = 'closed_period'
+          and sm.quantity <> 0
+          and sm.closed_economic_kind in ('sort_out', 'sort_in', 'sort_loss')
+        )
+      )
+  ) as moved on true;
+
+comment on view app.sort_history is 'One row per sort, the same whether it was entered while its day was open (sort rows) or after it closed (closed_period rows with the leg in closed_economic_kind). Quantities are what was saved. cost_per_kg is what the fish taken for the sizes is worth in the ledger now, per kg; loss_value is what the loss is worth in the waste line now, positive. A later revaluation of a leg counts when it is booked in the leg''s own line (stock for the fish taken, waste for the loss); the price of a shortage that a later receipt paid for the fish taken is cost of goods and does not count. security_invoker so owner-only RLS applies.';
+
+comment on column app.sort_history.cost_per_kg is 'Effective average of this sort: value of the fish taken for the sizes divided by its quantity, rounded to 6.';
+
+-- The two detail pages list the ledger rows of a document. A row of a closed day
+-- is revalued by cover rows, not by cost adjustments, and a count of a closed day
+-- has closed_period rows in place of posting rows. Both readers show them.
+create or replace function app.order_cost_detail (p_order_id text) returns jsonb language plpgsql stable security definer
+set
+  search_path = '' as $$
+declare
+  v_id text;
+  v_found boolean;
+  v_number text;
+  v_input_id bigint;
+  v_input jsonb;
+  v_state jsonb;
+  v_apps jsonb;
+begin
+  if not app.is_owner () then
+    raise exception 'insufficient_privilege'
+      using errcode = '42501';
+  end if;
+
+  v_id := pg_catalog.btrim(p_order_id);
+
+  if v_id is null or v_id = '' then
+    raise exception 'order id is required'
+      using errcode = '22023';
+  end if;
+
+  select
+    exists (
+      select
+        1
+      from
+        app.pos_orders o
+      where
+        o.id = v_id
+      union all
+      select
+        1
+      from
+        app.order_cost_state s
+      where
+        s.order_id = v_id
+      union all
+      select
+        1
+      from
+        app.order_cost_applications a
+      where
+        a.order_id = v_id
+    )
+  into v_found;
+
+  if not v_found then
+    return pg_catalog.jsonb_build_object(
+      'found',
+      false,
+      'order_id',
+      v_id,
+      'order_number',
+      null,
+      'input',
+      null,
+      'state',
+      null,
+      'applications',
+      '[]'::jsonb
+    );
+  end if;
+
+  select
+    o.order_number::text
+  into v_number
+  from
+    app.pos_orders o
+  where
+    o.id = v_id;
+
+  select
+    s.latest_input_id
+  into v_input_id
+  from
+    app.order_cost_state s
+  where
+    s.order_id = v_id;
+
+  if v_input_id is null then
+    select
+      i.id
+    into v_input_id
+    from
+      app.pos_cost_inputs i
+    where
+      i.order_id = v_id
+    order by
+      i.input_revision desc
+    limit
+      1;
+  end if;
+
+  if v_input_id is not null then
+    select
+      pg_catalog.jsonb_build_object(
+        'input_id',
+        i.id::text,
+        'input_revision',
+        i.input_revision::text,
+        'snapshot_id',
+        i.snapshot_id::text,
+        'snapshot_version',
+        snap.version::text,
+        'missing_from_pos',
+        i.missing_from_pos,
+        'digest',
+        i.digest
+      )
+    into v_input
+    from
+      app.pos_cost_inputs i
+      join app.pos_order_snapshots snap on snap.id = i.snapshot_id
+    where
+      i.id = v_input_id;
+  end if;
+
+  select
+    pg_catalog.jsonb_build_object(
+      'disposition',
+      s.disposition,
+      'latest_application_id',
+      s.latest_application_id::text,
+      'owner_application_id',
+      s.owner_application_id::text,
+      'causes',
+      coalesce(
+        (
+          select
+            pg_catalog.jsonb_agg(c.code)
+          from
+            (
+              select
+                case
+                  when pg_catalog.jsonb_typeof (elem) = 'string'
+                  and (elem #>> '{}') ~ '^[a-z0-9_]{1,64}$' then elem #>> '{}'
+                  when pg_catalog.jsonb_typeof (elem) = 'object'
+                  and (elem ->> 'code') ~ '^[a-z0-9_]{1,64}$' then elem ->> 'code'
+                  else null
+                end as code
+              from
+                pg_catalog.jsonb_array_elements(
+                  case
+                    when pg_catalog.jsonb_typeof (s.causes) = 'array' then s.causes
+                    else '[]'::jsonb
+                  end
+                ) elem
+            ) c
+          where
+            c.code is not null
+        ),
+        '[]'::jsonb
+      )
+    )
+  into v_state
+  from
+    app.order_cost_state s
+  where
+    s.order_id = v_id;
+
+  select
+    coalesce(
+      pg_catalog.jsonb_agg(app_row.obj order by app_row.id),
+      '[]'::jsonb
+    )
+  into v_apps
+  from
+    (
+      select
+        a.id,
+        pg_catalog.jsonb_build_object(
+          'id',
+          a.id::text,
+          'receipt_kind',
+          a.receipt_kind,
+          'disposition',
+          a.disposition,
+          'cost_input_id',
+          a.cost_input_id::text,
+          'input_revision',
+          inp.input_revision::text,
+          'snapshot_id',
+          a.snapshot_id::text,
+          'snapshot_version',
+          snap.version::text,
+          'predecessor_id',
+          a.predecessor_id::text,
+          'retired_application_id',
+          a.retired_application_id::text,
+          'movement_owner_id',
+          a.movement_owner_id::text,
+          'occurred_at',
+          app.costing_timestamptz_text (a.occurred_at),
+          'shift_id',
+          a.shift_id,
+          'algorithm_version',
+          a.algorithm_version::text,
+          'signature',
+          a.signature,
+          'created_at',
+          app.costing_timestamptz_text (a.created_at),
+          'lines',
+          coalesce(
+            (
+              select
+                pg_catalog.jsonb_agg(
+                  pg_catalog.jsonb_build_object(
+                    'item_id',
+                    elem ->> 'stock_item_id',
+                    'name',
+                    si.name,
+                    'base_unit',
+                    case
+                      when si.base_unit in ('kg', 'piece', 'liter') then si.base_unit
+                      when elem ->> 'base_unit' in ('kg', 'piece', 'liter') then elem ->> 'base_unit'
+                      else null
+                    end,
+                    'quantity',
+                    case
+                      when (elem ->> 'quantity') ~ '^-?[0-9]+(\.[0-9]+)?$' then elem ->> 'quantity'
+                      else null
+                    end
+                  )
+                  order by
+                    elem ->> 'stock_item_id'
+                )
+              from
+                pg_catalog.jsonb_array_elements(
+                  case
+                    when pg_catalog.jsonb_typeof (a.requirements) = 'array' then a.requirements
+                    else '[]'::jsonb
+                  end
+                ) elem
+                left join app.stock_items si on si.id::text = elem ->> 'stock_item_id'
+              where
+                pg_catalog.jsonb_typeof (elem) = 'object'
+                and (elem ->> 'stock_item_id') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            ),
+            '[]'::jsonb
+          ),
+          'posted',
+          coalesce(
+            (
+              select
+                pg_catalog.jsonb_agg(
+                  pg_catalog.jsonb_build_object(
+                    'movement_id',
+                    sm.id::text,
+                    'item_id',
+                    sm.item_id,
+                    'name',
+                    si.name,
+                    'movement_type',
+                    sm.movement_type::text,
+                    'quantity',
+                    pg_catalog.trim_scale (sm.quantity)::text,
+                    'total_cost',
+                    pg_catalog.trim_scale (sm.total_cost)::text,
+                    'occurred_at',
+                    app.costing_timestamptz_text (sm.occurred_at)
+                  )
+                  order by
+                    sm.id
+                )
+              from
+                app.order_cost_movement_links link
+                join app.stock_movements sm on sm.id = link.movement_id
+                left join app.stock_items si on si.id = sm.item_id
+              where
+                link.application_id = a.id
+            ),
+            '[]'::jsonb
+          ),
+          'provenance',
+          pg_catalog.jsonb_build_object(
+            'mapping_versions',
+            app.accounting_read_uuid_list (prov.body -> 'mapping_versions'),
+            'recipe_versions',
+            app.accounting_read_uuid_list (prov.body -> 'recipe_versions'),
+            'packaging_versions',
+            app.accounting_read_uuid_list (prov.body -> 'packaging_versions'),
+            'loss_versions',
+            app.accounting_read_loss_versions (prov.body -> 'loss_versions'),
+            'conversion_versions',
+            app.accounting_read_conversion_versions (prov.body -> 'conversion_versions'),
+            'algorithm_version',
+            a.algorithm_version::text
+          ),
+          'reversals',
+          coalesce(
+            (
+              select
+                pg_catalog.jsonb_agg(
+                  pg_catalog.jsonb_build_object(
+                    'movement_id',
+                    sm.id::text,
+                    'item_id',
+                    sm.item_id,
+                    'name',
+                    si.name,
+                    'movement_type',
+                    sm.movement_type::text,
+                    'quantity',
+                    pg_catalog.trim_scale (sm.quantity)::text,
+                    'total_cost',
+                    pg_catalog.trim_scale (sm.total_cost)::text,
+                    'reverses_movement_id',
+                    sm.reverses_movement_id::text
+                  )
+                  order by
+                    sm.id
+                )
+              from
+                app.stock_movements sm
+                left join app.stock_items si on si.id = sm.item_id
+              where
+                sm.id = any (a.reversal_movement_ids)
+            ),
+            '[]'::jsonb
+          ),
+          'adjustments',
+          coalesce(
+            (
+              select
+                pg_catalog.jsonb_agg(
+                  pg_catalog.jsonb_build_object(
+                    'movement_id',
+                    sm.id::text,
+                    'item_id',
+                    sm.item_id,
+                    'name',
+                    si.name,
+                    'quantity',
+                    pg_catalog.trim_scale (sm.quantity)::text,
+                    'total_cost',
+                    pg_catalog.trim_scale (sm.total_cost)::text,
+                    'adjusts_movement_id',
+                    coalesce(sm.adjusts_movement_id, sm.cover_deficit_movement_id)::text
+                  )
+                  order by
+                    sm.id
+                )
+              from
+                app.stock_movements sm
+                left join app.stock_items si on si.id = sm.item_id
+              where
+                sm.id in (
+                  -- What revalues a row of this application: its cost
+                  -- adjustments and, once the day of the row is closed, the
+                  -- cover rows that point at it.
+                  select
+                    later.id
+                  from
+                    (
+                      select
+                        link.movement_id
+                      from
+                        app.order_cost_movement_links link
+                      where
+                        link.application_id = a.id
+                      union
+                      select
+                        pg_catalog.unnest(a.reversal_movement_ids)
+                    ) own
+                    cross join lateral (
+                      select
+                        adjustment.id
+                      from
+                        app.stock_movements adjustment
+                      where
+                        adjustment.adjusts_movement_id = own.movement_id
+                        and adjustment.movement_type = 'cost_adjustment'
+                      union all
+                      select
+                        carrier.id
+                      from
+                        app.stock_movements carrier
+                      where
+                        carrier.cover_deficit_movement_id = own.movement_id
+                        and carrier.cover_inflow_movement_id is not null
+                    ) later
+                )
+            ),
+            '[]'::jsonb
+          )
+        ) as obj
+      from
+        app.order_cost_applications a
+        join app.pos_cost_inputs inp on inp.id = a.cost_input_id
+        join app.pos_order_snapshots snap on snap.id = a.snapshot_id
+        cross join lateral (
+          select
+            case
+              when pg_catalog.jsonb_typeof (a.provenance) = 'object' then a.provenance
+              else '{}'::jsonb
+            end as body
+        ) prov
+      where
+        a.order_id = v_id
+    ) app_row;
+
+  return pg_catalog.jsonb_build_object(
+    'found',
+    true,
+    'order_id',
+    v_id,
+    'order_number',
+    v_number,
+    'input',
+    v_input,
+    'state',
+    v_state,
+    'applications',
+    coalesce(v_apps, '[]'::jsonb)
+  );
+end;
+$$;
+
+create or replace function app.stock_count_derivation_detail (p_count_id uuid) returns jsonb language plpgsql stable security definer
+set
+  search_path = '' as $$
+declare
+  v_at timestamptz;
+  v_frequency text;
+  v_note text;
+  v_waiting_sync boolean;
+  v_waiting_work boolean;
+  v_start timestamptz;
+  v_lines jsonb;
+  v_surplus boolean;
+begin
+  if not app.is_owner () then
+    raise exception 'insufficient_privilege'
+      using errcode = '42501';
+  end if;
+
+  if p_count_id is null then
+    raise exception 'count id is required'
+      using errcode = '22023';
+  end if;
+
+  select
+    counted.counted_at,
+    counted.frequency,
+    counted.note
+  into
+    v_at,
+    v_frequency,
+    v_note
+  from
+    app.stock_counts counted
+  where
+    counted.id = p_count_id;
+
+  if not found then
+    return pg_catalog.jsonb_build_object(
+      'found',
+      false,
+      'count_id',
+      p_count_id,
+      'counted_at',
+      null,
+      'frequency',
+      null,
+      'note',
+      null,
+      'has_surplus',
+      false,
+      'waiting_for_sync',
+      false,
+      'waiting_for_processing',
+      false,
+      'lines',
+      '[]'::jsonb
+    );
+  end if;
+
+  v_waiting_sync := not app.count_sync_scope_covered (v_at);
+
+  select
+    activation.stock_started_at
+  into v_start
+  from
+    app.inventory_activation activation;
+
+  -- Unprocessed events stay relevant after the order is parked. Retrying a
+  -- claimed parked order can still change the settlement, so this warning
+  -- does not use worker eligibility.
+  select
+    exists (
+      select
+        1
+      from
+        (
+          select distinct
+            e.order_id
+          from
+            app.accounting_work_events e
+          where
+            e.processed_at is null
+        ) pending
+        left join lateral (
+          select
+            snap.ordered_at
+          from
+            app.pos_cost_inputs i
+            join app.pos_order_snapshots snap on snap.id = i.snapshot_id
+          where
+            i.order_id = pending.order_id
+          order by
+            i.input_revision desc
+          limit
+            1
+        ) li on true
+        left join lateral (
+          select
+            application.occurred_at
+          from
+            app.order_cost_state head
+            join app.order_cost_applications application on application.id = head.owner_application_id
+          where
+            head.order_id = pending.order_id
+        ) cur on true
+      where
+        (
+          least(li.ordered_at, cur.occurred_at) is null
+          or least(li.ordered_at, cur.occurred_at) <= v_at
+        )
+        and not (
+          v_start is not null
+          and li.ordered_at is not null
+          and cur.occurred_at is not null
+          and li.ordered_at < v_start
+          and cur.occurred_at < v_start
+        )
+    )
+    or exists (
+      select
+        1
+      from
+        app.accounting_rederive_spans sp
+      where
+        sp.completed_at is null
+        and sp.effective_from <= v_at
+        and not (
+          v_start is not null
+          and sp.effective_to is not null
+          and sp.effective_to <= v_start
+          and not exists (
+            select
+              1
+            from
+              app.order_cost_state head
+              join app.order_cost_applications application on application.id = head.owner_application_id
+              join app.pos_orders ord on ord.id = head.order_id
+            where
+              ord.ordered_at >= sp.effective_from
+              and ord.ordered_at < sp.effective_to
+              and application.occurred_at >= v_start
+          )
+        )
+    )
+  into v_waiting_work;
+
+  select
+    coalesce(
+      pg_catalog.jsonb_agg(line_row.obj order by line_row.line_no),
+      '[]'::jsonb
+    ),
+    coalesce(bool_or(line_row.surplus), false)
+  into
+    v_lines,
+    v_surplus
+  from
+    (
+      select
+        line.line_no,
+        (
+          line.delta_qty > 0
+          or coalesce(latest.required_qty, line.delta_qty) > 0
+        ) as surplus,
+        pg_catalog.jsonb_build_object(
+          'line_no',
+          line.line_no::text,
+          'item_id',
+          line.item_id,
+          'name',
+          si.name,
+          'base_unit',
+          line.expected_base_unit,
+          'counted_qty',
+          pg_catalog.trim_scale (line.counted_qty)::text,
+          'original_expected_qty',
+          pg_catalog.trim_scale (line.expected_qty)::text,
+          'original_delta_qty',
+          pg_catalog.trim_scale (line.delta_qty)::text,
+          'original_delta_value',
+          pg_catalog.trim_scale (line.delta_value)::text,
+          'latest_expected_qty',
+          pg_catalog.trim_scale (coalesce(latest.expected_qty, line.expected_qty))::text,
+          'latest_required_qty',
+          pg_catalog.trim_scale (coalesce(latest.required_qty, line.delta_qty))::text,
+          'latest_required_value',
+          pg_catalog.trim_scale (coalesce(latest.required_value, line.delta_value))::text,
+          'compensator_qty',
+          pg_catalog.trim_scale (coalesce(comp.qty, 0))::text,
+          'compensator_value',
+          pg_catalog.trim_scale (coalesce(comp.value, 0))::text,
+          'original_surplus',
+          line.delta_qty > 0,
+          'derived_surplus',
+          coalesce(latest.required_qty, line.delta_qty) > 0,
+          'derivations',
+          coalesce(
+            (
+              select
+                pg_catalog.jsonb_agg(
+                  pg_catalog.jsonb_build_object(
+                    'id',
+                    deriv.id::text,
+                    'expected_qty',
+                    pg_catalog.trim_scale (deriv.expected_qty)::text,
+                    'required_qty',
+                    pg_catalog.trim_scale (deriv.required_qty)::text,
+                    'required_value',
+                    pg_catalog.trim_scale (deriv.required_value)::text,
+                    'cause_batch_id',
+                    deriv.cause_batch_id,
+                    'predecessor_id',
+                    deriv.predecessor_id::text,
+                    'created_at',
+                    app.costing_timestamptz_text (deriv.created_at)
+                  )
+                  order by
+                    deriv.id
+                )
+              from
+                app.stock_count_derivations deriv
+              where
+                deriv.count_id = line.count_id
+                and deriv.line_no = line.line_no
+            ),
+            '[]'::jsonb
+          ),
+          'postings',
+          coalesce(
+            (
+              select
+                pg_catalog.jsonb_agg(
+                  posted.obj
+                  order by
+                    posted.movement_id,
+                    posted.role_ord
+                )
+              from
+                (
+                  select
+                    sm.id as movement_id,
+                    0 as role_ord,
+                    pg_catalog.jsonb_build_object(
+                      'movement_id',
+                      sm.id::text,
+                      'role',
+                      posting.posting_role,
+                      'movement_type',
+                      sm.movement_type::text,
+                      'quantity',
+                      pg_catalog.trim_scale (sm.quantity)::text,
+                      'total_cost',
+                      pg_catalog.trim_scale (sm.total_cost)::text,
+                      'occurred_at',
+                      app.costing_timestamptz_text (sm.occurred_at),
+                      'created_at',
+                      app.costing_timestamptz_text (posting.created_at)
+                    ) as obj
+                  from
+                    app.stock_count_postings posting
+                    join app.stock_movements sm on sm.id = posting.movement_id
+                  where
+                    posting.count_id = line.count_id
+                    and posting.line_no = line.line_no
+                  union all
+                  select
+                    sm.id,
+                    0,
+                    pg_catalog.jsonb_build_object(
+                      'movement_id',
+                      sm.id::text,
+                      'role',
+                      'original',
+                      'movement_type',
+                      sm.movement_type::text,
+                      'quantity',
+                      pg_catalog.trim_scale (sm.quantity)::text,
+                      'total_cost',
+                      pg_catalog.trim_scale (sm.total_cost)::text,
+                      'occurred_at',
+                      app.costing_timestamptz_text (sm.occurred_at),
+                      'created_at',
+                      app.costing_timestamptz_text (sm.created_at)
+                    )
+                  from
+                    app.closed_period_sources source
+                    join app.stock_movements sm on sm.id = source.movement_id
+                  where
+                    source.source_kind = 'count'
+                    and source.source_id = line.count_id::text
+                    and sm.item_id = line.item_id
+                    and sm.quantity <> 0
+                  union all
+                  select
+                    sm.id,
+                    1,
+                    pg_catalog.jsonb_build_object(
+                      'movement_id',
+                      sm.id::text,
+                      'role',
+                      'adjustment',
+                      'movement_type',
+                      sm.movement_type::text,
+                      'quantity',
+                      pg_catalog.trim_scale (sm.quantity)::text,
+                      'total_cost',
+                      pg_catalog.trim_scale (sm.total_cost)::text,
+                      'occurred_at',
+                      app.costing_timestamptz_text (sm.occurred_at),
+                      'created_at',
+                      app.costing_timestamptz_text (sm.created_at)
+                    )
+                  from
+                    app.stock_movements sm
+                  where
+                    sm.id in (
+                      select
+                        later.id
+                      from
+                        (
+                          select
+                            posting.movement_id
+                          from
+                            app.stock_count_postings posting
+                          where
+                            posting.count_id = line.count_id
+                            and posting.line_no = line.line_no
+                          union all
+                          select
+                            source.movement_id
+                          from
+                            app.closed_period_sources source
+                            join app.stock_movements closed on closed.id = source.movement_id
+                          where
+                            source.source_kind = 'count'
+                            and source.source_id = line.count_id::text
+                            and closed.item_id = line.item_id
+                            and closed.quantity <> 0
+                        ) own
+                        cross join lateral (
+                          select
+                            adjustment.id
+                          from
+                            app.stock_movements adjustment
+                          where
+                            adjustment.adjusts_movement_id = own.movement_id
+                            and adjustment.movement_type = 'cost_adjustment'
+                          union all
+                          select
+                            carrier.id
+                          from
+                            app.stock_movements carrier
+                          where
+                            carrier.cover_deficit_movement_id = own.movement_id
+                            and carrier.cover_inflow_movement_id is not null
+                        ) later
+                    )
+                ) posted
+            ),
+            '[]'::jsonb
+          )
+        ) as obj
+      from
+        app.stock_count_lines line
+        join app.stock_items si on si.id = line.item_id
+        left join lateral (
+          select
+            deriv.expected_qty,
+            deriv.required_qty,
+            deriv.required_value
+          from
+            app.stock_count_derivations deriv
+          where
+            deriv.count_id = line.count_id
+            and deriv.line_no = line.line_no
+          order by
+            deriv.id desc
+          limit
+            1
+        ) latest on true
+        left join lateral (
+          select
+            sum(sm.quantity) as qty,
+            sum(sm.total_cost) as value
+          from
+            app.stock_count_postings posting
+            join app.stock_movements sm on sm.id = posting.movement_id
+          where
+            posting.count_id = line.count_id
+            and posting.line_no = line.line_no
+            and sm.movement_type = 'count_compensation'
+        ) comp on true
+      where
+        line.count_id = p_count_id
+    ) line_row;
+
+  return pg_catalog.jsonb_build_object(
+    'found',
+    true,
+    'count_id',
+    p_count_id,
+    'counted_at',
+    app.costing_timestamptz_text (v_at),
+    'frequency',
+    v_frequency,
+    'note',
+    v_note,
+    'has_surplus',
+    coalesce(v_surplus, false),
+    'waiting_for_sync',
+    v_waiting_sync,
+    'waiting_for_processing',
+    v_waiting_work,
+    'lines',
+    coalesce(v_lines, '[]'::jsonb)
+  );
+end;
+$$;
+
+-- The review counts what activation counts: an old-dated manual sale or waste
+-- before activation is a closed row and is still without a receipt.
+create or replace function app.opening_activation_review (
+  p_after_id uuid default null,
+  p_limit integer default null
+) returns jsonb language plpgsql stable security definer
+set
+  search_path = '' as $$
+declare
+  v_limit integer;
+  v_items bigint;
+  v_missing bigint;
+  v_unreceipted bigint;
+  v_activated boolean;
+  v_started text;
+  v_hash text;
+  v_roster jsonb;
+  v_next uuid;
+begin
+  if not app.is_owner () then
+    raise exception 'insufficient_privilege'
+      using errcode = '42501';
+  end if;
+
+  v_limit := coalesce(p_limit, 100);
+
+  if v_limit < 1 or v_limit > 200 then
+    raise exception 'limit is out of range'
+      using errcode = '22023';
+  end if;
+
+  select
+    count(*)
+  into v_items
+  from
+    app.stock_items;
+
+  select
+    count(*)
+  into v_missing
+  from
+    app.stock_items si
+  where
+    not exists (
+      select
+        1
+      from
+        app.opening_stock_lines line
+      where
+        line.item_id = si.id
+    );
+
+  select
+    count(*)
+  into v_unreceipted
+  from
+    app.stock_movements sm
+  where
+    coalesce(sm.closed_economic_kind::text, sm.movement_type::text) in (
+      'sale',
+      'sale_reversal',
+      'waste',
+      'waste_reversal'
+    )
+    and not exists (
+      select
+        1
+      from
+        app.order_cost_movement_links link
+      where
+        link.movement_id = sm.id
+    )
+    and not exists (
+      select
+        1
+      from
+        app.order_cost_applications application
+      where
+        sm.id = any (application.reversal_movement_ids)
+    );
+
+  select
+    exists (
+      select
+        1
+      from
+        app.inventory_activation
+    )
+  into v_activated;
+
+  select
+    app.costing_timestamptz_text (activation.stock_started_at),
+    activation.opening_manifest_hash
+  into
+    v_started,
+    v_hash
+  from
+    app.inventory_activation activation;
+
+  if not v_activated then
+    v_hash := app.opening_manifest_token ();
+  end if;
+
+  with
+    ordered as (
+      select
+        si.id,
+        si.name,
+        si.base_unit,
+        si.active
+      from
+        app.stock_items si
+      where
+        p_after_id is null
+        or si.id > p_after_id
+      order by
+        si.id
+      limit
+        v_limit + 1
+    )
+  select
+    coalesce(
+      pg_catalog.jsonb_agg(
+        pg_catalog.jsonb_build_object(
+          'item_id',
+          page.id,
+          'name',
+          page.name,
+          'base_unit',
+          page.base_unit,
+          'active',
+          page.active,
+          'missing',
+          case
+            when v_activated
+            and stored.item_id is not null then false
+            else obs.opening_id is null
+          end,
+          'opening_line_count',
+          cnt.n,
+          'observation',
+          case
+            when v_activated
+            and stored.item_id is not null
+            and stored.explicit_zero then pg_catalog.jsonb_build_object(
+              'opening_id',
+              null,
+              'line_no',
+              null,
+              'quantity',
+              '0',
+              'unit',
+              stored.base_unit,
+              'unit_cost',
+              '0',
+              'occurred_at',
+              app.costing_timestamptz_text (stored.observed_at),
+              'explicit_zero',
+              true
+            )
+            when v_activated
+            and stored.item_id is not null then pg_catalog.jsonb_build_object(
+              'opening_id',
+              stored.opening_id,
+              'line_no',
+              stored.line_no::text,
+              'quantity',
+              pg_catalog.trim_scale (stored.quantity)::text,
+              'unit',
+              stored.base_unit,
+              'unit_cost',
+              pg_catalog.trim_scale (coalesce(opening_move.unit_cost, 0))::text,
+              'occurred_at',
+              app.costing_timestamptz_text (stored.observed_at),
+              'explicit_zero',
+              false
+            )
+            when obs.opening_id is null then null::jsonb
+            else pg_catalog.jsonb_build_object(
+              'opening_id',
+              obs.opening_id,
+              'line_no',
+              obs.line_no::text,
+              'quantity',
+              pg_catalog.trim_scale (obs.quantity)::text,
+              'unit',
+              obs.unit,
+              'unit_cost',
+              pg_catalog.trim_scale (obs.unit_cost)::text,
+              'occurred_at',
+              app.costing_timestamptz_text (obs.occurred_at),
+              'explicit_zero',
+              false
+            )
+          end
+        )
+        order by
+          page.id
+      ),
+      '[]'::jsonb
+    ),
+    (
+      select
+        included.id
+      from
+        (
+          select
+            ordered.id
+          from
+            ordered
+          order by
+            ordered.id
+          limit
+            v_limit
+        ) included
+      where
+        exists (
+          select
+            1
+          from
+            ordered extra
+          offset
+            v_limit
+        )
+      order by
+        included.id desc
+      limit
+        1
+    )
+  into
+    v_roster,
+    v_next
+  from
+    (
+      select
+        *
+      from
+        ordered
+      order by
+        id
+      limit
+        v_limit
+    ) page
+    left join app.inventory_opening_observations stored on stored.item_id = page.id
+    left join lateral (
+      select
+        sm.unit_cost
+      from
+        app.stock_movements sm
+      where
+        sm.batch_id = stored.opening_id
+        and sm.item_id = stored.item_id
+        and sm.movement_type = 'opening'
+        and sm.occurred_at = stored.observed_at
+      order by
+        sm.id
+      limit
+        1
+    ) opening_move on true
+    left join lateral (
+      select
+        line.opening_id,
+        line.line_no,
+        line.quantity,
+        line.unit,
+        line.unit_cost,
+        os.occurred_at
+      from
+        app.opening_stock_lines line
+        join app.opening_stocks os on os.id = line.opening_id
+      where
+        line.item_id = page.id
+      order by
+        os.occurred_at,
+        line.opening_id,
+        line.line_no
+      limit
+        1
+    ) obs on true
+    left join lateral (
+      select
+        count(*)::text as n
+      from
+        app.opening_stock_lines line
+      where
+        line.item_id = page.id
+    ) cnt on true;
+
+  return pg_catalog.jsonb_build_object(
+    'activated',
+    v_activated,
+    'stock_started_at',
+    v_started,
+    'opening_manifest_hash',
+    v_hash,
+    'can_activate',
+    (not v_activated)
+    and v_items > 0
+    and v_missing = 0
+    and v_unreceipted = 0,
+    'checklist',
+    pg_catalog.jsonb_build_array(
+      pg_catalog.jsonb_build_object(
+        'code',
+        'not_activated',
+        'ready',
+        v_activated,
+        'count',
+        case
+          when v_activated then '1'
+          else '0'
+        end
+      ),
+      pg_catalog.jsonb_build_object(
+        'code',
+        'missing_observations',
+        'ready',
+        v_missing = 0,
+        'count',
+        v_missing::text
+      ),
+      pg_catalog.jsonb_build_object(
+        'code',
+        'unreceipted_outflows',
+        'ready',
+        v_unreceipted = 0,
+        'count',
+        v_unreceipted::text
+      ),
+      pg_catalog.jsonb_build_object(
+        'code',
+        'empty_roster',
+        'ready',
+        v_items > 0,
+        'count',
+        v_items::text
+      )
+    ),
+    'roster',
+    coalesce(v_roster, '[]'::jsonb),
+    'next_item_id',
+    v_next
+  );
+end;
+$$;
 
 revoke all on function app.record_waste (uuid, jsonb)
 from

@@ -839,6 +839,61 @@ create function pg_temp.kg (p_seed int, p_step int, p_k text, p_max int) returns
   select 1 + pg_temp.r(p_seed, p_step, p_k, p_max) + (array[0, 0, 0.1, 0.35, 0.5, 0.7])[1 + pg_temp.r(p_seed, p_step, p_k || 'f', 6)];
 $$;
 
+-- Round 8z. The sorting page and the count history, computed again from the
+-- ledger rows. A sort's sizes hold the value that left the mixed fish; its loss
+-- is what the ledger holds as waste on the loss rows. A count shows the rows that
+-- it posted, open or closed.
+create function pg_temp.pages_wrong () returns text language sql as $$
+  with leg as (
+    select m.id, m.batch_id, m.quantity, m.total_cost,
+      case when m.movement_type = 'closed_period' then m.closed_economic_kind else m.movement_type::text end as kind
+    from app.sort_batches b join app.stock_movements m on m.batch_id = b.id
+    where m.quantity <> 0
+  ), valued as (
+    select l.*, l.total_cost + coalesce((
+        select sum(r.total_cost) from (
+          select a.total_cost, coalesce(a.posting_bucket, a.closed_bucket) as bucket from app.stock_movements a
+          where a.adjusts_movement_id = l.id and a.movement_type = 'cost_adjustment'
+          union all
+          select c.total_cost, coalesce(c.posting_bucket, c.closed_bucket) from app.stock_movements c
+          where c.cover_deficit_movement_id = l.id and c.cover_inflow_movement_id is not null) r
+        where r.bucket = case when l.kind = 'sort_loss' then 'waste' else 'sort_transfer' end), 0) as value
+    from leg l
+    where l.kind in ('sort_out', 'sort_in', 'sort_loss')
+  ), sorted as (
+    select batch_id as id,
+      coalesce(-sum(quantity) filter (where kind <> 'sort_in'), 0) as taken,
+      coalesce(sum(quantity) filter (where kind = 'sort_in'), 0) as sizes,
+      coalesce(-sum(quantity) filter (where kind = 'sort_loss'), 0) as loss,
+      coalesce(-sum(value) filter (where kind = 'sort_loss'), 0) as loss_value,
+      round(sum(value) filter (where kind = 'sort_in') / nullif(-sum(quantity) filter (where kind = 'sort_out'), 0), 6) as per_kg
+    from valued group by batch_id
+  ), counted as (
+    select c.id,
+      -coalesce(sum(m.total_cost) filter (where own.original), 0) as net_shortage,
+      coalesce(sum(m.total_cost) filter (where not own.original), 0) as compensated
+    from app.stock_counts c
+    left join (
+      select p.count_id, p.movement_id, p.posting_role = 'original' as original from app.stock_count_postings p
+      union all
+      select s.source_id::uuid, s.movement_id, true from app.closed_period_sources s
+        join app.stock_movements x on x.id = s.movement_id where s.source_kind = 'count' and x.quantity <> 0
+    ) own on own.count_id = c.id
+    left join app.stock_movements m on m.id = own.movement_id
+    group by c.id
+  )
+  select concat_ws('; ',
+    (select string_agg(format('sort shown %s ledger %s', coalesce(concat_ws('/', h.qty_taken, h.sizes_qty, h.loss_qty, h.loss_value, coalesce(h.cost_per_kg::text, 'null')), 'none'),
+        concat_ws('/', s.taken, s.sizes, s.loss, s.loss_value, s.per_kg)), ', ')
+      from sorted s full join app.sort_history h on h.id = s.id
+      where s.id is null or h.id is null or h.qty_taken <> s.taken or h.sizes_qty <> s.sizes or h.loss_qty <> s.loss
+        or h.loss_value <> s.loss_value or h.cost_per_kg is null or abs(h.cost_per_kg - s.per_kg) > 0.000001),
+    (select string_agg(format('count shown %s-%s+%s ledger %s+%s', h.shortage_value, h.surplus_value, h.compensator_sum, k.net_shortage, k.compensated), ', ')
+      from counted k full join app.stock_count_history h on h.id = k.id
+      where k.id is null or h.id is null or h.shortage_value - h.surplus_value <> k.net_shortage
+        or h.compensator_sum <> k.compensated));
+$$;
+
 create function pg_temp.wrong (p_bought numeric) returns text language plpgsql as $$
 declare v_value numeric;
 begin
@@ -850,7 +905,8 @@ begin
       then format('money: stock %s cogs %s waste %s count %s bought %s', v_value, pg_temp.line('cogs'), pg_temp.line('waste'), pg_temp.line('count'), p_bought) end,
     case when pg_temp.before_window() <> '0 0' then 'closed day written ' || pg_temp.before_window() end,
     case when (select count(*) <> count(distinct t_change) from app.accounting_runs) then 'shared instant' end,
-    case when not pg_temp.walks_change_nothing() then 'walks differ' end);
+    case when not pg_temp.walks_change_nothing() then 'walks differ' end,
+    nullif(pg_temp.pages_wrong(), ''));
 end;
 $$;
 
@@ -924,7 +980,8 @@ begin
         else greatest(v_wall - make_interval(hours => pg_temp.r(p_seed, i, 'hours', 30)), '2026-10-01 10:00+00'::timestamptz)
       end;
 
-      v_op := case when i = 1 then 0 else pg_temp.r(p_seed, i, 'op', 26) end;
+      -- Every third story sorts early, so that later steps move under a sort.
+      v_op := case when i = 1 then 0 when i = 2 and p_seed % 3 = 0 then 23 else pg_temp.r(p_seed, i, 'op', 26) end;
       v_w := 1 + pg_temp.r(p_seed, i, 'doc', 2);
       v_lines := case pg_temp.r(p_seed, i, 'kind', 3)
         when 0 then jsonb_build_object('A', pg_temp.kg(p_seed, i, 'qa', 9))
@@ -976,10 +1033,13 @@ begin
             v_pending := true;
           end if;
         elsif v_op < 24 then
-          v_step := format('sort at=%s', v_at);
+          -- Up to 4 kg of the mixed fish, part of it lost.
+          v_qty := 1 + pg_temp.r(p_seed, i, 'st', 4);
+          v_step := format('sort %s at=%s', v_qty, v_at);
           perform pg_temp.sort(jsonb_build_object('request_id', gen_random_uuid(),
-            'mixed_item_id', 'cf000000-0000-4000-8000-0000000000f6', 'occurred_at', v_at, 'qty_taken', '1',
-            'lines', jsonb_build_array(jsonb_build_object('item_id', pg_temp.id('A'), 'quantity', '1'))));
+            'mixed_item_id', 'cf000000-0000-4000-8000-0000000000f6', 'occurred_at', v_at, 'qty_taken', v_qty::text,
+            'lines', jsonb_build_array(jsonb_build_object('item_id', pg_temp.id('A'),
+              'quantity', greatest(v_qty - pg_temp.r(p_seed, i, 'sl', 2), 1)::text))));
         else
           select token into v_token from app.order_decision_queue where order_id = 'o1';
           if v_token is not null then
@@ -1443,7 +1503,8 @@ create function pg_temp.sound () returns text language sql as $$
     (select string_agg(a.check_name || ' ' || a.expected || '/' || a.found, ', ') from app.audit_accounting_state() a),
     case when exists (select 1 from app.accounting_work_state w where w.failed_at is not null) then 'parked' end,
     case when pg_temp.before_window() <> '0 0' then 'closed day written ' || pg_temp.before_window() end,
-    case when not pg_temp.walks_change_nothing() then 'walks differ' end);
+    case when not pg_temp.walks_change_nothing() then 'walks differ' end,
+    nullif(pg_temp.pages_wrong(), ''));
 $$;
 
 -- The start of a ledger: empty; maybe a count prepared before the opening, or one
@@ -2110,7 +2171,14 @@ select
     format('[story] %s', k.seed)
   )
 from
-  generate_series(1, 14) k (seed);
+  -- 54, 55 and 70 hold old-dated sorts (70 with a loss).
+  (
+    select
+      generate_series(1, 14)
+    union all
+    select
+      unnest(array[54, 55, 70])
+  ) k (seed);
 
 select
   is (

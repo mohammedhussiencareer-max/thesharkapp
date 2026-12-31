@@ -92,6 +92,13 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// After the activation a count needs a complete sync. These runs read the shift of the
+// count. Shortcut: the server gives a 'recent' run no mark; the fixture writes one and
+// assumes that the run read every shift that the count needs.
+const completeMark = `insert into app.pos_sync_complete_runs (run_id, from_at, started_at, finished_at, history_start)
+select r.id, app.pos_sync_history_start(), r.started_at, r.finished_at, app.pos_sync_history_start()
+from app.pos_sync_runs r where r.id = :run_id;`;
+
 async function race(holderSql, waiterSql) {
   const holder = psql(holderSql);
   await sleep(300);
@@ -192,15 +199,28 @@ function workerShiftJson(stamp) {
   }).replaceAll("'", "''");
 }
 
+async function waitUntil(at) {
+  await execOk(`
+select pg_sleep(
+  greatest(0, extract(epoch from ('${at}'::timestamptz - pg_catalog.clock_timestamp()))) + 0.1
+);
+`);
+}
+
+// Marks just after every movement so far: a sale, then a count, then a later
+// sale, some seconds ahead. A count that names a time ahead of the clock is
+// stored at the clock, and the worker leaves an order dated after the clock in
+// the queue. So the first sale is due when this returns, which puts it before
+// the count, and queueDeductible waits until its sale is due.
 async function pinForwardMarks() {
   const line = (
     await execOk(`
 select
-  to_char((t.base + interval '200 milliseconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  to_char((t.base + interval '1 second') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
   || '|' ||
-  to_char((t.base + interval '400 milliseconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  to_char((t.base + interval '5 seconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
   || '|' ||
-  to_char((t.base + interval '600 milliseconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  to_char((t.base + interval '10 seconds') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
 from (
   select greatest(
     app.restatement_window_start() + interval '1 day',
@@ -219,12 +239,7 @@ from (
   )
     .trim()
     .split('|');
-  // The marks must be past when they are used: an order dated after the ledger
-  // clock is not due and is never at the head of the queue, and a count time
-  // ahead of the clock is taken as the time of the call.
-  await execOk(`
-    select pg_sleep(greatest(0, extract(epoch from ('${line[2]}'::timestamptz - pg_catalog.clock_timestamp()))) + 0.05);
-  `);
+  await waitUntil(line[0]);
   return { early: line[0], mid: line[1], late: line[2] };
 }
 
@@ -413,6 +428,8 @@ insert into app.pos_order_lines (
 select app.append_pos_cost_input('${orderId}', null, 'sync');
 commit;
 `);
+  // `at` is the SQL literal of the time.
+  await waitUntil(at.slice(1, -1));
   const queued = await head();
   if (queued.orderId !== orderId || !queued.generation) {
     throw new Error(
@@ -634,6 +651,16 @@ select app.record_opening_stock(
 );
 commit;
 `);
+  // Activation needs a good period sync that began after the opening stock.
+  await execOk(`
+begin;
+${claims()}
+select (app.start_pos_sync_period(gen_random_uuid()) ->> 'run_id')::bigint as run_id \\gset
+select app.ingest_pos_sync_page(:run_id, '[]'::jsonb, '[]'::jsonb);
+select app.apply_pos_sync_scope(:run_id, app.pos_sync_disappeared_orders(:run_id), '{}'::text[]);
+select app.finish_pos_sync_period(:run_id, 'ok', '{}'::jsonb, null);
+commit;
+`);
   const tokenAB = (await execOk(`select app.opening_manifest_token();`)).trim();
 
   const activateHolds = await raceTwo(
@@ -825,6 +852,7 @@ select app.ingest_pos_batch(
   '{"shift_ids":["race-shift"]}'::jsonb
 );
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
+${completeMark}
 commit;
 `);
 
@@ -849,6 +877,7 @@ select app.ingest_pos_batch(
   '{"shift_ids":["race-shift"]}'::jsonb
 );
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
+${completeMark}
 commit;
 `,
   );
@@ -879,6 +908,7 @@ select app.ingest_pos_batch(
   '{"shift_ids":["race-shift"]}'::jsonb
 );
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
+${completeMark}
 commit;
 `);
 
@@ -896,6 +926,7 @@ select app.ingest_pos_batch(
 );
 select pg_sleep(${holdMs});
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
+${completeMark}
 commit;
 `,
     `
@@ -1000,6 +1031,7 @@ select app.ingest_pos_batch(
   '{"shift_ids":["race-w-shift"]}'::jsonb
 );
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
+${completeMark}
 commit;
 `,
   );
@@ -1033,6 +1065,7 @@ select app.ingest_pos_batch(
 );
 select pg_sleep(${holdMs});
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
+${completeMark}
 commit;
 `,
     workerSql(secondHead.orderId, secondHead.generation, false),
@@ -1077,6 +1110,7 @@ select app.ingest_pos_batch(
   '{"shift_ids":["race-shift","race-w-shift"]}'::jsonb
 );
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
+${completeMark}
 commit;
 `);
   const countOrder = await queueDeductible('race-c1', `'${saleAtFirst}'`);
@@ -1131,6 +1165,7 @@ select app.ingest_pos_batch(
   '{"shift_ids":["race-shift","race-w-shift"]}'::jsonb
 );
 select app.finish_pos_sync_run(:run_id, 'ok', '{}'::jsonb, '');
+${completeMark}
 commit;
 `);
   await drain();
