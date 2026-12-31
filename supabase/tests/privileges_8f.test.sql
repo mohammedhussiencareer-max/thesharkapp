@@ -5,7 +5,7 @@
 --   1. every created table: RLS on, no policy, no API-role privilege, no sequence
 --      privilege, and a real select as anon / authenticated / service_role is refused
 --   2. every function the migration creates for the first time: not executable by
---      anon, authenticated, service_role or PUBLIC, except the two reviewed readers
+--      anon, authenticated, service_role or PUBLIC, except the three reviewed readers
 --   3. backup_reader (provision script grants applied here): reads every created
 --      table, writes none, executes no function in app or ledger_scratch
 --   4. nothing an API role can reach writes a checkpoint
@@ -296,8 +296,8 @@ select
         has_function_privilege('authenticated', oid, 'execute')
         or has_function_privilege('service_role', oid, 'execute')
     ),
-    'app.owner_reversal_settlement_splits, app.recover_accounting_attempt',
-    'only the two reviewed readers are executable by authenticated or service_role'
+    'app.current_decision_basis, app.owner_reversal_settlement_splits, app.recover_accounting_attempt',
+    'only the three reviewed readers are executable by authenticated or service_role'
   );
 
 select

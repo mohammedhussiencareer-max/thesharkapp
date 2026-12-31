@@ -3115,6 +3115,11 @@ isOneToOne: true
         isOneToOne: true
         isSetofReturn: false
       } },
+"current_decision_basis":
+{ Args: { "p_order_id": string }; Returns: {
+              "context": Json,"cost_input_id": number,"token": string
+            }[]
+                           },
 "current_shift_start":
 { Args: Record<PropertyKey, never>; Returns: string
                            },
@@ -3175,6 +3180,9 @@ isOneToOne: true
                            },
 "ensure_source_class_interval":
 { Args: { "p_at": string,"p_bucket": string,"p_item_id": string,"p_movement_id": number,"p_operation_id": number,"p_pos": number,"p_report_class": string,"p_source_id": string,"p_source_kind": string,"p_waste_reason": string }; Returns: undefined
+                           },
+"entry_position":
+{ Args: { "p_first_position": number,"p_fresh_position": number,"p_keeps_first": boolean }; Returns: number
                            },
 "expand_recipe":
 { Args: { "p_at": string,"p_output_qty": number,"p_output_unit": string,"p_recipe_id": string }; Returns: Json
@@ -3301,6 +3309,9 @@ isOneToOne: true
 "ledger_posting_instant":
 { Args: Record<PropertyKey, never>; Returns: string
                            },
+"ledger_reading":
+{ Args: Record<PropertyKey, never>; Returns: string
+                           },
 "legacy_costing_snapshot_work":
 { Args: { "p_at": string,"p_change_id": number }; Returns: Json
                            },
@@ -3362,6 +3373,9 @@ isOneToOne: true
 { Args: { "p_order_id": string }; Returns: {
               "lines_covered": number,"lines_denom": number,"ready": number
             }[]
+                           },
+"order_entry_remains":
+{ Args: { "p_item_id": string,"p_order_id": string }; Returns: boolean
                            },
 "order_processing_input_id":
 { Args: { "p_order_id": string }; Returns: number
@@ -3934,6 +3948,9 @@ isOneToOne: true
 "replay_write_cover_pairs":
 { Args: { "p_cause": string }; Returns: undefined
                            },
+"reserve_ledger_instant":
+{ Args: { "p_at": string }; Returns: undefined
+                           },
 "resolve_line_requirements":
 { Args: { "p_line_id": string,"p_order_id": string }; Returns: Json
                            },
@@ -4077,6 +4094,9 @@ isOneToOne: true
 "sort_family_ids":
 { Args: { "p_item_id": string }; Returns: (string)[]
                            },
+"source_closed_items":
+{ Args: { "p_movement_ids": (number)[],"p_posted_at": string,"p_source_id": string,"p_source_kind": string }; Returns: (string)[]
+                           },
 "source_entry_end":
 { Args: { "p_item_id": string,"p_movement_id": number,"p_source_id": string,"p_source_kind": string }; Returns: number
                            },
@@ -4099,6 +4119,9 @@ isOneToOne: true
                            },
 "spread_recompute_item":
 { Args: { "p_item_id": string }; Returns: undefined
+                           },
+"standing_position":
+{ Args: { "p_item_id": string,"p_movement_ids": (number)[] }; Returns: number
                            },
 "start_pos_sync_period":
 { Args: { "p_client_start_id": string,"p_full"?: boolean }; Returns: Json
@@ -4144,6 +4167,9 @@ isOneToOne: true
                            },
 "waste_piece_root":
 { Args: { "p_movement_id": number }; Returns: number
+                           },
+"work_waits":
+{ Args: { "p_result": Json }; Returns: boolean
                            }
           }
           Enums: {

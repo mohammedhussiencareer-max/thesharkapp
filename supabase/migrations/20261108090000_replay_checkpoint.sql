@@ -2738,6 +2738,106 @@ from
   authenticated,
   service_role;
 
+-- Rule I (round 8x): one reading of the server clock per ledger transaction.
+-- The first read under the ledger lock is kept for the statement that made it
+-- (a client call is one statement and one transaction; a worker call that spans
+-- several reads once in each). Every decision under the lock takes this
+-- reading: document time, due or not due, the window, the posting instant and
+-- the generated timestamps. The test pin is part of the key, so a test that
+-- moves its clock reads again.
+create table ledger_scratch.ledger_clock_reading (
+  backend_pid integer primary key,
+  xact_id xid8 not null,
+  statement_at timestamptz not null,
+  test_source text not null,
+  reading timestamptz not null
+);
+
+comment on table ledger_scratch.ledger_clock_reading is 'Transient. The one server clock reading of the running ledger call of a backend. Holds no accounting state.';
+
+alter table ledger_scratch.ledger_clock_reading enable row level security;
+
+revoke all on ledger_scratch.ledger_clock_reading
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+create function app.ledger_reading () returns timestamptz language plpgsql volatile security definer
+set
+  search_path = '' as $$
+declare
+  -- A cache key only; what it may set is decided by app.test_clock_pin().
+  v_source text := coalesce(pg_catalog.current_setting ('app.test_clock', true), '');
+  v_at timestamptz;
+begin
+  select r.reading
+  into v_at
+  from ledger_scratch.ledger_clock_reading r
+  where r.backend_pid = pg_catalog.pg_backend_pid ()
+    and r.xact_id = pg_catalog.pg_current_xact_id_if_assigned ()
+    and r.statement_at = pg_catalog.statement_timestamp ()
+    and r.test_source = v_source;
+
+  if v_at is not null then
+    return v_at;
+  end if;
+
+  v_at := app.accounting_clock_now ();
+
+  -- Only the holder of the ledger lock decides anything with it.
+  -- While the ledger has no posting, an instant more than 60 days ahead of this
+  -- reading came from a wrong clock: nothing posted depends on it, so it goes.
+  if exists (
+    select 1
+    from pg_catalog.pg_locks held
+    where held.locktype = 'advisory'
+      and held.pid = pg_catalog.pg_backend_pid ()
+      and held.granted
+      and held.objsubid = 1
+      and held.classid = ((7342750000000000001::bigint >> 32) & 4294967295::bigint)::oid
+      and held.objid = (7342750000000000001::bigint & 4294967295::bigint)::oid
+  ) then
+    -- Asked first: the ledger tables are looked at only when it is so.
+    if exists (
+      select 1 from app.accounting_window_watermark w
+      where w.last_instant > v_at + interval '60 days'
+    ) then
+      delete from app.accounting_window_watermark w
+      where w.last_instant > v_at + interval '60 days'
+        and not exists (select 1 from app.stock_movements)
+        and not exists (select 1 from app.opening_stocks);
+    end if;
+
+    insert into ledger_scratch.ledger_clock_reading as r (backend_pid, xact_id, statement_at, test_source, reading)
+    values (
+      pg_catalog.pg_backend_pid (),
+      pg_catalog.pg_current_xact_id (),
+      pg_catalog.statement_timestamp (),
+      v_source,
+      v_at
+    )
+    on conflict (backend_pid) do update
+    set xact_id = excluded.xact_id,
+      statement_at = excluded.statement_at,
+      test_source = excluded.test_source,
+      reading = excluded.reading;
+  end if;
+
+  return v_at;
+end;
+$$;
+
+comment on function app.ledger_reading () is 'Private. The server clock as the running ledger call reads it: read once under the ledger lock and kept for the call.';
+
+revoke all on function app.ledger_reading ()
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 create function app.restatement_window_start (p_at timestamptz default null) returns timestamptz language plpgsql stable security definer
 set
   search_path = ''
@@ -2931,6 +3031,33 @@ from
   authenticated,
   service_role;
 
+-- Rule I: an instant given to something that is stored is taken at once, after
+-- the step check, also on a ledger that has posted nothing yet.
+create function app.reserve_ledger_instant (p_at timestamptz) returns void language plpgsql volatile security definer
+set
+  search_path = '' as $$
+declare
+  -- The step is judged by the clock, not by p_at: a count can be dated back.
+  v_window timestamptz := app.restatement_window_start (greatest (p_at, app.ledger_clock_now ()));
+begin
+  perform app.assert_accounting_window_watermark (v_window);
+
+  insert into app.accounting_window_watermark as w (id, window_start, updated_at, last_instant)
+  values (1, v_window, app.ledger_reading (), p_at)
+  on conflict (id) do update
+  set last_instant = greatest(w.last_instant, excluded.last_instant);
+end;
+$$;
+
+comment on function app.reserve_ledger_instant (timestamptz) is 'Private. No later posting stands before p_at. Refuses a clock that is more than 60 days ahead before anything is stored. Caller holds the ledger lock.';
+
+revoke all on function app.reserve_ledger_instant (timestamptz)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 -- ----------------------------------------------------------------------------
 -- Rule T (round 8u): no event of the ledger is later than the moment it is
 -- written. Every writer of a dated document (purchase, waste, sort, count,
@@ -2967,7 +3094,7 @@ begin
   -- A document dated now (by the server clock) or later stands at the instant
   -- of its posting: written later stands later. (Inside a posting the time has
   -- already been decided.)
-  if (app.current_accounting_posting ()).id is null and p_at >= app.accounting_clock_now () then
+  if (app.current_accounting_posting ()).id is null and p_at >= app.ledger_reading () then
     return v_posting;
   end if;
 
@@ -3010,7 +3137,7 @@ declare
   v_now timestamptz;
   v_last timestamptz;
 begin
-  v_now := app.accounting_clock_now ();
+  v_now := app.ledger_reading ();
 
   select w.last_instant
   into v_last
@@ -3041,7 +3168,7 @@ declare
 begin
   perform app.assert_ledger_lock_held ();
 
-  v_now := app.accounting_clock_now ();
+  v_now := app.ledger_reading ();
 
   select w.last_instant
   into v_last
@@ -4125,7 +4252,7 @@ set
 declare
   v_qty numeric(20, 6) := coalesce(p_qty_delta, 0);
   v_amt numeric(14, 2) := pg_catalog.round(coalesce(p_amount_delta, 0), 2);
-  v_now timestamptz := coalesce(p_at, pg_catalog.clock_timestamp());
+  v_now timestamptz := coalesce(p_at, app.ledger_reading ());
 begin
   if p_source_kind is null
   or p_source_id is null
@@ -20502,7 +20629,8 @@ begin
       end if;
 
       if v_res ->> 'outcome' in ('applied', 'unchanged', 'none')
-      and v_res ->> 'reason' is distinct from 'no_input' then
+      and v_res ->> 'reason' is distinct from 'no_input'
+      and not app.work_waits (v_res) then
         v_batch := null;
 
         if v_res ? 'application_id' then
@@ -20752,7 +20880,8 @@ begin
     end if;
 
     if v_res ->> 'outcome' in ('applied', 'unchanged', 'none')
-    and v_res ->> 'reason' is distinct from 'no_input' then
+    and v_res ->> 'reason' is distinct from 'no_input'
+    and not app.work_waits (v_res) then
       v_batch := null;
 
       if v_res ? 'application_id' then
@@ -21222,6 +21351,7 @@ begin
         if not (
           v_frozen_res ->> 'outcome' in ('applied', 'unchanged', 'none')
           and v_frozen_res ->> 'reason' is distinct from 'no_input'
+          and not app.work_waits (v_frozen_res)
         ) then
           perform app.enqueue_accounting_event (
             v_frozen_order,
@@ -21383,6 +21513,10 @@ begin
     begin
       v_result := app.process_order_accounting (v_order, p_attempt_id, v_gen);
 
+      if app.work_waits (v_result) then
+        raise exception 'the order is not due' using errcode = 'QWAIT';
+      end if;
+
       select
         coalesce(
           pg_catalog.array_agg(b.value::uuid),
@@ -21452,6 +21586,19 @@ begin
         else null;
       end case;
     exception
+      when sqlstate 'QWAIT' then
+        -- The order waits: it takes the time it was judged by as its due time,
+        -- so it steps back and does not hold the orders behind it.
+        update app.accounting_work_queue waiting
+        set
+          due_at = (
+            select s.ordered_at
+            from app.pos_cost_inputs i
+            join app.pos_order_snapshots s on s.id = i.snapshot_id
+            where i.id = app.order_processing_input_id (v_order)
+          )
+        where
+          waiting.order_id = v_order;
       when others then
         get stacked diagnostics v_sqlstate = returned_sqlstate,
         v_msg = message_text,
@@ -21963,6 +22110,118 @@ begin
 end;
 $$;
 
+-- Rule E (round 8x), one for orders and documents: what stands of an item keeps
+-- its position. Anything else is a new entry and takes a fresh one, except
+-- where no earlier entry of the item can be met in the ledger: the source's
+-- first posting, and an order whose earlier rows of the item were all taken back
+-- by reversal (an incomplete spell), which keep the order's own position.
+create function app.entry_position (
+  p_keeps_first boolean,
+  p_first_position bigint,
+  p_fresh_position bigint
+) returns bigint language sql immutable
+set
+  search_path = '' as $$
+  select case when p_keeps_first then p_first_position else p_fresh_position end;
+$$;
+
+comment on function app.entry_position (boolean, bigint, bigint) is 'Private. The event position of a new entry of a source.';
+
+-- True when rows of an earlier entry of this item of an order are still in the
+-- ledger: posted and never reversed (returned through closed rows, say).
+create function app.order_entry_remains (p_order_id text, p_item_id uuid) returns boolean language sql stable security definer
+set
+  search_path = ''
+set
+  enable_seqscan = off as $$
+  select exists (
+    select 1
+    from app.order_cost_movement_links l
+    join app.stock_movements sm on sm.id = l.movement_id
+    where l.order_id = p_order_id
+      and sm.item_id = p_item_id
+      and sm.movement_type in ('sale'::app.movement_type, 'waste'::app.movement_type)
+      and not exists (
+        select 1
+        from app.stock_movements rev
+        where rev.reverses_movement_id = sm.id
+          and rev.reverses_movement_id is not null
+      )
+  );
+$$;
+
+comment on function app.order_entry_remains (text, uuid) is 'Private. True when an earlier entry of the item of an order is still in the ledger.';
+
+create function app.standing_position (p_movement_ids bigint[], p_item_id uuid) returns bigint language sql stable security definer
+set
+  search_path = '' as $$
+  select min(coalesce(standing.event_position, standing.id))
+  from app.stock_movements standing
+  where standing.id = any (p_movement_ids)
+    and standing.item_id = p_item_id;
+$$;
+
+comment on function app.standing_position (bigint[], uuid) is 'Private. The position that the listed movements of an item stand at.';
+
+-- Rule R (round 8x), one for orders and documents: whether an item of a source
+-- goes through closed rows depends on that item alone. Listed are the items with
+-- a standing movement whose entry was posted before the window, or whose own
+-- surviving effects reach before it.
+create function app.source_closed_items (
+  p_source_kind text,
+  p_source_id text,
+  p_movement_ids bigint[],
+  p_posted_at timestamptz
+) returns uuid[] language sql stable security definer
+set
+  search_path = '' as $$
+  select coalesce(pg_catalog.array_agg(standing.item_id), '{}'::uuid[])
+  from (
+    select sm.item_id, least(min(sm.occurred_at), p_posted_at) as first_at
+    from app.stock_movements sm
+    where sm.id = any (p_movement_ids)
+    group by sm.item_id
+  ) standing
+  where standing.first_at < app.restatement_window_start ()
+    or (
+      not app.is_authorized_historical_run ()
+      and exists (
+        select 1
+        from app.source_unwind_effects (p_source_kind, p_source_id, array[standing.item_id], p_movement_ids) e
+        where e.effective_at < app.restatement_window_start ()
+      )
+    );
+$$;
+
+comment on function app.source_closed_items (text, text, bigint[], timestamptz) is 'Private. The standing items of a source whose correction goes through closed rows.';
+
+revoke all on function app.entry_position (boolean, bigint, bigint),
+app.order_entry_remains (text, uuid),
+app.standing_position (bigint[], uuid),
+app.source_closed_items (text, text, bigint[], timestamptz)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
+-- Rule Q (round 8x): an order that is not due yet was not applied: its queue
+-- row, events and decision stay.
+create function app.work_waits (p_result jsonb) returns boolean language sql immutable
+set
+  search_path = '' as $$
+  select coalesce(p_result ->> 'reason' = 'not_due', false);
+$$;
+
+comment on function app.work_waits (jsonb) is 'Private. True when nothing was done with the order''s work and it has to be done later.';
+
+revoke all on function app.work_waits (jsonb)
+from
+  public,
+  anon,
+  authenticated,
+  service_role;
+
 create or replace function app.process_order_accounting (
   p_order_id text,
   p_attempt_id uuid,
@@ -22022,7 +22281,7 @@ declare
   v_closed_post boolean := false;
   v_prev_app app.order_cost_applications%rowtype;
   v_live_phys_ids bigint[];
-  v_any_live_closed boolean := false;
+  v_closed_items uuid[] := '{}'::uuid[];
   v_dep_reqs jsonb := '[]'::jsonb;
   v_engine_reqs jsonb := '[]'::jsonb;
   v_dep_batch uuid := null;
@@ -22107,7 +22366,7 @@ begin
     h.order_id = p_order_id
   for update;
 
-  v_now := pg_catalog.clock_timestamp ();
+  v_now := app.ledger_reading ();
 
   if exists (
     select
@@ -22811,9 +23070,8 @@ begin
         limit 1;
 
         select
-          pg_catalog.array_agg(sm.id order by sm.id),
-          coalesce(bool_or(sm.occurred_at < app.restatement_window_start ()), false)
-        into v_live_phys_ids, v_any_live_closed
+          pg_catalog.array_agg(sm.id order by sm.id)
+        into v_live_phys_ids
         from app.order_cost_movement_links l
         join app.stock_movements sm on sm.id = l.movement_id
         where l.order_id = p_order_id
@@ -22821,11 +23079,13 @@ begin
           and app.source_movement_is_living ('order', p_order_id, sm.item_id, sm.id);
       end if;
 
-      -- Separate zero-quantity financial reclassification transfer entries from
-      -- the decision to treat the order as closed. Only pre-window instants or
-      -- genuine closed postings (non-reclass closed_period rows with no live
-      -- in-window physical movements) take the closed-period branch.
-      v_closed_post := not exists (
+      -- Only an order dated before the window is closed as a whole. Everything
+      -- else is decided per item (rule R): a frozen activation input posts on
+      -- its own day.
+      v_closed_post := false;
+      v_closed_items := '{}'::uuid[];
+
+      if not exists (
         select
           1
         from
@@ -22841,59 +23101,19 @@ begin
               posted.order_id = frozen.order_id
               and posted.cost_input_id = frozen.cost_input_id
           )
-      )
-      and (
-        (
-          v_snap.ordered_at >= v_start
-          and v_snap.ordered_at < app.restatement_window_start ()
-        )
-        or (
-          v_owner_id is not null
-          and (
-            v_prev_app.occurred_at < app.restatement_window_start ()
-            or v_any_live_closed
-            -- The clock of the POS can run ahead of this server. Then a decision
-            -- can stand on the day before the order: that day closes first, and
-            -- from then on the decision can only be corrected, not taken back.
-            or (
-              coalesce(pg_catalog.array_length(v_live_phys_ids, 1), 0) > 0
-              and exists (
-                select
-                  1
-                from
-                  -- Only the items with a living movement: a frozen return of an
-                  -- item that the living entry does not hold says nothing here.
-                  app.source_unwind_effects (
-                    'order',
-                    p_order_id,
-                    array(select distinct sm.item_id from app.stock_movements sm where sm.id = any (v_live_phys_ids)),
-                    v_live_phys_ids
-                  ) e
-                where
-                  e.effect_kind <> 'addition'
-                  and e.effective_at < app.restatement_window_start ()
-              )
-            )
-            or (
-              coalesce(pg_catalog.array_length(v_live_phys_ids, 1), 0) = 0
-              and exists (
-                select
-                  1
-                from
-                  app.order_cost_movement_links link
-                  join app.stock_movements posted_move on posted_move.id = link.movement_id
-                where
-                  link.order_id = p_order_id
-                  and posted_move.movement_type = 'closed_period'::app.movement_type
-                  and (
-                    posted_move.quantity <> 0
-                    or coalesce(posted_move.dependent_role, '') not in ('reclass_out', 'reclass_in')
-                  )
-              )
-            )
-          )
-        )
-      );
+      ) then
+        v_closed_post := v_snap.ordered_at >= v_start
+        and v_snap.ordered_at < app.restatement_window_start ();
+
+        if v_owner_id is not null then
+          v_closed_items := app.source_closed_items (
+            'order',
+            p_order_id,
+            v_live_phys_ids,
+            v_prev_app.occurred_at
+          );
+        end if;
+      end if;
 
       -- Plan the ordinary replacement. It is chosen only when everything that it
       -- would unwind for the items that it retires is in the open window.
@@ -22935,9 +23155,25 @@ begin
             group by sm.item_id
             order by sm.item_id
           loop
-            if v_disposition not in ('sale', 'prepared_waste') and v_item_row.has_return then
+            if v_item_row.item_id = any (v_closed_items)
+            or (v_disposition not in ('sale', 'prepared_waste') and v_item_row.has_return) then
               v_dep_reqs := v_dep_reqs || pg_catalog.jsonb_build_array(
-                pg_catalog.jsonb_build_object('stock_item_id', v_item_row.item_id::text, 'quantity', 0)
+                pg_catalog.jsonb_build_object(
+                  'stock_item_id',
+                  v_item_row.item_id::text,
+                  'quantity',
+                  case
+                    when v_disposition in ('sale', 'prepared_waste') then coalesce(
+                      (
+                        select sum((r.value ->> 'quantity')::numeric)
+                        from pg_catalog.jsonb_array_elements(coalesce(v_reqs, '[]'::jsonb)) as r (value)
+                        where (r.value ->> 'stock_item_id')::uuid = v_item_row.item_id
+                      ),
+                      0::numeric
+                    )
+                    else 0::numeric
+                  end
+                )
               );
             else
               v_retire_ids := v_retire_ids || v_item_row.move_ids;
@@ -23074,6 +23310,7 @@ begin
               continue;
             elsif (v_class_changed and v_item_row.old_qty > 0 and v_item_row.new_qty = v_item_row.old_qty)
             or v_item_row.has_return
+            or v_item_row.item_id = any (v_closed_items)
             or (v_item_row.old_qty > 0 and coalesce(pg_catalog.array_length(v_item_row.live_ids, 1), 0) = 0) then
               v_dep_reqs := v_dep_reqs || pg_catalog.jsonb_build_array(
                 pg_catalog.jsonb_build_object(
@@ -23092,16 +23329,6 @@ begin
               end if;
             end if;
           end loop;
-        end if;
-
-        if coalesce(pg_catalog.array_length(v_unwind_items, 1), 0) > 0
-        and not app.is_authorized_historical_run ()
-        and exists (
-          select 1
-          from app.source_unwind_effects ('order', p_order_id, v_unwind_items, v_retire_ids) e
-          where e.effective_at < app.restatement_window_start ()
-        ) then
-          v_closed_post := true;
         end if;
       end if;
 
@@ -23247,22 +23474,19 @@ begin
 
           -- Rule N: as for a waste document. Only the first posting of an order
           -- takes the order's own position for every item.
-          v_new_event := case
-            when v_owner_id is null then v_event
-            else pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'))
-          end;
+          v_new_event := pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'));
 
           select pg_catalog.jsonb_agg(
             line.value || pg_catalog.jsonb_build_object(
               'event_position',
               coalesce(
-                (
-                  select min(coalesce(standing.event_position, standing.id))
-                  from app.stock_movements standing
-                  where standing.id = any (coalesce(v_retire_ids, '{}'::bigint[]))
-                    and standing.item_id = (line.value ->> 'item_id')::uuid
-                ),
-                v_new_event
+                app.standing_position (v_retire_ids, (line.value ->> 'item_id')::uuid),
+                app.entry_position (
+                  v_owner_id is null
+                  and not app.order_entry_remains (p_order_id, (line.value ->> 'item_id')::uuid),
+                  v_event,
+                  v_new_event
+                )
               )
             )
             order by line.ordinality
@@ -28184,9 +28408,7 @@ begin
 
     -- Rule M: the stored time of the count is one the ledger has given out; no
     -- later posting may stand before it.
-    update app.accounting_window_watermark w
-    set last_instant = v_counted_at
-    where w.id = 1 and (w.last_instant is null or w.last_instant < v_counted_at);
+    perform app.reserve_ledger_instant (v_counted_at);
 
     return pg_catalog.jsonb_build_object('status', 'waiting_for_sync');
   end if;
@@ -28194,6 +28416,13 @@ begin
   if v_stored_payload is distinct from v_payload then
     raise exception 'request_id already used for a different count'
       using errcode = '22023';
+  end if;
+
+  -- Only a count prepared on an empty ledger by a wrong clock can be this far
+  -- ahead; its time means nothing.
+  if v_stored_at > app.ledger_reading () + interval '60 days' then
+    raise exception 'the server clock was wrong when this count was prepared: prepare the count again'
+      using errcode = '55000';
   end if;
 
   v_counted_at := coalesce(v_stored_at, app.ledger_document_time (v_counted_at));
@@ -28715,6 +28944,8 @@ begin
   end if;
 
   perform app.finish_accounting_posting(v_posting_token);
+  -- Rule I: the stored time of a count is taken, also when nothing was posted.
+  perform app.reserve_ledger_instant (v_counted_at);
   return pg_catalog.jsonb_build_object(
     'status',
     'posted',
@@ -29347,6 +29578,13 @@ begin
     v_work := pg_catalog.jsonb_build_object('outcome', 'none', 'reason', 'not_due');
   else
     v_work := app.apply_decision_work (p_order_id);
+
+    if app.work_waits (v_work) then
+      select queue.due_at
+      into v_due
+      from app.accounting_work_queue queue
+      where queue.order_id = p_order_id;
+    end if;
   end if;
 
   select
@@ -29448,6 +29686,115 @@ begin
   end loop;
 
   return null;
+end;
+$$;
+
+create or replace function app.apply_decision_work (p_order_id text) returns jsonb language plpgsql volatile security definer
+set
+  search_path = '' as $$
+declare
+  v_new boolean;
+  v_gen integer;
+  v_attempt uuid := pg_catalog.gen_random_uuid ();
+  v_result jsonb;
+  v_blocked uuid[];
+begin
+  perform app.assert_ledger_lock_held ();
+
+  select
+    pe.has_new,
+    pe.eff_generation
+  into
+    v_new,
+    v_gen
+  from
+    app.accounting_order_pending (p_order_id) pe;
+
+  if v_gen is null then
+    raise exception 'no pending accounting work for the order'
+      using errcode = '55000';
+  end if;
+
+  -- Rule Q: claim and evaluation stand or fall together.
+  begin
+  if v_new then
+    update app.accounting_work_events e
+    set
+      work_generation = v_gen
+    where
+      e.order_id = p_order_id
+      and e.work_generation is null;
+
+    update app.accounting_work_state ws
+    set
+      work_generation = v_gen,
+      attempts = 0,
+      failed_at = null,
+      updated_at = pg_catalog.clock_timestamp ()
+    where
+      ws.order_id = p_order_id;
+  end if;
+
+  v_result := app.process_order_accounting (p_order_id, v_attempt, v_gen);
+
+  if app.work_waits (v_result) then
+    raise exception 'the order is not due' using errcode = 'QWAIT';
+  end if;
+  exception
+    when sqlstate 'QWAIT' then
+      return pg_catalog.jsonb_build_object('outcome', 'none', 'reason', 'not_due');
+  end;
+
+  select
+    coalesce(
+      pg_catalog.array_agg(b.value::uuid),
+      '{}'::uuid[]
+    )
+  into v_blocked
+  from
+    pg_catalog.jsonb_array_elements_text(
+      coalesce(v_result -> 'blocked_item_ids', '[]'::jsonb)
+    ) as b (value);
+
+  update app.accounting_work_state ws
+  set
+    attempts = 0,
+    failed_at = null,
+    last_outcome = v_result ->> 'outcome',
+    last_reason = v_result ->> 'reason',
+    blocked_item_ids = v_blocked,
+    last_error_code = null,
+    updated_at = pg_catalog.clock_timestamp ()
+  where
+    ws.order_id = p_order_id;
+
+  update app.accounting_work_events e
+  set
+    processed_at = pg_catalog.clock_timestamp ()
+  where
+    e.order_id = p_order_id
+    and e.work_generation is not null
+    and e.work_generation <= v_gen
+    and e.processed_at is null;
+
+  insert into
+    app.accounting_work_completions (
+      attempt_id,
+      order_id,
+      work_generation,
+      outcome,
+      application_id
+    )
+  values
+    (
+      v_attempt,
+      p_order_id,
+      v_gen,
+      v_result ->> 'outcome',
+      (v_result ->> 'application_id')::bigint
+    );
+
+  return v_result;
 end;
 $$;
 
@@ -36226,8 +36573,7 @@ declare
   v_closed_waste boolean := false;
   v_first_closed boolean := false;
   v_chain_doc_ids bigint[];
-  v_any_live_closed boolean := false;
-  v_oldest_live timestamptz;
+  v_closed_items uuid[] := '{}'::uuid[];
   v_new_event bigint;
   v_whole_closed boolean := false;
   v_class_changed boolean := false;
@@ -36536,9 +36882,8 @@ begin
     from chain c;
 
     select
-      pg_catalog.array_agg(sm.id order by sm.id),
-      min(sm.occurred_at)
-    into v_old_ids, v_oldest_live
+      pg_catalog.array_agg(sm.id order by sm.id)
+    into v_old_ids
     from app.waste_line_movements wm
     join app.stock_movements sm on sm.id = wm.movement_id
     where wm.document_id = any (coalesce(v_chain_doc_ids, '{}'::bigint[]))
@@ -36718,24 +37063,20 @@ begin
     'manual'
   );
 
-  -- Rule W: closed or open is decided with the window of this posting.
-  v_any_live_closed := coalesce(v_oldest_live < app.restatement_window_start (), false);
-
-  -- Separate closed-period determination from financial transfer entries.
-  -- A chain is whole-closed only if its predecessor, live movements, or new
-  -- instant precede the restatement window, or it has no live physical
-  -- waste_line_movements at all.
+  -- A new document dated before the window, and a correction to such a date,
+  -- are closed as a whole. Everything else is decided per item (rule R), with
+  -- the window of this posting (rule W).
   v_first_closed := v_pred is null
   and not v_void
   and v_at < app.restatement_window_start ();
 
   v_whole_closed := v_pred is not null
-  and (
-    v_prev.occurred_at < app.restatement_window_start ()
-    or (not v_void and v_at < app.restatement_window_start ())
-    or v_any_live_closed
-    or coalesce(pg_catalog.array_length(v_old_ids, 1), 0) = 0
-  );
+  and not v_void
+  and v_at < app.restatement_window_start ();
+
+  if v_pred is not null and not v_whole_closed then
+    v_closed_items := app.source_closed_items ('waste', v_root::text, v_old_ids, v_prev.occurred_at);
+  end if;
 
   -- Plan the in-window correction. It is chosen only when everything that it
   -- would unwind for the items that it retires is in the open window.
@@ -36768,9 +37109,25 @@ begin
         group by sm.item_id
         order by sm.item_id
       loop
-        if v_void and v_item_row.has_return then
+        if v_item_row.item_id = any (v_closed_items)
+        or (v_void and v_item_row.has_return) then
           v_dep_res := v_dep_res || pg_catalog.jsonb_build_array(
-            pg_catalog.jsonb_build_object('item_id', v_item_row.item_id::text, 'base_quantity', 0)
+            pg_catalog.jsonb_build_object(
+              'item_id',
+              v_item_row.item_id::text,
+              'base_quantity',
+              case
+                when v_void then 0::numeric
+                else coalesce(
+                  (
+                    select sum((r.value ->> 'base_quantity')::numeric)
+                    from pg_catalog.jsonb_array_elements(v_res) as r (value)
+                    where (r.value ->> 'item_id')::uuid = v_item_row.item_id
+                  ),
+                  0::numeric
+                )
+              end
+            )
           );
         else
           v_phys_retire_ids := v_phys_retire_ids || v_item_row.move_ids;
@@ -36894,6 +37251,7 @@ begin
           continue;
         elsif (v_class_changed and v_item_row.old_qty > 0 and v_item_row.new_qty = v_item_row.old_qty)
         or v_item_row.has_return
+        or v_item_row.item_id = any (v_closed_items)
         or (v_item_row.old_qty > 0 and coalesce(pg_catalog.array_length(v_item_row.live_ids, 1), 0) = 0) then
           v_dep_res := v_dep_res || pg_catalog.jsonb_build_array(
             pg_catalog.jsonb_build_object(
@@ -36912,19 +37270,6 @@ begin
           end if;
         end if;
       end loop;
-    end if;
-
-    if coalesce(pg_catalog.array_length(v_unwind_items, 1), 0) > 0
-    and not app.is_authorized_historical_run ()
-    and exists (
-      select 1
-      from app.source_unwind_effects ('waste', v_root::text, v_unwind_items, v_phys_retire_ids) e
-      where e.effective_at < app.restatement_window_start ()
-    ) then
-      v_whole_closed := true;
-      v_dep_res := '[]'::jsonb;
-      v_engine_res := '[]'::jsonb;
-      v_phys_retire_items := '{}'::uuid[];
     end if;
   end if;
 
@@ -37042,10 +37387,7 @@ begin
   and pg_catalog.jsonb_array_length(v_engine_res) > 0 then
     -- Rule N: an item with nothing standing in the document is a new entry and
     -- takes a new position; a standing one keeps the position it stands at.
-    v_new_event := case
-      when v_pred is null then v_event
-      else pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'))
-    end;
+    v_new_event := pg_catalog.nextval(pg_catalog.pg_get_serial_sequence('app.stock_movements', 'id'));
 
     -- A line with the same item, time and base quantity as before reposts each previous piece, in order.
     with
@@ -37094,13 +37436,8 @@ begin
           null,
           'event_position',
           coalesce(
-            (
-              select min(coalesce(standing.event_position, standing.id))
-              from app.stock_movements standing
-              where standing.id = any (v_phys_retire_ids)
-                and standing.item_id = req.item_id::uuid
-            ),
-            v_new_event
+            app.standing_position (v_phys_retire_ids, req.item_id::uuid),
+            app.entry_position (v_pred is null, v_event, v_new_event)
           )
         )
         order by
@@ -39443,57 +39780,252 @@ from
 -- not processed until it is due, yet a decision is judged against it. The row
 -- the owner reads is moved to that version at once, so the queue shows the
 -- content and the token the writer accepts; an older token stays refused.
-create function app.trg_refresh_deferred_disposition () returns trigger language plpgsql security definer
+-- Rule D (round 8x): the decision shown is the decision judged. The queue
+-- computes the context and the token when it is read, from the same input and
+-- the same function as app.set_order_disposition.
+create function app.current_decision_basis (p_order_id text) returns table (cost_input_id bigint, context jsonb, token text) language plpgsql stable security definer
 set
   search_path = '' as $$
+#variable_conflict use_column
 declare
   v_event bigint;
+  v_stored_token text;
+  v_input bigint;
   v_ctx jsonb;
 begin
-  select ds.event_id
-  into v_event
-  from app.order_disposition_state ds
-  join app.pos_order_snapshots snap on snap.id = new.snapshot_id
-  where ds.order_id = new.order_id
-    and ds.is_open
-    and ds.event_id is not null
-    and snap.ordered_at > app.ledger_clock_now ()
-  for update of ds;
-
-  if v_event is null then
-    return null;
+  if not (
+    coalesce(app.is_owner (), false) is true
+    or pg_catalog.current_setting('role', true) = 'service_role'
+    or (
+      pg_catalog.current_setting('role', true) in ('', 'none')
+      and exists (
+        select 1
+        from pg_catalog.pg_roles r
+        where r.rolname = session_user
+          and r.rolsuper
+      )
+    )
+  ) then
+    return;
   end if;
 
-  v_ctx := app.disposition_effective_context (new.id, v_event);
+  select ds.event_id, ds.token
+  into v_event, v_stored_token
+  from app.order_disposition_state ds
+  where ds.order_id = p_order_id
+    and ds.is_open;
 
-  update app.order_disposition_state ds
-  set
-    class = v_ctx ->> 'class',
-    cost_input_id = new.id,
-    context = v_ctx - 'exact' - 'res',
-    token = case
-      when v_ctx ->> 'class' is null then null
-      else app.disposition_token (v_ctx, v_event)
-    end,
-    updated_at = pg_catalog.clock_timestamp ()
-  where ds.order_id = new.order_id;
+  select i.id
+  into v_input
+  from app.pos_cost_inputs i
+  where i.order_id = p_order_id
+  order by i.input_revision desc
+  limit 1;
 
-  return null;
+  if v_event is null or v_input is null then
+    return;
+  end if;
+
+  -- An order that cannot be resolved (a quantity out of range, a broken unit, a
+  -- missing conversion) returns no row: the queue shows what it has stored.
+  begin
+    v_ctx := app.disposition_effective_context (v_input, v_event);
+
+    return query
+    select
+      v_input,
+      v_ctx - 'exact' - 'res',
+      case
+        when v_ctx ->> 'class' is null and v_stored_token is null then null
+        else app.disposition_token (v_ctx, v_event)
+      end;
+  exception
+    when others then
+      return;
+  end;
 end;
 $$;
 
-comment on function app.trg_refresh_deferred_disposition () is 'Private. Moves an open decision row to a new cost input whose order is not due yet.';
+comment on function app.current_decision_basis (text) is 'Narrow owner-checked reader behind the security_invoker view app.order_decision_queue: the current cost input, decision context and token of one open decision.';
 
-revoke all on function app.trg_refresh_deferred_disposition ()
+revoke all on function app.current_decision_basis (text)
 from
   public,
   anon,
   authenticated,
   service_role;
 
-create trigger pos_cost_inputs_refresh_deferred_disposition
-after insert on app.pos_cost_inputs for each row
-execute function app.trg_refresh_deferred_disposition ();
+grant
+execute on function app.current_decision_basis (text) to authenticated,
+service_role;
+
+create or replace view app.order_decision_queue
+with
+  (security_invoker = true) as
+select
+  st.order_id,
+  st.episode,
+  case
+    when cur.cost_input_id is null then st.class
+    else cur.context ->> 'class'
+  end as current_class,
+  ev.class as decided_class,
+  st.review_reason,
+  case
+    when cur.cost_input_id is null then st.token
+    else cur.token
+  end as token,
+  (
+    not ev.owner_reviewed
+    or st.review_reason is not null
+  ) as needs_decision,
+  ev.id as event_id,
+  ev.decision,
+  ev.source,
+  ev.owner_reviewed,
+  ev.reason as decision_reason,
+  ev.created_at as decided_at,
+  snap.order_number,
+  snap.ordered_at,
+  snap.status as order_status,
+  inp.missing_from_pos,
+  snap.total::text as order_total,
+  ev.order_total::text as decided_order_total,
+  (
+    coalesce(cur.context, st.context) ->> 'refund_total'
+  ) as refund_total,
+  ev.refund_total::text as decided_refund_total,
+  (coalesce(cur.context, st.context) ->> 'q_status') as basis_status,
+  coalesce(bs.items, '[]'::jsonb) as basis_items,
+  coalesce(rf.refunds, '[]'::jsonb) as refunds,
+  ev.returned,
+  pg_catalog.jsonb_build_object (
+    'stock_quantity',
+    pg_catalog.trim_scale (coalesce(df.qty, 0))::text,
+    'stock_value',
+    coalesce(df.val, 0)::numeric(14, 2)::text,
+    'cogs',
+    coalesce(df.cogs, 0)::numeric(14, 2)::text,
+    'waste',
+    coalesce(df.waste, 0)::numeric(14, 2)::text,
+    'profit',
+    coalesce(df.profit, 0)::numeric(14, 2)::text
+  ) as differences,
+  coalesce(hs.history, '[]'::jsonb) as history
+from
+  app.order_disposition_state st
+  join app.order_disposition_events ev on ev.id = st.event_id
+  left join lateral app.current_decision_basis (st.order_id) cur on true
+  join app.pos_cost_inputs inp on inp.id = coalesce(cur.cost_input_id, st.cost_input_id)
+  join app.pos_order_snapshots snap on snap.id = inp.snapshot_id
+  left join lateral (
+    select
+      pg_catalog.jsonb_agg (
+        pg_catalog.jsonb_build_object (
+          'stock_item_id',
+          q.value ->> 'stock_item_id',
+          'name',
+          si.name,
+          'base_unit',
+          si.base_unit,
+          'quantity',
+          q.value ->> 'quantity'
+        )
+        order by
+          si.name,
+          q.value ->> 'stock_item_id'
+      ) as items
+    from
+      pg_catalog.jsonb_array_elements (coalesce(cur.context, st.context) -> 'q_items') as q (value)
+      left join app.stock_items si on si.id = (q.value ->> 'stock_item_id')::uuid
+  ) bs on true
+  left join lateral (
+    select
+      pg_catalog.jsonb_agg (
+        pg_catalog.jsonb_build_object (
+          'shift_id',
+          r.shift_id,
+          'tx_id',
+          r.tx_id,
+          'amount',
+          r.amount::text,
+          'occurred_at',
+          r.occurred_at
+        )
+        order by
+          r.shift_id,
+          r.tx_id
+      ) as refunds
+    from
+      app.pos_refund_revisions r
+    where
+      r.id = any (inp.refund_revision_ids)
+  ) rf on true
+  left join lateral (
+    select
+      sum(a.stock_qty_delta) as qty,
+      sum(a.stock_value_delta) as val,
+      sum(a.cogs_cost_delta) as cogs,
+      sum(a.waste_cost_delta) as waste,
+      sum(a.profit_delta) as profit
+    from
+      app.order_disposition_applications a
+    where
+      a.event_id = ev.id
+  ) df on true
+  left join lateral (
+    select
+      pg_catalog.jsonb_agg (
+        pg_catalog.jsonb_build_object (
+          'event_id',
+          h.id,
+          'episode',
+          h.episode,
+          'decision',
+          h.decision,
+          'class',
+          h.class,
+          'source',
+          h.source,
+          'owner_reviewed',
+          h.owner_reviewed,
+          'reason',
+          h.reason,
+          'created_at',
+          h.created_at,
+          'returned',
+          h.returned,
+          'differences',
+          (
+            select
+              pg_catalog.jsonb_build_object (
+                'stock_quantity',
+                pg_catalog.trim_scale (coalesce(sum(a.stock_qty_delta), 0))::text,
+                'stock_value',
+                coalesce(sum(a.stock_value_delta), 0)::numeric(14, 2)::text,
+                'cogs',
+                coalesce(sum(a.cogs_cost_delta), 0)::numeric(14, 2)::text,
+                'waste',
+                coalesce(sum(a.waste_cost_delta), 0)::numeric(14, 2)::text,
+                'profit',
+                coalesce(sum(a.profit_delta), 0)::numeric(14, 2)::text
+              )
+            from
+              app.order_disposition_applications a
+            where
+              a.event_id = h.id
+          )
+        )
+        order by
+          h.id desc
+      ) as history
+    from
+      app.order_disposition_events h
+    where
+      h.order_id = st.order_id
+  ) hs on true
+where
+  st.is_open;
 
 do $posting_helper_grants$
 declare
@@ -39528,7 +40060,9 @@ begin
         'accounting_clock_now', 'assert_accounting_window_watermark', 'advance_accounting_window_watermark',
         'source_recognized_vector', 'pos_shift_state', 'apply_outflow_movement', 'audit_accounting_state',
         'replay_apply_closed_sort', 'assert_accounting_clock_step',
-        'ledger_clock_now', 'ledger_posting_instant', 'publish_order_work_state', 'spread_recompute_item', 'spread_open_events', 'trg_refresh_deferred_disposition'
+        'ledger_clock_now', 'ledger_posting_instant', 'publish_order_work_state', 'spread_recompute_item', 'spread_open_events',
+        'ledger_reading', 'reserve_ledger_instant', 'entry_position', 'order_entry_remains', 'standing_position', 'source_closed_items', 'work_waits',
+        'apply_decision_work', 'current_decision_basis'
       )
     loop
       execute pg_catalog.format('revoke all on function %s from backup_reader', v_helper);

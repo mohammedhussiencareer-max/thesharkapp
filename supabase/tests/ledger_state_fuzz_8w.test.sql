@@ -289,6 +289,9 @@ $$;
 create function pg_temp.walks_change_nothing () returns boolean language plpgsql as $$
 declare v_s0 text; v_s1 text; v_s2 text; v_items uuid[]; v_digests int;
 begin
+  -- The walks are read at a time that is not behind the last posting.
+  perform set_config('app.test_clock', greatest(current_setting('app.test_clock')::timestamptz,
+    (select w.last_instant + interval '1 second' from app.accounting_window_watermark w where w.id = 1))::text, true);
   select array_agg(id) || 'cf000000-0000-4000-8000-0000000000f6'::uuid into v_items from t_item;
   v_s0 := pg_temp.snap();
   begin
@@ -397,12 +400,13 @@ end $do$;
 
 -- N (finding 1). The old entry of A is returned in full by a closed
 -- correction; A entered again is a new entry, and it stands after what was
--- written before it.
+-- written before it. The writer is called after the time of the document, so both
+-- entries stand at exactly that time and their positions decide: a real tie.
 create function pg_temp.new_entry (p_late boolean) returns void language plpgsql as $$
 declare d text;
 begin
   perform pg_temp.open();
-  perform pg_temp.at('2026-11-12 10:00+00');
+  perform pg_temp.at('2026-11-12 10:01+00');
   d := pg_temp.waste('2026-11-12 10:00+00', 'B', 1);
   if not p_late then perform pg_temp.waste('2026-11-11 10:00+00', 'A', 10); end if;
   d := pg_temp.correct(d, '2026-11-12 10:00+00', '{"A": 12, "B": 1}');
@@ -539,14 +543,14 @@ $$;
 select
   is (
     pg_temp.scene2 ('select pg_temp.new_entry(false)', 'select ''-'''),
-    'A 10.00/140.00 B 9.00/90.00 cogs=0.00 waste=120.00 count=0.00 audit=0 work=0 walks=same | -',
+    'A 10.00/136.36 B 9.00/90.00 cogs=0.00 waste=123.64 count=0.00 audit=0 work=0 walks=same | -',
     '[N] A taken out in full and entered again is a new entry (the earlier waste entered first)'
   );
 
 select
   is (
     pg_temp.scene2 ('select pg_temp.new_entry(true)', 'select ''-'''),
-    'A 10.00/140.00 B 9.00/90.00 cogs=0.00 waste=120.00 count=0.00 audit=0 work=0 walks=same | -',
+    'A 10.00/136.36 B 9.00/90.00 cogs=0.00 waste=123.64 count=0.00 audit=0 work=0 walks=same | -',
     '[N] the same books when the earlier waste is entered late'
   );
 
@@ -884,6 +888,7 @@ begin
     perform pg_temp.map_item('dish-B', pg_temp.id('B'));
 
     for i in 1..12 loop
+      perform set_config('app.w_seed', 's' || p_seed, true);
       v_move := pg_temp.r(p_seed, i, 'move', 20);
       v_wall := case
         when v_move < 9 then v_high + make_interval(mins => 1 + pg_temp.r(p_seed, i, 'mins', 200))
@@ -904,6 +909,8 @@ begin
         perform app.advance_accounting_window_watermark(app.restatement_window_start());
       end if;
       if v_move >= 18 then
+        -- The last second of a Cairo day: here the clock jumps inside the call.
+        perform set_config('app.w_seed', '', true);
         v_high := v_wall + interval '2 seconds';
         perform set_config('app.w_jump', v_high::text, true);
       end if;
@@ -968,18 +975,17 @@ begin
           end if;
         elsif v_op < 24 then
           v_step := format('sort at=%s', v_at);
-          perform set_config('app.t_change_chosen', '', true);
-          perform app.record_sort(jsonb_build_object('request_id', gen_random_uuid(),
+          perform pg_temp.sort(jsonb_build_object('request_id', gen_random_uuid(),
             'mixed_item_id', 'cf000000-0000-4000-8000-0000000000f6', 'occurred_at', v_at, 'qty_taken', '1',
             'lines', jsonb_build_array(jsonb_build_object('item_id', pg_temp.id('A'), 'quantity', '1'))));
         else
           select token into v_token from app.order_decision_queue where order_id = 'o1';
           if v_token is not null then
             v_step := 'decide ' || (array['made', 'not_made'])[1 + pg_temp.r(p_seed, i, 'dec', 2)];
-            perform set_config('app.t_change_chosen', '', true);
-            perform app.set_order_disposition(gen_random_uuid(), 'o1', (array['made', 'not_made'])[1 + pg_temp.r(p_seed, i, 'dec', 2)], v_token, 'x', null);
+            perform pg_temp.decide((array['made', 'not_made'])[1 + pg_temp.r(p_seed, i, 'dec', 2)], v_token);
           end if;
         end if;
+        perform pg_temp.tock();
         perform pg_temp.drain();
       exception when others then
         get stacked diagnostics v_state = returned_sqlstate;
@@ -988,6 +994,11 @@ begin
         -- (And a closed count surplus of an item with no cost basis: no stock at a
         -- positive average, no seed, no opening price.)
         if v_state = '22023'
+        or (v_step like 'count at=%' and sqlerrm = 'back-dated movement not supported yet'
+          -- A count booked up to the jitter later than this one's time.
+          and (exists (select 1 from app.stock_count_anchors a where a.counted_at >= v_wall - interval '10 minutes')
+            or exists (select 1 from app.closed_period_sources s join app.stock_movements b on b.id = s.movement_id
+              where s.source_kind = 'count' and b.occurred_at >= v_wall - interval '10 minutes')))
         or (v_step = 'count completed' and sqlerrm = 'missing_cost_basis')
         or (v_step = 'count completed' and sqlerrm = 'back-dated movement not supported yet'
           and exists (
@@ -1040,7 +1051,8 @@ begin
   begin
     v_amt := round(v_buy * (3 + pg_temp.r(p_seed, 0, 'price', 60)) + 0.01 * pg_temp.r(p_seed, 0, 'cents', 100), 2);
     perform pg_temp.open(10, (array['10', '10.01', '10.009412', '7.333333'])[1 + pg_temp.r(p_seed, 0, 'cost', 4)]);
-    perform pg_temp.at('2026-11-12 10:00+00');
+    perform set_config('app.w_seed', 'l' || p_seed, true);
+    perform pg_temp.at('2026-11-12 10:21+00');
     d := pg_temp.waste('2026-11-12 10:00+00', 'B', 1);
     if not p_late then perform pg_temp.waste('2026-11-11 10:00+00', 'A', v_a); end if;
     d := pg_temp.correct(d, '2026-11-12 10:00+00', jsonb_build_object('A', v_b, 'B', 1));
@@ -1050,6 +1062,7 @@ begin
     d := pg_temp.correct(d, '2026-11-12 10:00+00', '{"B": 1}');
     d := pg_temp.correct(d, '2026-11-12 10:00+00', jsonb_build_object('A', v_c, 'B', 1));
     perform pg_temp.buy('2026-11-12 11:00+00', jsonb_build_object('A', jsonb_build_array(v_buy, v_amt)));
+    perform pg_temp.settle();
     v_told := pg_temp.told();
     raise exception using errcode = 'P0R01', message = 'undo';
   exception
@@ -1071,6 +1084,1023 @@ begin
 end;
 $$;
 
+-- Round 8x. Four more families of stories. In them every read of the server
+-- clock jitters: it is the pinned time plus or minus up to 10 minutes, a new
+-- value for each read, also between two reads of one call. An action that is
+-- refused is tried once more with the true time: what a retry cannot cure is a
+-- failure (v).
+create or replace function app.accounting_clock_now () returns timestamptz language plpgsql volatile security definer
+set
+  search_path = '' as $$
+declare v_list text := nullif(pg_catalog.current_setting('app.w_list', true), '');
+begin
+  -- A clock that answers from a list, one value per read; the last one stays.
+  if v_list is not null then
+    if pg_catalog.strpos(v_list, ',') > 0 then
+      perform pg_catalog.set_config('app.w_list', pg_catalog.substr(v_list, pg_catalog.strpos(v_list, ',') + 1), true);
+    end if;
+    return pg_catalog.split_part(v_list, ',', 1)::timestamptz;
+  end if;
+
+  -- A list of readings named by the call: two stories that make the same call
+  -- at the same time read the same values, one for each read.
+  if nullif(pg_catalog.current_setting('app.w_key', true), '') is not null then
+    perform pg_catalog.set_config('app.w_n',
+      (coalesce(nullif(pg_catalog.current_setting('app.w_n', true), ''), '0')::int + 1)::text, true);
+    return app.test_clock_pin () + pg_catalog.make_interval(secs => (
+      ('x' || pg_catalog.substr(pg_catalog.md5(pg_catalog.current_setting('app.w_key') || ':' || pg_catalog.current_setting('app.w_n')), 1, 7))::bit(28)::int % 1201) - 600);
+  end if;
+
+  if pg_catalog.current_setting('app.w_jitter', true) = 'on' then
+    return coalesce(app.test_clock_pin (), pg_catalog.clock_timestamp ())
+      + pg_catalog.make_interval(secs => pg_catalog.floor(pg_catalog.random() * 1201) - 600);
+  end if;
+
+  return coalesce(app.test_clock_pin (), pg_catalog.clock_timestamp ());
+end;
+$$;
+
+-- M as a line of a waste document.
+create or replace function pg_temp.id (p_name text) returns uuid language sql as $$
+  select coalesce((select id from t_item where name = p_name),
+    case when p_name = 'M' then 'cf000000-0000-4000-8000-0000000000f6'::uuid end);
+$$;
+
+-- One client call: its own reading of the clock.
+create function pg_temp.fresh () returns void language plpgsql as $$
+begin
+  perform set_config('app.t_change_chosen', '', true);
+  if to_regclass('ledger_scratch.ledger_clock_reading') is not null then
+    execute 'delete from ledger_scratch.ledger_clock_reading';
+  end if;
+end;
+$$;
+
+create function pg_temp.act (p_sql text) returns text language plpgsql as $$
+begin
+  for i in 1..2 loop
+    begin
+      perform pg_temp.fresh();
+      perform set_config('app.w_jitter', case when i = 1 then 'on' else '' end, true);
+      execute p_sql;
+      perform set_config('app.w_jitter', '', true);
+      return null;
+    exception when others then
+      perform set_config('app.w_jitter', '', true);
+      if i = 2 then return sqlstate || ' ' || sqlerrm; end if;
+    end;
+  end loop;
+end;
+$$;
+
+-- Every call of the older helpers reads the clock with the same jitter when a
+-- story names its seed (app.w_seed).
+create function pg_temp.tick (p_label text) returns void language plpgsql as $$
+begin
+  perform pg_temp.fresh();
+  perform set_config('app.w_key',
+    case when coalesce(current_setting('app.w_seed', true), '') = '' then ''
+      else current_setting('app.w_seed') || '|' || p_label || '|' || current_setting('app.test_clock') end, true);
+  perform set_config('app.w_n', '0', true);
+end;
+$$;
+
+create function pg_temp.tock () returns void language plpgsql as $$
+begin
+  perform pg_temp.fresh();
+  perform set_config('app.w_key', '', true);
+end;
+$$;
+
+alter function pg_temp.waste (timestamptz, text, numeric, text)
+rename to waste_q;
+
+create function pg_temp.waste (
+  p_at timestamptz,
+  p_item text,
+  p_qty numeric,
+  p_reason text default 'spoilage'
+) returns text language plpgsql as $$
+declare v text;
+begin
+  begin
+    perform pg_temp.tick('waste ' || concat_ws(' ', p_at, p_item, p_qty, p_reason));
+    v := pg_temp.waste_q(p_at, p_item, p_qty, p_reason);
+  exception when others then
+    perform pg_temp.again();
+    v := pg_temp.waste_q(p_at, p_item, p_qty, p_reason);
+  end;
+  perform pg_temp.tock();
+  return v;
+end;
+$$;
+
+alter function pg_temp.correct (text, timestamptz, jsonb, text)
+rename to correct_q;
+
+create function pg_temp.correct (
+  p_doc text,
+  p_at timestamptz,
+  p_lines jsonb,
+  p_reason text default 'spoilage'
+) returns text language plpgsql as $$
+declare v text;
+begin
+  begin
+    perform pg_temp.tick('correct ' || concat_ws(' ', p_at, p_lines - 'M', p_reason));
+    v := pg_temp.correct_q(p_doc, p_at, p_lines, p_reason);
+  exception when others then
+    perform pg_temp.again();
+    v := pg_temp.correct_q(p_doc, p_at, p_lines, p_reason);
+  end;
+  perform pg_temp.tock();
+  return v;
+end;
+$$;
+
+alter function pg_temp.buy (timestamptz, jsonb)
+rename to buy_q;
+
+create function pg_temp.buy (p_at timestamptz, p_lines jsonb) returns void language plpgsql as $$
+begin
+  begin
+    perform pg_temp.tick('buy ' || concat_ws(' ', p_at, p_lines - 'B'));
+    perform pg_temp.buy_q(p_at, p_lines);
+  exception when others then
+    perform pg_temp.again();
+    perform pg_temp.buy_q(p_at, p_lines);
+  end;
+  perform pg_temp.tock();
+end;
+$$;
+
+alter function pg_temp.take_back (text)
+rename to take_back_q;
+
+create function pg_temp.take_back (p_doc text) returns void language plpgsql as $$
+begin
+  begin
+    perform pg_temp.tick('take_back ' || '');
+    perform pg_temp.take_back_q(p_doc);
+  exception when others then
+    perform pg_temp.again();
+    perform pg_temp.take_back_q(p_doc);
+  end;
+  perform pg_temp.tock();
+end;
+$$;
+
+alter function pg_temp.sell (text, timestamptz, jsonb, int, text)
+rename to sell_q;
+
+create function pg_temp.sell (
+  p_oid text,
+  p_at timestamptz,
+  p_lines jsonb,
+  p_rev int,
+  p_status text default 'complete'
+) returns void language plpgsql as $$
+begin
+  begin
+    perform pg_temp.tick('sell ' || concat_ws(' ', p_oid, p_at, p_lines, p_rev, p_status));
+    perform pg_temp.sell_q(p_oid, p_at, p_lines, p_rev, p_status);
+  exception when others then
+    perform pg_temp.again();
+    perform pg_temp.sell_q(p_oid, p_at, p_lines, p_rev, p_status);
+  end;
+  perform pg_temp.tock();
+end;
+$$;
+
+alter function pg_temp.count (timestamptz, jsonb)
+rename to count_q;
+
+create function pg_temp.count (p_at timestamptz, p_lines jsonb) returns text language plpgsql as $$
+declare v text;
+begin
+  begin
+    perform pg_temp.tick('count ' || concat_ws(' ', p_at, p_lines - 'B'));
+    v := pg_temp.count_q(p_at, p_lines);
+  exception when others then
+    perform pg_temp.again();
+    v := pg_temp.count_q(p_at, p_lines);
+  end;
+  perform pg_temp.tock();
+  return v;
+end;
+$$;
+
+alter function pg_temp.prepare (timestamptz, jsonb)
+rename to prepare_q;
+
+create function pg_temp.prepare (p_at timestamptz, p_lines jsonb) returns text language plpgsql as $$
+declare v text;
+begin
+  begin
+    perform pg_temp.tick('prepare ' || concat_ws(' ', p_at, p_lines));
+    v := pg_temp.prepare_q(p_at, p_lines);
+  exception when others then
+    perform pg_temp.again();
+    v := pg_temp.prepare_q(p_at, p_lines);
+  end;
+  perform pg_temp.tock();
+  return v;
+end;
+$$;
+
+alter function pg_temp.complete ()
+rename to complete_q;
+
+create function pg_temp.complete () returns text language plpgsql as $$
+declare v text;
+begin
+  begin
+    perform pg_temp.tick('complete ' || '');
+    v := pg_temp.complete_q();
+  exception when others then
+    perform pg_temp.again();
+    v := pg_temp.complete_q();
+  end;
+  perform pg_temp.tock();
+  return v;
+end;
+$$;
+
+alter function pg_temp.sync ()
+rename to sync_q;
+
+create function pg_temp.sync () returns void language plpgsql as $$
+begin
+  begin
+    perform pg_temp.tick('sync ' || '');
+    perform pg_temp.sync_q();
+  exception when others then
+    perform pg_temp.again();
+    perform pg_temp.sync_q();
+  end;
+  perform pg_temp.tock();
+end;
+$$;
+
+-- A refused call is sent again with the true time; if the pinned time itself is
+-- behind the last posting (more than the ledger allows), it is sent a little
+-- later, as an owner would.
+create function pg_temp.again () returns void language plpgsql as $$
+begin
+  perform pg_temp.tock();
+  perform set_config('app.test_clock', greatest(current_setting('app.test_clock')::timestamptz,
+    (select w.last_instant + interval '1 second' from app.accounting_window_watermark w where w.id = 1))::text, true);
+end;
+$$;
+
+create function pg_temp.sort (p_sort jsonb) returns void language plpgsql as $$
+begin
+  begin
+    perform pg_temp.tick('sort ' || (p_sort ->> 'occurred_at'));
+    perform app.record_sort(p_sort);
+  exception when others then
+    perform pg_temp.again();
+    perform app.record_sort(p_sort);
+  end;
+  perform pg_temp.tock();
+end;
+$$;
+
+create function pg_temp.decide (p_decision text, p_token text) returns void language plpgsql as $$
+begin
+  begin
+    perform pg_temp.tick('decide ' || p_decision);
+    perform app.set_order_disposition(gen_random_uuid(), 'o1', p_decision, p_token, 'x', null);
+  exception when others then
+    perform pg_temp.again();
+    perform app.set_order_disposition(gen_random_uuid(), 'o1', p_decision, p_token, 'x', null);
+  end;
+  perform pg_temp.tock();
+end;
+$$;
+
+-- The worker: each of its calls reads for itself.
+create function pg_temp.work_once () returns boolean language plpgsql as $$
+declare v_res jsonb; v_head jsonb;
+begin
+  if exists (select 1 from app.accounting_rederive_spans where completed_at is null) then
+    perform app.run_accounting_work (gen_random_uuid(), 1, null, null); return true;
+  end if;
+  v_head := app.accounting_next_work () -> 'head';
+  if v_head is null then return false; end if;
+  v_res := app.run_accounting_work (gen_random_uuid(), 1, v_head ->> 'order_id', (v_head ->> 'work_generation')::int);
+  return v_res ->> 'status' not in ('empty', 'busy', 'sync_running', 'not_activated');
+end;
+$$;
+
+create or replace function pg_temp.drain () returns void language plpgsql as $$
+declare v_more boolean; v_i int := 0;
+begin
+  loop
+    v_i := v_i + 1; exit when v_i > 60;
+    begin
+      perform pg_temp.tick('drain ' || v_i);
+      v_more := pg_temp.work_once();
+    exception when others then
+      perform pg_temp.again();
+      v_more := pg_temp.work_once();
+    end;
+    exit when not v_more;
+  end loop;
+  perform pg_temp.tock();
+end;
+$$;
+
+-- What waits for a later clock is done before the books are read.
+create function pg_temp.settle () returns void language plpgsql as $$
+begin
+  perform set_config('app.w_seed', '', true);
+  perform set_config('app.test_clock', (current_setting('app.test_clock')::timestamptz + interval '1 hour')::text, true);
+  perform pg_temp.drain();
+end;
+$$;
+
+-- (iv) A header stands at the time of its movements.
+create function pg_temp.headers () returns text language sql as $$
+  select case
+    when exists (select 1 from app.stock_movements m where m.movement_type = 'opening'
+        and not exists (select 1 from app.opening_stocks o where o.occurred_at = m.occurred_at))
+      then 'opening header and movement differ'
+    when exists (select 1 from app.waste_line_movements wm
+        join app.waste_documents d on d.id = wm.document_id
+        join app.stock_movements m on m.id = wm.movement_id
+        where m.movement_type = 'waste' and m.occurred_at <> d.occurred_at
+          and not exists (select 1 from app.stock_movements r where r.reverses_movement_id = m.id))
+      then 'waste header and movement differ'
+  end;
+$$;
+
+create function pg_temp.sound () returns text language sql as $$
+  select concat_ws('; ',
+    pg_temp.headers(),
+    (select string_agg(a.check_name || ' ' || a.expected || '/' || a.found, ', ') from app.audit_accounting_state() a),
+    case when exists (select 1 from app.accounting_work_state w where w.failed_at is not null) then 'parked' end,
+    case when pg_temp.before_window() <> '0 0' then 'closed day written ' || pg_temp.before_window() end,
+    case when not pg_temp.walks_change_nothing() then 'walks differ' end);
+$$;
+
+-- The start of a ledger: empty; maybe a count prepared before the opening, or one
+-- prepared by a server whose date is months ahead and never completed; then the
+-- opening, the activation, the count, and normal work. A count of what the
+-- opening holds costs nothing.
+create function pg_temp.start_story (p_seed int) returns text language plpgsql as $$
+declare
+  v_base timestamptz := '2026-11-03 12:00:00+00';
+  v_count int := pg_temp.r(p_seed, 0, 'count', 3);
+  v_dated timestamptz;
+  v_after timestamptz;
+  v_bad text := '';
+  v_err text;
+  v_req uuid := md5('start-' || p_seed)::uuid;
+  v_payload jsonb;
+begin
+  begin
+    perform setseed((p_seed % 100000) / 100000.0);
+    perform pg_temp.at(v_base);
+    v_payload := jsonb_build_object('request_id', v_req, 'frequency', 'daily',
+      'counted_at', v_base + make_interval(mins => pg_temp.r(p_seed, 0, 'cat', 9)),
+      'lines', jsonb_build_array(jsonb_build_object('item_id', pg_temp.id('A'), 'counted_qty', '10', 'expected_base_unit', 'kg')));
+    if v_count = 1 then
+      v_err := pg_temp.act(format('select app.record_count(%L::jsonb)', v_payload));
+      if v_err is not null then v_bad := 'count prepare ' || v_err; end if;
+    end if;
+
+    perform pg_temp.at(v_base + interval '1 minute');
+    v_dated := v_base + case
+      when v_count = 1 then make_interval(mins => -10 - pg_temp.r(p_seed, 0, 'od', 50))
+      else make_interval(mins => pg_temp.r(p_seed, 0, 'od', 19) - 9)
+    end;
+    if v_bad = '' then
+      v_err := pg_temp.act(format($q$select app.record_opening_stock(%L::timestamptz,
+        (select jsonb_agg(jsonb_build_object('item_id', k.id, 'quantity', '10', 'unit', 'kg', 'unit_cost', '10',
+           'expected_base_unit', 'kg', 'expected_factor', '1'))
+         from (select id from t_item union all select 'cf000000-0000-4000-8000-0000000000f6'::uuid) k), gen_random_uuid())$q$, v_dated));
+      if v_err is not null then v_bad := 'opening ' || v_err; end if;
+    end if;
+    if v_bad = '' then
+      v_err := pg_temp.act('select app.activate_inventory(gen_random_uuid(), app.opening_manifest_token(), ''{}''::uuid[])');
+      if v_err is not null then v_bad := 'activation ' || v_err; end if;
+    end if;
+    if v_bad = '' and v_count = 2 then
+      perform pg_temp.at(v_base + interval '61 days');
+      v_err := pg_temp.act(format('select app.record_count(%L::jsonb)',
+        v_payload || jsonb_build_object('counted_at', v_base + interval '61 days', 'request_id', md5('gone' || p_seed)::uuid)));
+    end if;
+    if v_bad = '' and v_count = 1 then
+      perform pg_temp.at(v_base + make_interval(mins => 1 + pg_temp.r(p_seed, 0, 'done', 6)));
+      perform pg_temp.fresh();
+      perform pg_temp.sync();
+      v_err := pg_temp.act(format('select app.record_count(%L::jsonb)', v_payload));
+      if v_err is not null then v_bad := 'count completion ' || v_err; end if;
+    end if;
+    if v_bad = '' then
+      -- Normal work, after the opening and after the time of the count.
+      perform pg_temp.at(case when v_count = 1 then v_base + make_interval(mins => 7 + pg_temp.r(p_seed, 0, 'work', 3)) else v_base + interval '45 minutes' end);
+      v_after := greatest(
+        (select max(o.occurred_at) from app.opening_stocks o),
+        (select max(r.counted_at_ledger) from app.stock_count_requests r where r.request_id = v_req),
+        v_base) + interval '1 minute';
+      v_err := pg_temp.act(format($q$select pg_temp.buy(%L::timestamptz, '{"A": [1, 10]}')$q$,
+        v_after + make_interval(mins => pg_temp.r(p_seed, 0, 'bat', 10))));
+      if v_err is not null then v_bad := 'purchase ' || v_err; end if;
+    end if;
+    if v_bad = '' then
+      v_err := pg_temp.act(format($q$select pg_temp.waste(%L::timestamptz, 'A', 1)$q$,
+        v_after + make_interval(mins => pg_temp.r(p_seed, 0, 'wat', 8))));
+      if v_err is not null then v_bad := 'waste ' || v_err; end if;
+    end if;
+    if v_bad = '' then
+      v_bad := concat_ws('; ',
+        nullif(pg_temp.sound(), ''),
+        case when pg_temp.line('count') <> 0 then 'count expense ' || pg_temp.line('count') end,
+        (select 'A ' || b.on_hand_qty || '/' || b.on_hand_value from app.item_balances b
+          where b.item_id = pg_temp.id('A') and (b.on_hand_qty <> 10 or b.on_hand_value <> 100)));
+    end if;
+    raise exception using errcode = 'P0R01', message = 'undo';
+  exception
+    when sqlstate 'P0R01' then null;
+    when others then v_bad := 'ERROR ' || sqlstate || ' ' || sqlerrm;
+  end;
+  return case when v_bad = '' then 'ok' else format('count=%s: %s', v_count, v_bad) end;
+end;
+$$;
+
+-- An order is posted, reopened or canceled (dated on a closed day or not), and
+-- completed again; purchases follow. An independent waste is saved before the
+-- order or after it.
+create function pg_temp.pair_story (p_seed int, p_late boolean) returns text language plpgsql as $$
+declare
+  v_t timestamptz := '2026-11-12 10:00:00+00';
+  v_told text;
+  v_n1 int := 2 + pg_temp.r(p_seed, 0, 'n1', 11);
+  v_n2 int := 1 + pg_temp.r(p_seed, 0, 'n2', 6);
+  v_waste numeric := 4 + pg_temp.kg(p_seed, 0, 'w', 6);
+  v_mid text := (array['active', 'canceled', 'complete'])[1 + pg_temp.r(p_seed, 0, 'mid', 3)];
+  v_mid_at timestamptz;
+  v_price numeric := 50 + pg_temp.r(p_seed, 0, 'p', 40);
+begin
+  begin
+    v_mid_at := case when pg_temp.r(p_seed, 0, 'midat', 3) = 0 then v_t else '2026-10-02 10:00:00+00'::timestamptz end;
+    perform pg_temp.open(10, (array['10', '10.01', '7.333333'])[1 + pg_temp.r(p_seed, 0, 'cost', 3)]);
+    perform pg_temp.map_item('dish-A', pg_temp.id('A'));
+    perform set_config('app.w_seed', 'p' || p_seed, true);
+    -- Documents stand well before every reading, so both orders keep their times.
+    perform pg_temp.at(v_t + interval '21 minutes');
+    if not p_late then perform pg_temp.waste(v_t - interval '1 day', 'A', v_waste); end if;
+    perform pg_temp.fresh();
+    perform pg_temp.sell('o1', v_t, jsonb_build_object('A', v_n1), 1);
+    if p_late then perform pg_temp.waste(v_t - interval '1 day', 'A', v_waste); end if;
+    perform pg_temp.at(v_t + interval '26 hours');
+    perform pg_temp.fresh();
+    perform pg_temp.sell('o1', v_mid_at, jsonb_build_object('A', v_n1), 2, v_mid);
+    perform pg_temp.at(v_t + interval '26 hours 1 minute');
+    perform pg_temp.fresh();
+    perform pg_temp.sell('o1', v_t, jsonb_build_object('A', v_n2), 3);
+    perform pg_temp.buy(v_t + interval '1 hour', jsonb_build_object('A', jsonb_build_array(10, 100)));
+    perform pg_temp.buy(v_t + interval '2 hours', jsonb_build_object('A', jsonb_build_array(1, v_price)));
+    perform pg_temp.settle();
+    v_told := pg_temp.told();
+    raise exception using errcode = 'P0R01', message = 'undo';
+  exception
+    when sqlstate 'P0R01' then return v_told;
+    when others then return 'ERROR ' || sqlstate || ' ' || sqlerrm;
+  end;
+end;
+$$;
+
+create function pg_temp.pair_rule (p_seed int) returns text language plpgsql as $$
+declare
+  v_on_time text := pg_temp.pair_story(p_seed, false);
+  v_late text := pg_temp.pair_story(p_seed, true);
+begin
+  if v_on_time = v_late and v_on_time like '% audit=0 work=0 walks=same' then return 'ok'; end if;
+  return format('on time: %s / late: %s', v_on_time, v_late);
+end;
+$$;
+
+-- (i) One document, corrected several times: its lines of A and B, its date in
+-- the window or on a closed day, and a purchase of A in between. The same story
+-- with a line of M added from some step on gives A and B the same amounts.
+create function pg_temp.items_story (p_seed int, p_extra boolean) returns text language plpgsql as $$
+declare
+  v_doc_at timestamptz := '2026-11-09 11:00:00+00';
+  v_doc text;
+  v_lines jsonb;
+  v_at timestamptz;
+  v_from int := 1 + pg_temp.r(p_seed, 0, 'from', 4);
+  v_buy int := 1 + pg_temp.r(p_seed, 0, 'buystep', 5);
+  v_told text;
+  v_bad text;
+begin
+  begin
+    perform pg_temp.open(10, (array['10', '10.01'])[1 + pg_temp.r(p_seed, 0, 'cost', 2)]);
+    perform set_config('app.w_seed', 'i' || p_seed, true);
+    for i in 1..5 loop
+      perform pg_temp.at('2026-11-09 12:00:00+00'::timestamptz + make_interval(hours => 20 * (i - 1)));
+      if i = v_buy then
+        perform pg_temp.buy('2026-11-09 11:30:00+00', jsonb_build_object('A', jsonb_build_array(2 + pg_temp.r(p_seed, 0, 'bq', 5), 100)));
+      end if;
+      v_lines := case pg_temp.r(p_seed, i, 'lines', 3)
+        when 0 then jsonb_build_object('A', pg_temp.kg(p_seed, i, 'a', 3))
+        when 1 then jsonb_build_object('B', pg_temp.kg(p_seed, i, 'b', 2))
+        else jsonb_build_object('A', pg_temp.kg(p_seed, i, 'a', 3), 'B', pg_temp.kg(p_seed, i, 'b', 2))
+      end;
+      v_at := case when i > 1 and pg_temp.r(p_seed, i, 'closed', 3) = 0 then '2026-10-02 10:00:00+00'::timestamptz else v_doc_at end;
+      if p_extra and i >= v_from then v_lines := v_lines || '{"M": 0.5}'::jsonb; end if;
+      v_doc := pg_temp.correct(v_doc, v_at, v_lines);
+    end loop;
+    v_bad := pg_temp.sound();
+    select concat_ws(' | ',
+      (select string_agg(format('%s %s/%s', k.name, b.on_hand_qty, b.on_hand_value), ' ' order by k.name)
+        from app.item_balances b join t_item k on k.id = b.item_id),
+      (select string_agg(format('%s %s %s %s', k.name, c.bucket, c.quantity, c.amount), ',' order by k.name, c.bucket)
+        from app.recognized_contribution c join t_item k on k.id = c.item_id where c.source_kind = 'waste'),
+      (select string_agg(format('%s %s %s %s %s', k.name, m.movement_type, m.occurred_at::date, m.quantity, m.total_cost), ','
+          order by k.name, m.movement_type, m.occurred_at::date, m.quantity, m.total_cost)
+        from app.stock_movements m join t_item k on k.id = m.item_id))
+    into v_told;
+    raise exception using errcode = 'P0R01', message = 'undo';
+  exception
+    when sqlstate 'P0R01' then return coalesce(nullif(v_bad, '') || ' # ', '') || v_told;
+    when others then return 'ERROR ' || sqlstate || ' ' || sqlerrm;
+  end;
+end;
+$$;
+
+create function pg_temp.items_rule (p_seed int) returns text language plpgsql as $$
+declare
+  v_alone text := pg_temp.items_story(p_seed, false);
+  v_with text := pg_temp.items_story(p_seed, true);
+begin
+  if v_alone = v_with and v_alone not like 'ERROR%' and v_alone not like '% # %' then return 'ok'; end if;
+  return format('without M: %s / with M: %s', v_alone, v_with);
+end;
+$$;
+
+-- An order canceled, then sent again with a time a little ahead (not due), maybe
+-- with a changed mapping while it waits, and a decision before or after it is
+-- due. (iii) When all is done, evaluating the order again changes nothing: no
+-- work was thrown away. (v) The queue's token is accepted.
+create function pg_temp.decide_story (p_seed int) returns text language plpgsql as $$
+declare
+  v_base timestamptz := '2026-11-03 12:00:00+00';
+  v_due timestamptz;
+  v_map boolean := pg_temp.r(p_seed, 0, 'map', 3) = 0;
+  v_bad text := '';
+  v_err text;
+  v_before text;
+  v_dec text := (array['made', 'not_made', 'not_made'])[1 + pg_temp.r(p_seed, 0, 'dec', 3)];
+begin
+  begin
+    perform setseed((p_seed % 100000) / 100000.0);
+    perform pg_temp.open();
+    perform pg_temp.map_item('dish-A', pg_temp.id('A'));
+    perform pg_temp.at(v_base);
+    perform pg_temp.fresh();
+    perform pg_temp.sell('o1', v_base - interval '2 hours', '{"A": 2}', 1);
+    perform pg_temp.fresh();
+    perform pg_temp.sell('o1', v_base - interval '2 hours', '{"A": 2}', 2, 'canceled');
+    v_due := v_base + make_interval(mins => 2 + pg_temp.r(p_seed, 0, 'due', 30));
+    perform pg_temp.fresh();
+    perform pg_temp.sell('o1', v_due, '{"A": 3}', 3, 'canceled');
+    if v_map then
+      perform pg_temp.fresh();
+      perform app.set_pos_base_mapping(gen_random_uuid(), 'dish-A', '["none"]'::jsonb, v_base + interval '1 minute', null,
+        jsonb_build_object('stock_item_id', pg_temp.id('A')::text, 'quantity_per_basis', '2', 'unit', 'kg'),
+        app.pos_base_schedule('dish-A', '["none"]'::jsonb) ->> 'token', '8x');
+    end if;
+    perform pg_temp.at(v_due + make_interval(mins => pg_temp.r(p_seed, 0, 'when', 14) - 3));
+    v_err := pg_temp.act(format($q$select app.set_order_disposition(gen_random_uuid(), 'o1', %L,
+      (select token from app.order_decision_queue where order_id = 'o1'), 'x', null)$q$, v_dec));
+    if v_err is not null then v_bad := 'decision ' || v_err; end if;
+    if v_bad = '' then
+      perform pg_temp.at(v_due + interval '1 hour');
+      perform pg_temp.fresh();
+      perform pg_temp.drain();
+      v_bad := pg_temp.sound();
+      v_before := pg_temp.snap();
+      perform app.enqueue_accounting_event('o1', 'cost_basis', 'again:' || p_seed, null, null);
+      perform pg_temp.fresh();
+      perform pg_temp.drain();
+      if pg_temp.snap() is distinct from v_before then
+        v_bad := concat_ws('; ', nullif(v_bad, ''), 'work was lost: evaluating again changes the ledger');
+      end if;
+    end if;
+    raise exception using errcode = 'P0R01', message = 'undo';
+  exception
+    when sqlstate 'P0R01' then null;
+    when others then v_bad := 'ERROR ' || sqlstate || ' ' || sqlerrm;
+  end;
+  return case when v_bad = '' then 'ok' else format('%s map=%s: %s', v_dec, v_map, v_bad) end;
+end;
+$$;
+
+-- The five findings of the review of round 8w, and its two LATER, through the
+-- real writers.
+-- Runs one statement; the first p_k reads of its clock say p_before, every
+-- later one p_after.
+create function pg_temp.moving (
+  p_sql text,
+  p_k int,
+  p_before timestamptz,
+  p_after timestamptz
+) returns text language plpgsql as $$
+declare v_res text; v_err text;
+begin
+  perform pg_temp.at(p_before);
+  perform pg_temp.fresh();
+  perform set_config('app.w_list', repeat(p_before::text || ',', p_k) || p_after::text, true);
+  begin
+    execute p_sql into v_res;
+  exception when others then v_err := 'refused ' || sqlstate || ' ' || sqlerrm;
+  end;
+  perform set_config('app.w_list', '', true);
+  perform pg_temp.at(p_after);
+  return coalesce(v_err, v_res, 'ok');
+end;
+$$;
+
+create function pg_temp.undo (p_sql text) returns text language plpgsql as $$
+declare v text;
+begin
+  begin
+    execute p_sql into v;
+    raise exception using errcode = 'P0R01';
+  exception
+    when sqlstate 'P0R01' then null;
+    when others then v := 'ERROR ' || sqlstate || ' ' || sqlerrm;
+  end;
+  return v;
+end;
+$$;
+
+-- 1: reopened order.
+create function pg_temp.f1 (p_late boolean) returns text language plpgsql as $$
+begin
+  perform pg_temp.open(); perform pg_temp.map_item('dish-A', pg_temp.id('A'));
+  perform pg_temp.at('2026-11-12 10:01+00');
+  if not p_late then perform pg_temp.waste('2026-11-11 10:00+00', 'A', 10); end if;
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-12 10:00+00', '{"A": 12}', 1);
+  if p_late then perform pg_temp.waste('2026-11-11 10:00+00', 'A', 10); end if;
+  perform pg_temp.at('2026-11-13 12:00+00');
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-10-02 10:00+00', '{"A": 12}', 2, 'active');
+  perform pg_temp.at('2026-11-13 12:01+00');
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-12 10:00+00', '{"A": 1}', 3);
+  perform pg_temp.buy('2026-11-12 11:00+00', '{"A": [10, 100]}');
+  perform pg_temp.buy('2026-11-12 12:00+00', '{"A": [1, 50]}');
+  return pg_temp.told();
+end;
+$$;
+
+-- 2: an unrelated line decides the route of another item.
+create function pg_temp.f2 (p_late boolean) returns text language plpgsql as $$
+declare d text;
+begin
+  perform pg_temp.open();
+  perform pg_temp.at('2026-11-09 12:00+00');
+  d := pg_temp.waste('2026-11-09 11:00+00', 'A', 2);
+  perform pg_temp.at('2026-11-09 15:00+00');
+  d := pg_temp.correct(d, '2026-10-02 10:00+00', '{"B": 1}');
+  perform pg_temp.at('2026-11-10 12:00+00');
+  d := pg_temp.correct(d, '2026-11-09 11:00+00', '{"B": 1}');
+  perform pg_temp.at('2026-11-12 12:00+00');
+  if not p_late then perform pg_temp.buy('2026-11-11 10:00+00', '{"A": [2, 100]}'); end if;
+  d := pg_temp.correct(d, '2026-11-09 11:00+00', '{"A": 3, "B": 1}');
+  if p_late then perform pg_temp.buy('2026-11-11 10:00+00', '{"A": [2, 100]}'); end if;
+  return pg_temp.told() || ' wasteA=' || (select coalesce(-sum(c.amount), 0)::text from app.recognized_contribution c
+    where c.source_kind = 'waste' and c.item_id = pg_temp.id('A'));
+end;
+$$;
+
+create function pg_temp.open_sql (p_dated timestamptz) returns text language sql as $$
+  select format($q$select app.record_opening_stock(%L::timestamptz,
+    (select jsonb_agg(jsonb_build_object('item_id', k.id, 'quantity', '10', 'unit', 'kg', 'unit_cost', '10',
+       'expected_base_unit', 'kg', 'expected_factor', '1'))
+     from (select id from t_item union all select 'cf000000-0000-4000-8000-0000000000f6'::uuid) k), gen_random_uuid())::text$q$, p_dated);
+$$;
+
+create function pg_temp.activate () returns text language sql as $$
+  select 'select app.activate_inventory(gen_random_uuid(), app.opening_manifest_token(), ''{}''::uuid[])::text';
+$$;
+
+-- 3: the clock goes back between the normalized time and the posting.
+create function pg_temp.f3 (p_k int) returns text language plpgsql as $$
+declare v_o text; v_a text;
+begin
+  v_o := pg_temp.moving(pg_temp.open_sql('2026-11-03 12:06+00'), p_k, '2026-11-03 12:05+00', '2026-11-03 12:01+00');
+  perform pg_temp.at('2026-11-03 12:10+00'); perform pg_temp.fresh();
+  v_a := pg_temp.moving(pg_temp.activate(), 1, '2026-11-03 12:10+00', '2026-11-03 12:10+00');
+  return format('header %s movement %s activation %s',
+    (select string_agg(distinct to_char(o.occurred_at at time zone 'UTC', 'HH24:MI:SS'), ',') from app.opening_stocks o),
+    (select string_agg(distinct to_char(m.occurred_at at time zone 'UTC', 'HH24:MI:SS'), ',') from app.stock_movements m),
+    case when v_a like 'refused%' then v_a else 'ok' end);
+end;
+$$;
+
+-- 4: not_due under a clock that goes back inside the decision call.
+create function pg_temp.f4 (p_k int) returns text language plpgsql as $$
+declare v_d text; v_before text;
+begin
+  perform pg_temp.open(); perform pg_temp.map_item('dish-A', pg_temp.id('A'));
+  perform pg_temp.at('2026-11-03 12:00+00');
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-03 10:00+00', '{"A": 2}', 1);
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-03 10:00+00', '{"A": 2}', 2, 'canceled');
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-03 12:03+00', '{"A": 3}', 3, 'canceled');
+  v_d := pg_temp.moving($q$select app.set_order_disposition(gen_random_uuid(), 'o1', 'not_made',
+    (select token from app.order_decision_queue where order_id = 'o1'), 'x', null)::text$q$,
+    p_k, '2026-11-03 12:04+00', '2026-11-03 12:01+00');
+  v_before := pg_temp.told();
+  perform pg_temp.at('2026-11-03 13:00+00'); perform pg_temp.fresh(); perform pg_temp.drain();
+  return format('answer %s | then %s | later %s', left(v_d, 120), v_before, pg_temp.told());
+end;
+$$;
+
+-- 5: a count prepared before the opening, completed after the clock went back.
+create function pg_temp.f5 () returns text language plpgsql as $$
+declare v_s text; v_c text;
+begin
+  perform pg_temp.at('2026-11-03 12:05+00'); perform pg_temp.fresh();
+  v_s := pg_temp.prepare('2026-11-03 12:05+00', '{"A": 10}');
+  perform pg_temp.at('2026-11-03 12:06+00'); perform pg_temp.fresh(); perform pg_temp.sync();
+  perform pg_temp.at('2026-11-03 12:01+00'); perform pg_temp.fresh();
+  execute pg_temp.open_sql('2026-11-03 11:00+00');
+  perform pg_temp.fresh(); execute pg_temp.activate();
+  perform pg_temp.at('2026-11-03 12:02+00'); perform pg_temp.fresh();
+  v_c := pg_temp.complete();
+  perform pg_temp.at('2026-11-03 12:03+00'); perform pg_temp.fresh();
+  perform pg_temp.buy('2026-11-03 12:07+00', '{"A": [1, 10]}');
+  return format('prepare=%s complete=%s %s', v_s, v_c, pg_temp.told());
+end;
+$$;
+
+create function pg_temp.l1 () returns text language plpgsql as $$
+begin
+  perform pg_temp.open();
+  perform pg_temp.at('2026-11-03 12:00+00'); perform pg_temp.fresh();
+  perform pg_temp.buy('2026-11-03 11:00+00', '{"A": [1, 10]}');
+  perform pg_temp.at('2027-01-03 12:00+00'); perform pg_temp.fresh();
+  begin
+    perform pg_temp.prepare('2027-01-03 12:00+00', '{"A": 10}');
+  exception when others then null;
+  end;
+  perform pg_temp.at('2026-11-03 12:05+00'); perform pg_temp.fresh();
+  begin
+    perform pg_temp.buy('2026-11-03 12:04+00', '{"A": [1, 10]}');
+  exception when others then return 'purchase refused ' || sqlerrm;
+  end;
+  return 'purchase ok';
+end;
+$$;
+
+create function pg_temp.l2 () returns text language plpgsql as $$
+begin
+  perform pg_temp.open(); perform pg_temp.map_item('dish-A', pg_temp.id('A'));
+  perform pg_temp.at('2026-11-03 12:00+00');
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-03 10:00+00', '{"A": 1}', 1);
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-03 10:00+00', '{"A": 1}', 2, 'canceled');
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-03 15:00+00', '{"A": 3}', 3, 'canceled');
+  perform pg_temp.fresh();
+  perform app.set_pos_base_mapping(gen_random_uuid(), 'dish-A', '["none"]'::jsonb, '2026-11-03 12:01+00', null,
+    jsonb_build_object('stock_item_id', pg_temp.id('A')::text, 'quantity_per_basis', '2', 'unit', 'kg'),
+    app.pos_base_schedule('dish-A', '["none"]'::jsonb) ->> 'token', '8x');
+  perform pg_temp.at('2026-11-03 12:30+00'); perform pg_temp.fresh();
+  perform app.set_order_disposition(gen_random_uuid(), 'o1', 'not_made',
+    (select token from app.order_decision_queue where order_id = 'o1'), 'x', null);
+  return 'fresh token accepted';
+exception when others then return 'fresh token: ' || sqlstate || ' ' || sqlerrm;
+end;
+$$;
+
+-- The other writers that post lines: a purchase, a sort and a count. Late
+-- arrival equals arrival on time, and an unrelated line changes nothing of A.
+create function pg_temp.amounts (p_item uuid) returns text language sql as $$
+  select concat_ws(' ',
+    (select format('%s/%s', b.on_hand_qty, b.on_hand_value) from app.item_balances b where b.item_id = p_item),
+    (select string_agg(x.bucket || '=' || x.amount, ' ' order by x.bucket)
+      from (select coalesce(s.bucket, sm.posting_bucket, sm.closed_bucket, app.profit_bucket(coalesce(t.movement_type, sm.movement_type))) as bucket,
+          -sum(coalesce(s.amount, sm.total_cost)) as amount
+        from app.stock_movements sm
+        left join app.stock_movements t on t.id = sm.adjusts_movement_id
+        left join app.reversal_settlement_splits s on s.reversal_movement_id = sm.id
+        where sm.item_id = p_item
+        group by 1) x
+      where x.bucket in ('cogs', 'waste', 'count') and x.amount <> 0));
+$$;
+
+create function pg_temp.writers_story (p_seed int, p_extra boolean, p_late boolean) returns text language plpgsql as $$
+declare
+  -- 0 purchase, 1 sort, 2 count, 3 purchase dated on a closed day, 4 sort on a closed day.
+  v_kind int := pg_temp.r(p_seed, 0, 'wkind', 5);
+  v_t1 timestamptz := '2026-11-09 10:00:00+00';
+  v_t2 timestamptz := '2026-11-09 11:00:00+00';
+  v_pin timestamptz := '2026-11-09 11:25:00+00';
+  v_q numeric := pg_temp.kg(p_seed, 0, 'wq', 8);
+  v_w numeric := pg_temp.kg(p_seed, 0, 'ww', 14);
+  v_found int := pg_temp.r(p_seed, 0, 'wf', 14);
+  v_amt numeric;
+  v_doc text;
+  v_told text;
+  v_bad text;
+  c_item uuid := 'cf000000-0000-4000-8000-0000000000f7';
+  c_mixed uuid := 'cf000000-0000-4000-8000-0000000000f6';
+begin
+  begin
+    v_amt := round(v_q * (3 + pg_temp.r(p_seed, 0, 'wp', 60)) + 0.01 * pg_temp.r(p_seed, 0, 'wc', 100), 2);
+    if v_kind >= 3 then
+      v_t1 := '2026-10-02 10:00:00+00';
+    end if;
+    insert into app.stock_items (id, name, kind, base_unit, count_frequency, loss_pct, parent_item_id)
+    values (c_item, '8x C', 'fish_size', 'kg', 'daily', 0, c_mixed);
+    insert into t_item values (c_item, 'C');
+    perform pg_temp.open(10, (array['10', '10.01', '7.333333'])[1 + pg_temp.r(p_seed, 0, 'cost', 3)]);
+    perform set_config('app.w_seed', 'w' || p_seed, true);
+    perform pg_temp.at(v_pin);
+    -- B is short, so a document with a line of B takes the replay.
+    if pg_temp.r(p_seed, 0, 'short', 2) = 0 then
+      perform pg_temp.waste('2026-11-08 10:00:00+00', 'B', 12);
+    end if;
+    for i in 1..2 loop
+      if (i = 1) <> p_late then
+        -- The document with the lines.
+        if v_kind in (0, 3) or v_kind = 2 then
+          perform pg_temp.buy(v_t1, jsonb_build_object('A', jsonb_build_array(v_q, v_amt))
+            || case when p_extra then '{"B": [2, 30]}'::jsonb else '{}'::jsonb end);
+        else
+          perform pg_temp.sort(jsonb_build_object('request_id', gen_random_uuid(),
+            'mixed_item_id', c_mixed, 'occurred_at', v_t1, 'qty_taken', case when p_extra then '2' else '1' end,
+            'lines', jsonb_build_array(jsonb_build_object('item_id', pg_temp.id('A'), 'quantity', '1'))
+              || case when p_extra then jsonb_build_array(jsonb_build_object('item_id', c_item, 'quantity', '1')) else '[]'::jsonb end));
+        end if;
+      else
+        -- What happens after its time.
+        if v_kind = 2 then
+          perform pg_temp.count(v_t2, jsonb_build_object('A', v_found)
+            || case when p_extra then '{"B": 3}'::jsonb else '{}'::jsonb end);
+        else
+          perform pg_temp.waste(v_t2, 'A', v_w);
+        end if;
+      end if;
+    end loop;
+    perform pg_temp.settle();
+    v_bad := pg_temp.sound();
+    v_told := pg_temp.amounts(pg_temp.id('A'))
+      || case when v_kind in (0, 2, 3) then ' | M ' || pg_temp.amounts(c_mixed) else '' end;
+    raise exception using errcode = 'P0R01', message = 'undo';
+  exception
+    when sqlstate 'P0R01' then return coalesce(nullif(v_bad, '') || ' # ', '') || v_told;
+    when others then return 'ERROR ' || sqlstate || ' ' || sqlerrm;
+  end;
+end;
+$$;
+
+create function pg_temp.writers_rule (p_seed int) returns text language plpgsql as $$
+declare
+  v_kind int := pg_temp.r(p_seed, 0, 'wkind', 5);
+  v_alone text := pg_temp.writers_story(p_seed, false, false);
+  v_with text := pg_temp.writers_story(p_seed, true, false);
+  v_late text := pg_temp.writers_story(p_seed, false, true);
+  v_late_with text := pg_temp.writers_story(p_seed, true, true);
+begin
+  -- A document of a closed day is a receipt at the change, late by design.
+  if v_alone = v_with and v_late = v_late_with and (v_kind >= 3 or v_alone = v_late)
+  and concat(v_alone, v_late) not like '%ERROR%' and concat(v_alone, v_late) not like '% # %' then
+    return 'ok';
+  end if;
+  return format('kind=%s on time %s | with line %s | late %s | late with line %s', v_kind, v_alone, v_with, v_late, v_late_with);
+end;
+$$;
+
+-- 8x point 4: a queue row that says due while the worker's input is dated ahead.
+create function pg_temp.stale_head () returns text language plpgsql as $$
+declare v_calls text := ''; v_res jsonb; v_head jsonb;
+begin
+  perform pg_temp.open();
+  perform pg_temp.map_item('dish-A', pg_temp.id('A'));
+  perform pg_temp.at('2026-11-03 09:00:00+00');
+  alter function pg_temp.drain () rename to drain_off;
+  create function pg_temp.drain () returns void language sql as $f$ select $f$;
+  perform pg_temp.fresh();
+  perform pg_temp.sell('w1', '2026-11-03 12:00:00+00', '{"A": 1}', 1);
+  perform pg_temp.fresh();
+  perform pg_temp.sell('w1', '2026-11-03 08:00:00+00', '{"A": 1}', 2);
+  perform pg_temp.fresh();
+  perform pg_temp.sell('b1', '2026-11-03 08:45:00+00', '{"A": 2}', 1);
+  drop function pg_temp.drain ();
+  alter function pg_temp.drain_off () rename to drain;
+  insert into app.activation_history_input (order_id, bound_at, cost_input_id, ordered_at)
+  select 'w1', now(), i.id, s.ordered_at from app.pos_cost_inputs i join app.pos_order_snapshots s on s.id = i.snapshot_id
+  where i.order_id = 'w1' and i.input_revision = 1;
+  delete from app.activation_history_loaded;
+  for i in 1..6 loop
+    perform pg_temp.at('2026-11-03 09:02:00+00'::timestamptz + make_interval(mins => (array[1, -4, 3, -6, 2, -1])[i]));
+    perform pg_temp.fresh();
+    v_head := app.accounting_next_work () -> 'head';
+    exit when v_head is null or v_head = 'null'::jsonb;
+    perform pg_temp.fresh();
+    v_res := app.run_accounting_work (gen_random_uuid(), 1, v_head ->> 'order_id', (v_head ->> 'work_generation')::int);
+    v_calls := v_calls || format('%s:%s ', v_head ->> 'order_id', v_res ->> 'status');
+  end loop;
+  return format('calls %s| posted %s', v_calls,
+    (select coalesce(string_agg(s.order_id, ',' order by s.order_id), '-') from app.order_cost_state s where s.owner_application_id is not null));
+end;
+$$;
+
+-- An order that was posted and is then dated ahead stands first in the queue
+-- and waits; the due one behind it is processed, under a jumping clock.
+create function pg_temp.head_waits () returns text language plpgsql as $$
+declare v_head jsonb; v_calls text := '';
+begin
+  perform pg_temp.open();
+  perform pg_temp.map_item('dish-A', pg_temp.id('A'));
+  perform pg_temp.at('2026-11-03 09:00:00+00');
+  perform pg_temp.sell('w1', '2026-11-03 08:00:00+00', '{"A": 1}', 1);
+  alter function pg_temp.drain () rename to drain_off;
+  create function pg_temp.drain () returns void language sql as $f$ select $f$;
+  perform pg_temp.sell('w1', '2026-11-03 12:00:00+00', '{"A": 1}', 2);
+  perform pg_temp.sell('b1', '2026-11-03 08:45:00+00', '{"A": 2}', 1);
+  drop function pg_temp.drain ();
+  alter function pg_temp.drain_off () rename to drain;
+  for i in 1..3 loop
+    perform pg_temp.at('2026-11-03 09:02:00+00'::timestamptz + make_interval(mins => (array[1, -9, 3])[i]));
+    perform pg_temp.fresh();
+    v_head := app.accounting_next_work () -> 'head';
+    exit when v_head is null or v_head = 'null'::jsonb;
+    perform pg_temp.fresh();
+    perform app.run_accounting_work (gen_random_uuid(), 1, v_head ->> 'order_id', (v_head ->> 'work_generation')::int);
+    v_calls := v_calls || (v_head ->> 'order_id') || ' ';
+  end loop;
+  return format('calls %s| posted %s', v_calls,
+    (select string_agg(s.order_id, ',' order by s.order_id) from app.order_cost_state s where s.owner_application_id is not null));
+end;
+$$;
+
+-- 8x points 3 and 5.
+-- Point 3: two open decisions; one order's quantity goes out of range.
+create function pg_temp.bad_queue () returns text language plpgsql as $$
+declare v_before text; v_after text;
+begin
+  perform pg_temp.open(); perform pg_temp.map_item('dish-A', pg_temp.id('A'));
+  perform pg_temp.at('2026-11-03 12:00+00');
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-03 10:00+00', '{"A": 1}', 1);
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-03 10:00+00', '{"A": 1}', 2, 'canceled');
+  perform pg_temp.fresh(); perform pg_temp.sell('o2', '2026-11-03 10:30+00', '{"A": 2}', 1);
+  perform pg_temp.fresh(); perform pg_temp.sell('o2', '2026-11-03 10:30+00', '{"A": 2}', 2, 'canceled');
+  select string_agg(order_id || ':' || current_class || ':' || left(token, 6), ' ' order by order_id) into v_before from app.order_decision_queue;
+  perform pg_temp.fresh(); perform pg_temp.sell('o1', '2026-11-03 15:00+00', '{"A": 90000000000000}', 3, 'canceled');
+  perform pg_temp.fresh();
+  perform app.set_pos_base_mapping(gen_random_uuid(), 'dish-A', '["none"]'::jsonb, '2026-11-03 12:01+00', null,
+    jsonb_build_object('stock_item_id', pg_temp.id('A')::text, 'quantity_per_basis', '1000', 'unit', 'kg'),
+    app.pos_base_schedule('dish-A', '["none"]'::jsonb) ->> 'token', '8x');
+  begin
+    select string_agg(order_id || ':' || current_class || ':' || left(token, 6), ' ' order by order_id) into v_after from app.order_decision_queue;
+  exception when others then v_after := 'ERROR ' || sqlstate || ' ' || sqlerrm;
+  end;
+  return format('before [%s] after [%s]', v_before, v_after);
+end;
+$$;
+
+-- Point 5: the first instant of an empty ledger comes from a clock months ahead.
+create function pg_temp.first_instant (p_days int) returns text language plpgsql as $$
+declare v_log text := ''; v_payload jsonb; v_late jsonb;
+begin
+  v_payload := jsonb_build_object('request_id', md5('first')::uuid, 'frequency', 'daily',
+    'counted_at', '2026-11-03 12:00+00'::timestamptz + make_interval(days => p_days),
+    'lines', jsonb_build_array(jsonb_build_object('item_id', pg_temp.id('A'), 'counted_qty', '10', 'expected_base_unit', 'kg')));
+  perform pg_temp.at('2026-11-03 12:00+00'::timestamptz + make_interval(days => p_days)); perform pg_temp.fresh();
+  perform app.record_count(v_payload);
+  perform pg_temp.at('2026-11-03 12:05+00'); perform pg_temp.fresh();
+  begin
+    perform app.record_opening_stock('2026-11-03 12:00+00', (select jsonb_agg(jsonb_build_object('item_id', k.id, 'quantity', '10', 'unit', 'kg', 'unit_cost', '10',
+        'expected_base_unit', 'kg', 'expected_factor', '1'))
+      from (select id from t_item union all select 'cf000000-0000-4000-8000-0000000000f6'::uuid) k), gen_random_uuid());
+    perform pg_temp.fresh();
+    perform app.activate_inventory(gen_random_uuid(), app.opening_manifest_token(), '{}'::uuid[]);
+    v_log := 'opening ok';
+  exception when others then return 'opening refused ' || sqlerrm;
+  end;
+  perform pg_temp.at('2026-11-03 12:06+00'); perform pg_temp.fresh(); perform pg_temp.sync();
+  perform pg_temp.fresh();
+  begin
+    v_log := v_log || ', old count: ' || (app.record_count(v_payload) ->> 'status');
+  exception when others then v_log := v_log || ', old count refused: ' || sqlerrm;
+  end;
+  v_late := v_payload || jsonb_build_object('request_id', md5('again')::uuid, 'counted_at', '2026-11-03 12:06+00');
+  perform pg_temp.at('2026-11-03 12:07+00'); perform pg_temp.fresh();
+  begin
+    perform app.record_count(v_late);
+    perform pg_temp.at('2026-11-03 12:08+00'); perform pg_temp.fresh(); perform pg_temp.sync(); perform pg_temp.fresh();
+    v_log := v_log || ', new count: ' || (app.record_count(v_late) ->> 'status');
+  exception when others then v_log := v_log || ', new count refused: ' || sqlerrm;
+  end;
+  return v_log || ', ' || pg_temp.told();
+end;
+$$;
+
 select
   is (
     pg_temp.story (k.seed),
@@ -1088,6 +2118,151 @@ select
   )
 from
   generate_series(1, 6) k (seed);
+
+-- 8x: the findings of the review, each through the real writers.
+select
+  is (
+    pg_temp.undo (format('select pg_temp.f1(%L)', late)),
+    'A 10.00/136.36 B 10.00/100.00 cogs=13.64 waste=100.00 count=0.00 audit=0 work=0 walks=same',
+    format('[reopened order, late=%s]', late)
+  )
+from
+  unnest(array[false, true]) late;
+
+select
+  is (
+    pg_temp.undo (format('select pg_temp.f2(%L)', late)),
+    'A 9.00/170.00 B 9.00/90.00 cogs=0.00 waste=40.00 count=0.00 audit=0 work=0 walks=same wasteA=-30.00',
+    format('[unrelated line, late=%s]', late)
+  )
+from
+  unnest(array[false, true]) late;
+
+select
+  is (
+    pg_temp.undo (format('select pg_temp.f3(%s)', k)),
+    'header 12:05:00 movement 12:05:00 activation ok',
+    format(
+      '[clock back before the posting opens, after read %s]',
+      k
+    )
+  )
+from
+  generate_series(1, 4) k;
+
+select
+  is (
+    split_part(
+      pg_temp.undo (format('select pg_temp.f4(%s)', k)),
+      '| later ',
+      2
+    ),
+    'A 10.00/100.00 B 10.00/100.00 cogs=0.00 waste=0.00 count=0.00 audit=0 work=0 walks=same',
+    format(
+      '[decision under a clock that goes back after read %s]',
+      k
+    )
+  )
+from
+  generate_series(1, 4) k;
+
+select
+  is (
+    pg_temp.undo ('select pg_temp.f5()'),
+    'prepare=waiting_for_sync complete=posted ' || 'A 11.00/110.00 B 10.00/100.00 cogs=0.00 waste=0.00 count=0.00 audit=0 work=0 walks=same',
+    '[a count prepared before the opening]'
+  );
+
+select
+  is (
+    pg_temp.undo ('select pg_temp.l1()'),
+    'purchase ok',
+    '[an abandoned count of a clock months ahead]'
+  );
+
+select
+  is (
+    pg_temp.undo ('select pg_temp.l2()'),
+    'fresh token accepted',
+    '[a mapping changes while a decision waits]'
+  );
+
+select
+  is (
+    pg_temp.start_story (k.seed),
+    'ok',
+    format('[ledger start] %s', k.seed)
+  )
+from
+  unnest(array[1, 2, 3, 4, 5, 6, 7, 8, 9, 52, 53]) k (seed);
+
+select
+  is (
+    pg_temp.pair_rule (k.seed),
+    'ok',
+    format('[order and waste] %s', k.seed)
+  )
+from
+  unnest(array[1, 2, 3, 4, 44]) k (seed);
+
+select
+  is (
+    pg_temp.items_rule (k.seed),
+    'ok',
+    format('[independent items] %s', k.seed)
+  )
+from
+  unnest(array[1, 2, 3, 4, 5, 6, 22]) k (seed);
+
+select
+  is (
+    pg_temp.decide_story (k.seed),
+    'ok',
+    format('[waiting order] %s', k.seed)
+  )
+from
+  unnest(array[1, 2, 3, 4, 5, 6, 52, 63]) k (seed);
+
+select
+  is (
+    pg_temp.writers_rule (k.seed),
+    'ok',
+    format('[other writers] %s', k.seed)
+  )
+from
+  generate_series(1, 8) k (seed);
+
+select
+  is (
+    split_part(
+      pg_temp.undo ('select pg_temp.stale_head()'),
+      '| posted ',
+      2
+    ),
+    'b1',
+    '[a stale head that waits lets the next order pass]'
+  );
+
+select
+  is (
+    pg_temp.undo ('select pg_temp.head_waits()'),
+    'calls b1 | posted b1,w1',
+    '[a waiting order at the head does not hold the due one]'
+  );
+
+select
+  matches (
+    pg_temp.undo ('select pg_temp.bad_queue()'),
+    '^before \[(o1:canceled:\w+ o2:canceled:\w+)\] after \[\1\]$',
+    '[one order that cannot be resolved leaves the queue readable]'
+  );
+
+select
+  is (
+    pg_temp.undo ('select pg_temp.first_instant(61)'),
+    'opening ok, old count refused: the server clock was wrong when this count was prepared: prepare the count again, new count: posted, A 10.00/100.00 B 10.00/100.00 cogs=0.00 waste=0.00 count=0.00 audit=0 work=0 walks=same',
+    '[the first instant of an empty ledger came from a wrong clock]'
+  );
 
 select
   pass ('all scenes ran');

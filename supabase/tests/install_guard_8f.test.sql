@@ -429,7 +429,7 @@ values
     'pre_allowed',
     'transient unlogged replay scratch'
   ),
-  -- Created by 20261108090000_replay_checkpoint.sql (34 app + 9 ledger_scratch = 43 tables)
+  -- Created by 20261108090000_replay_checkpoint.sql (34 app + 10 ledger_scratch = 44 tables)
   (
     'app.replay_checkpoints',
     'created_in_20261108090000',
@@ -599,6 +599,11 @@ values
     'app.sort_group_items',
     'created_in_20261108090000',
     'checkpoint migration durable table'
+  ),
+  (
+    'ledger_scratch.ledger_clock_reading',
+    'created_in_20261108090000',
+    'the one clock reading of a ledger call'
   ),
   (
     'ledger_scratch.replay_resume',
@@ -781,11 +786,11 @@ select
       'pre_allowed',
       42,
       'created_in_20261108090000',
-      43,
+      44,
       'created_after_20261108090000',
       3
     ),
-    '[F1] exact table counts across all five catalog categories (80 pre + 43 checkpoint + 3 post = 126)'
+    '[F1] exact table counts across all five catalog categories (80 pre + 44 checkpoint + 3 post = 127)'
   );
 
 select

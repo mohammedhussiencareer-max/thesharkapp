@@ -85,6 +85,7 @@ export const CHECKPOINT_SCRATCH_TABLES = [
   'ledger_scratch.recompute_cover_pair',
   'ledger_scratch.replay_restore_plan',
   'ledger_scratch.replay_resume',
+  'ledger_scratch.ledger_clock_reading',
 ];
 
 const CREATE_TABLE =
