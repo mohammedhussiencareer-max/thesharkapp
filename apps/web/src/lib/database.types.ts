@@ -3209,9 +3209,6 @@ isOneToOne: true
 "finish_pos_sync_run":
 { Args: { "p_counts": Json,"p_error": string,"p_run_id": number,"p_status": string }; Returns: undefined
                            },
-"fit_recompute_deficit":
-{ Args: { "p_movement_id": number,"p_qty": number,"p_value": number }; Returns: undefined
-                           },
 "heartbeat_pos_sync_run":
 { Args: { "p_run_id": number }; Returns: Json
                            },
@@ -4096,6 +4093,12 @@ isOneToOne: true
                            },
 "split_money":
 { Args: { "p_total": number,"p_weights": (number)[] }; Returns: (number)[]
+                           },
+"spread_open_events":
+{ Args: { "p_piece_ids": (number)[] }; Returns: (number)[]
+                           },
+"spread_recompute_item":
+{ Args: { "p_item_id": string }; Returns: undefined
                            },
 "start_pos_sync_period":
 { Args: { "p_client_start_id": string,"p_full"?: boolean }; Returns: Json

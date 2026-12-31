@@ -8398,7 +8398,8 @@ select
             sm.closed_bucket, src.source_kind,
             (sm.occurred_at = (
               select r.t_change from app.accounting_runs r where r.id = sm.accounting_run_id
-            ) and sm.occurred_at = app.test_clock_pin())::text
+            ) and sm.occurred_at >= app.test_clock_pin()
+              and sm.occurred_at < app.test_clock_pin() + interval '1 millisecond')::text
       from app.stock_movements sm
       join app.closed_period_sources src on src.movement_id = sm.id
       where sm.item_id = 'f6e00000-0000-4000-8000-00000000003b'
@@ -9065,7 +9066,8 @@ select
             sm.closed_bucket, src.source_kind,
             (sm.occurred_at = (
               select r.t_change from app.accounting_runs r where r.id = sm.accounting_run_id
-            ) and sm.occurred_at = app.test_clock_pin())::text
+            ) and sm.occurred_at >= app.test_clock_pin()
+              and sm.occurred_at < app.test_clock_pin() + interval '1 millisecond')::text
       from app.stock_movements sm
       join app.closed_period_sources src on src.movement_id = sm.id
       where sm.item_id = 'f6e00000-0000-4000-8000-000000000049'
@@ -14753,8 +14755,10 @@ select
     'the same-instant economic count to ten is posted'
   );
 
+-- Rule M (round 8w): the count and the sort never share an instant; the sort is
+-- written later, stands later and sees the ten counted units.
 select
-  throws_ok (
+  lives_ok (
     $$select app.post_sort(
     'f6e00000-0000-4000-8000-000000000062',
     (select at - interval '50 days' from f6_anchor),
@@ -14762,9 +14766,7 @@ select
     '[{"item_id":"f6e00000-0000-4000-8000-000000000063","quantity":8}]'::jsonb,
     null
   )$$,
-    '22023',
-    'not enough stock to sort: on_hand_qty 5.000000, requested 8.000000',
-    'a closed sort cannot use stock from a same-instant later count anchor'
+    'a closed sort written after a count anchor uses the counted stock'
   );
 
 -- When live state is already valid at t_change (no later events or same-instant anchor),
@@ -15499,6 +15501,7 @@ do $$
 declare
   v_item uuid := 'f6e00000-0000-4000-8000-000000000070';
   v_order text := 'round7l-retired';
+  v_clock text;
   v_at timestamptz;
   v_input_id bigint;
   v_snap_id bigint;
@@ -15534,6 +15537,12 @@ begin
   into v_input_id, v_snap_id
   from app.pos_cost_inputs input
   where input.order_id = v_order;
+
+  -- The history is built under the clock of its own day: nothing posts or
+  -- retires a row before the window of its posting.
+  v_clock := current_setting('app.test_clock', true);
+  perform set_config('app.test_clock', (v_at + interval '1 day')::text, true);
+  delete from app.accounting_window_watermark;
 
   -- First in-window posting: 4/40.
   perform app.post_engine_outflows (
@@ -15610,6 +15619,7 @@ begin
     'sale', md5(v_order || '-app2')
   );
 
+  perform set_config('app.test_clock', v_clock, true);
   perform app.seed_order_recognized (v_order);
 
   perform set_config(

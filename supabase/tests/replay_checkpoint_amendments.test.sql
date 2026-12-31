@@ -942,7 +942,7 @@ values
     'c53-shift',
     'complete',
     'hall',
-    '2026-11-15T12:00:00Z',
+    '2026-11-15T12:00:01Z',
     0,
     0,
     0,
@@ -978,6 +978,10 @@ values
     '[]'::jsonb,
     0
   );
+
+-- Rule M: the order is dated after the posting that receives its cost.
+select
+  set_config('app.test_clock', '2026-11-15 12:00:01+00', true);
 
 select
   app.append_pos_cost_input ('c53-nocost', null, 'sync');

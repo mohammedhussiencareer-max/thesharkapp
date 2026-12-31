@@ -3196,8 +3196,8 @@ select
     ),
     jsonb_build_array(
       'closed_period',
-      '2026-11-15 22:00:01+00'::timestamptz,
-      '2026-11-15 22:00:01+00'::timestamptz,
+      '2026-11-15 22:00:01.000001+00'::timestamptz,
+      '2026-11-15 22:00:01.000001+00'::timestamptz,
       '2026-10-12 21:00:00+00'::timestamptz
     ),
     'P1-1: Cairo midnight crossing after assert_ledger_write_allowed uses one post-lock instant for writer routing and accounting_runs'
@@ -4323,7 +4323,7 @@ select
     ),
     jsonb_build_array(
       'sale',
-      '2028-01-04 21:59:59+00'::timestamptz,
+      '2028-01-04 21:59:59.000001+00'::timestamptz,
       '2027-11-30 22:00:00+00'::timestamptz,
       0
     ),

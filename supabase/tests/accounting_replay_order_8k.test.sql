@@ -1090,7 +1090,7 @@ select
     (
       select
         count(distinct sm.accounting_run_id) = 2
-        and count(distinct sm.occurred_at) = 1
+        and count(distinct sm.occurred_at) = 2
         and count(distinct sm.event_position) = 2
       from
         app.stock_movements sm
@@ -1098,7 +1098,7 @@ select
         sm.item_id = '8f000000-0000-4000-8000-000000000003'
         and sm.dependent_mode = 'current_date_source'
     ),
-    '[8k-L3] two runs at identical pinned occurred_at produce two distinct event_position groups for same op'
+    '[8k-L3] two runs under one pinned clock have their own instants and event_position groups'
   );
 
 select

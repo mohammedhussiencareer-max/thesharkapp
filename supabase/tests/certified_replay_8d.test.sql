@@ -554,7 +554,14 @@ $$;
 -- movement_attributions, source_classification_intervals,
 -- recognized_class_amounts, recognized_contribution, replay_checkpoints +
 -- deficits + invalidations, and equations.
-create function pg_temp.snapshot_state (p_items uuid[]) returns jsonb language sql as $$
+-- Rule M: under one pinned clock every posting gets its own instant, some
+-- microseconds after the one before it. The full and the resumed item are posted
+-- one after the other, so their instants differ only below the millisecond.
+create function pg_temp.to_ms (p jsonb) returns jsonb language sql immutable as $$
+  select regexp_replace(p::text, '(T[0-9]{2}:[0-9]{2}:[0-9]{2})[.]000[0-9]{3}([+])', '\1\2', 'g')::jsonb;
+$$;
+
+create function pg_temp.snapshot_raw (p_items uuid[]) returns jsonb language sql as $$
   with mapped as (
     select u.item_id, 'item_' || u.ord::text as lbl
     from unnest(p_items) with ordinality as u (item_id, ord)
@@ -571,11 +578,11 @@ create function pg_temp.snapshot_state (p_items uuid[]) returns jsonb language s
       ) as ev_pos_rank,
       jsonb_build_array(
         m.lbl,
-        sm.occurred_at,
+        date_trunc('milliseconds', sm.occurred_at),
         sm.movement_type,
         sm.piece_position,
         row_number() over (
-          partition by m.lbl, sm.occurred_at, sm.movement_type, sm.piece_position
+          partition by m.lbl, date_trunc('milliseconds', sm.occurred_at), sm.movement_type, sm.piece_position
           order by coalesce(sm.event_position, sm.id), sm.id
         )
       ) as mov_lkey
@@ -630,14 +637,14 @@ create function pg_temp.snapshot_state (p_items uuid[]) returns jsonb language s
       jsonb_build_array(
         m.lbl,
         pk.origin_kind,
-        pk.occurred_at,
+        date_trunc('milliseconds', pk.occurred_at),
         pk.ord_class,
         pk.piece_position,
         coalesce(sr.src_lkey, pk.source_kind),
         sm.movement_type,
         pk.count_line_no,
         row_number() over (
-          partition by m.lbl, pk.origin_kind, pk.occurred_at, pk.ord_class, pk.piece_position, coalesce(sr.src_lkey, pk.source_kind), sm.movement_type, pk.count_line_no
+          partition by m.lbl, pk.origin_kind, date_trunc('milliseconds', pk.occurred_at), pk.ord_class, pk.piece_position, coalesce(sr.src_lkey, pk.source_kind), sm.movement_type, pk.count_line_no
           order by pk.event_position, pk.tie_breaker, pk.id
         )
       ) as piece_lkey
@@ -668,11 +675,11 @@ create function pg_temp.snapshot_state (p_items uuid[]) returns jsonb language s
         m.lbl,
         coalesce(sr.src_lkey, dh.source_kind),
         dh.operation_kind,
-        dh.economic_at,
+        date_trunc('milliseconds', dh.economic_at),
         dh.quantity_intent,
         coalesce(dh.reclass_value, 0),
         row_number() over (
-          partition by m.lbl, coalesce(sr.src_lkey, dh.source_kind), dh.operation_kind, dh.economic_at, dh.quantity_intent, coalesce(dh.reclass_value, 0)
+          partition by m.lbl, coalesce(sr.src_lkey, dh.source_kind), dh.operation_kind, date_trunc('milliseconds', dh.economic_at), dh.quantity_intent, coalesce(dh.reclass_value, 0)
           order by dh.event_position, dh.id
         )
       ) as op_lkey
@@ -1023,6 +1030,10 @@ create function pg_temp.snapshot_state (p_items uuid[]) returns jsonb language s
   );
 $$;
 
+create function pg_temp.snapshot_state (p_items uuid[]) returns jsonb language sql as $$
+  select pg_temp.to_ms(pg_temp.snapshot_raw(p_items));
+$$;
+
 -- Ordered suffix trace comparator (Item 7c, strengthened in round 8d fix 2).
 -- The expected resumed trace is derived from the cut the resumed run really
 -- selected (selected_cuts: checkpoint, cut time and cut movement of each item),
@@ -1057,7 +1068,7 @@ create function pg_temp.trace_is_exact_suffix (
         sm.movement_type,
         sm.piece_position,
         row_number() over (
-          partition by mm.item_id, sm.occurred_at, sm.movement_type, sm.piece_position
+          partition by mm.item_id, date_trunc('milliseconds', sm.occurred_at), sm.movement_type, sm.piece_position
           order by coalesce(sm.event_position, sm.id), sm.id
         )
       ) as lkey
@@ -1068,7 +1079,7 @@ create function pg_temp.trace_is_exact_suffix (
     select
       rm.lbl,
       (c ->> 'checkpoint_id') is not null as has_cp,
-      (c ->> 'cut_occurred_at')::timestamptz as cut_at,
+      date_trunc('milliseconds', (c ->> 'cut_occurred_at')::timestamptz) as cut_at,
       (c ->> 'max_movement_id')::bigint as max_mov
     from jsonb_array_elements(coalesce(p_res_probe -> 'selected_cuts', '[]'::jsonb)) c
     join res_map rm on rm.item_id = (c ->> 'item_id')::uuid
@@ -1077,7 +1088,7 @@ create function pg_temp.trace_is_exact_suffix (
     select
       coalesce(fm.lbl, e ->> 'item_id') as lbl,
       (e ->> 'piece_seq')::bigint as seq,
-      (e ->> 'occurred_at')::timestamptz as occurred_at,
+      date_trunc('milliseconds', (e ->> 'occurred_at')::timestamptz) as occurred_at,
       coalesce((e ->> 'is_pending')::boolean, false) as is_pending,
       (e ->> 'movement_id')::bigint as movement_id,
       rk.id as res_movement_id,
@@ -1093,7 +1104,7 @@ create function pg_temp.trace_is_exact_suffix (
     from jsonb_array_elements(coalesce(p_full_probe -> 'processed_pieces', '[]'::jsonb)) e
     left join full_map fm on fm.item_id = (e ->> 'item_id')::uuid
     left join mov_keys fk on fk.id = (e ->> 'movement_id')::bigint
-    left join mov_keys rk on rk.lkey = fk.lkey and rk.id <> fk.id
+    left join mov_keys rk on pg_temp.to_ms(rk.lkey) = pg_temp.to_ms(fk.lkey) and rk.id <> fk.id
   ),
   res_rows as (
     select
@@ -1130,8 +1141,8 @@ create function pg_temp.trace_is_exact_suffix (
     not exists (select 1 from full_rows fr where fr.lbl not in (select lbl from full_map))
     and not exists (select 1 from res_rows rr where rr.lbl not in (select lbl from cuts))
     and exists (select 1 from cuts)
-    and coalesce((select jsonb_agg(sig order by seq) from expected), '[]'::jsonb)
-      = coalesce((select jsonb_agg(sig order by seq) from res_rows), '[]'::jsonb);
+    and pg_temp.to_ms(coalesce((select jsonb_agg(sig order by seq) from expected), '[]'::jsonb))
+      = pg_temp.to_ms(coalesce((select jsonb_agg(sig order by seq) from res_rows), '[]'::jsonb));
 $$;
 
 -- Self-test of the comparator on synthetic traces (no movement rows). The full

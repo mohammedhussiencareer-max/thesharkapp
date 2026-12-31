@@ -990,7 +990,8 @@ select
         app.stock_movements
       where
         item_id = '8b000000-0000-4000-8000-000000000003'
-        and occurred_at = '2026-12-20 12:00:00+00'
+        and occurred_at >= '2026-12-20 12:00:00+00'
+        and occurred_at < '2026-12-20 12:00:01+00'
         and dependent_mode = 'current_date_source'
     ),
     2::bigint,
@@ -1151,7 +1152,8 @@ select
         app.stock_movements
       where
         item_id = '8b000000-0000-4000-8000-000000000004'
-        and occurred_at = '2026-12-22 12:00:00+00'
+        and occurred_at >= '2026-12-22 12:00:00+00'
+        and occurred_at < '2026-12-22 12:00:01+00'
         and dependent_mode = 'current_date_source'
     )
     and pg_temp.v0_ok ('8b000000-0000-4000-8000-000000000004')
@@ -1280,17 +1282,18 @@ declare
   v_item uuid := '8b000000-0000-4000-8000-000000000003';
   v_op bigint;
   v_ep bigint;
+  v_at timestamptz;
   v_run2 bigint;
   v_c1 boolean := false;
   v_c2 boolean := false;
   v_c3 boolean := false;
 begin
-  select sm.dependent_operation_id, sm.event_position
-  into v_op, v_ep
+  select sm.dependent_operation_id, sm.event_position, sm.occurred_at
+  into v_op, v_ep, v_at
   from app.stock_movements sm
   where sm.item_id = v_item
     and sm.dependent_mode = 'current_date_source'
-    and sm.occurred_at = '2026-12-20 12:00:00+00'
+    and sm.occurred_at >= '2026-12-20 12:00:00+00' and sm.occurred_at < '2026-12-20 12:00:01+00'
   order by sm.id
   limit 1;
 
@@ -1306,7 +1309,7 @@ begin
       event_position, piece_position, accounting_run_id, dependent_operation_id,
       dependent_role, dependent_mode, posting_bucket
     ) values (
-      gen_random_uuid (), v_item, 'closed_period', '2026-12-20 12:00:00+00', 0, 0, 10,
+      gen_random_uuid (), v_item, 'closed_period', v_at, 0, 0, 10,
       false, 'closed_period', 'probe', 'waste', gen_random_uuid (),
       v_ep, 10, v_run2, v_op, 'signed_source', 'current_date_source', 'waste'
     );
@@ -1676,7 +1679,7 @@ begin
   from app.stock_movements sm
   where sm.item_id = '8b000000-0000-4000-8000-000000000003'
     and sm.dependent_mode = 'current_date_source'
-    and sm.occurred_at = '2026-12-20 12:00:00+00'
+    and sm.occurred_at >= '2026-12-20 12:00:00+00' and sm.occurred_at < '2026-12-20 12:00:01+00'
   order by sm.id
   limit 1;
 

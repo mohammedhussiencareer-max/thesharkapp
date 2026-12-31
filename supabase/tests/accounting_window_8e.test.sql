@@ -998,7 +998,7 @@ select
       'aged_type',
       'closed_period',
       'aged_at',
-      '2026-12-25 12:00:00+00'::timestamptz,
+      '2026-12-25 12:00:00.000001+00'::timestamptz,
       'inwin_type',
       'sale',
       'inwin_at',

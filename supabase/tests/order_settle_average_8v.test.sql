@@ -1148,8 +1148,8 @@ select
       limit
         1
     ),
-    '2026-10-03 12:05+00'::timestamptz,
-    '[LATER 3] a clock 9 minutes behind posts at the last instant'
+    '2026-10-03 12:05:00.000001+00'::timestamptz,
+    '[LATER 3] a clock 9 minutes behind posts just after the last instant'
   );
 
 select
@@ -1170,6 +1170,9 @@ select
   );
 
 rollback to savepoint later_three;
+
+select
+  pass ('all scenes ran');
 
 select
   *
