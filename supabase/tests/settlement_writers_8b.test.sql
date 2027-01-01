@@ -2475,7 +2475,7 @@ select
       select
         app.pos_base_schedule ('pos-8b', '["none"]'::jsonb) ->> 'token'
     ),
-    null
+    'fixture: in force before the test'
   );
 
 select
@@ -2490,7 +2490,7 @@ select
       select
         app.packaging_base_schedule ('pos-8b', '["none"]'::jsonb) ->> 'token'
     ),
-    null
+    'fixture: in force before the test'
   );
 
 select
@@ -2504,7 +2504,7 @@ select
       select
         app.packaging_order_type_schedule ('hall') ->> 'token'
     ),
-    null
+    'fixture: in force before the test'
   );
 
 select
@@ -2526,7 +2526,7 @@ select
       select
         app.pos_base_schedule ('pos-8b', '["none"]'::jsonb) ->> 'token'
     ),
-    null
+    'fixture: in force before the test'
   );
 
 insert into
@@ -3688,7 +3688,7 @@ begin
     null,
     'none_expected',
     (select app.pos_base_schedule (p_pos, '["none"]'::jsonb) ->> 'token'),
-    null
+    'fixture: in force before the test'
   );
 
   perform app.set_base_packaging (
@@ -3699,7 +3699,7 @@ begin
     null,
     '{"none": true}'::jsonb,
     (select app.packaging_base_schedule (p_pos, '["none"]'::jsonb) ->> 'token'),
-    null
+    'fixture: in force before the test'
   );
 
   perform app.set_pos_base_mapping (
@@ -3714,7 +3714,7 @@ begin
       'unit', 'kg'
     ),
     (select app.pos_base_schedule (p_pos, '["none"]'::jsonb) ->> 'token'),
-    null
+    'fixture: in force before the test'
   );
 end;
 $$;
