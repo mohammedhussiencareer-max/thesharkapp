@@ -1,4 +1,8 @@
 import { genericCatalogError, StaleWriteError } from '@/items/errors';
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+} from '@/lib/future-time';
 
 export const orderChangedMessage =
   'الطلب اتغيّر من ساعة ما فتحته — اتحدّثت البيانات، راجعها وقرّر تاني';
@@ -19,6 +23,7 @@ export class OrderChangedError extends StaleWriteError {
 
 const phrases: ReadonlyArray<readonly [string, string]> = [
   [orderChangedServerMessage, orderChangedMessage],
+  [clockBehindServerMessage, clockBehindMessage],
   ['a reason is required to change a decision', 'اكتب سبب تغيير القرار'],
   ['reason is longer than 300 characters', 'السبب أطول من 300 حرف'],
   [

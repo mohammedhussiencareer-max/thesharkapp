@@ -822,6 +822,7 @@ describe('runPeriodSync, after a good finish', () => {
         },
         recordAccountingCallFailure: async () => 'recorded',
         recordAccountingRecomputeTimeout: async () => 'recorded',
+        recoverAccountingAttempt: async () => 'absent',
       },
     });
     expect(calls).toBeGreaterThan(0);
@@ -851,6 +852,7 @@ describe('runPeriodSync, after a good finish', () => {
         },
         recordAccountingCallFailure: async () => 'recorded',
         recordAccountingRecomputeTimeout: async () => 'recorded',
+        recoverAccountingAttempt: async () => 'absent',
       },
     }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(SupabaseRpcError);

@@ -177,6 +177,24 @@ describe('DecisionCard', () => {
     expect(within(differences).getAllByText(/-75\.00/)).toHaveLength(2);
   });
 
+  it('says that a decision about an order that is not due waits until its time', async () => {
+    vi.mocked(setOrderDisposition).mockResolvedValue({
+      ...saved,
+      outcome: 'none',
+      reason: 'not_due',
+      dueAt: '2030-01-15T13:00:00+00:00',
+      differences: zeroDifferences,
+    });
+    renderCard(queueRow());
+    fireEvent.click(screen.getByRole('button', { name: 'تأكيد القرار' }));
+    const result = await screen.findByRole('status');
+    expect(
+      within(result).getByText(
+        'اتسجل القرار، وهيتنفّذ لما ييجي ميعاد الطلب (15/01/2030 15:00)',
+      ),
+    ).toBeInTheDocument();
+  });
+
   it('offers per-item returned quantities only for a not-made partial refund', async () => {
     vi.mocked(setOrderDisposition).mockResolvedValue(saved);
     renderCard(partial());

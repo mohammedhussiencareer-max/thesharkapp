@@ -1,6 +1,9 @@
 begin;
 
 select
+  set_config('app.test_clock', '2026-11-15 12:00:00+00', true);
+
+select
   no_plan ();
 
 insert into
@@ -1304,7 +1307,7 @@ select
     'the opening-floor refusal writes nothing'
   );
 
--- 10. A count before last_occurred_at is still refused. Backdated counts are not added.
+-- 10. A count before last_occurred_at is accepted at its own instant (round 8m, O0).
 select
   app.post_movements (
     jsonb_build_array(
@@ -1409,7 +1412,7 @@ set
   local role authenticated;
 
 select
-  throws_ok (
+  lives_ok (
     $$select app.record_count(jsonb_build_object(
       'request_id', 'e5200000-0000-4000-8000-0000000000db',
       'frequency', 'daily',
@@ -1420,19 +1423,44 @@ select
         'expected_base_unit', 'kg'
       ))
     ))$$,
-    'P0001',
-    'back-dated movement not supported yet',
-    'a count before last_occurred_at is still refused'
+    'a count before last_occurred_at is accepted'
   );
 
 reset role;
 
 select
-  is_empty (
-    $$select id
-      from app.stock_counts
-      where request_id = 'e5200000-0000-4000-8000-0000000000db'$$,
-    'the refused count does not become an anchor'
+  is (
+    (
+      select
+        concat_ws(
+          '|',
+          b.on_hand_qty::numeric(20, 2),
+          b.on_hand_value::numeric(14, 2),
+          (
+            select
+              count(*)
+            from
+              app.stock_counts c
+            where
+              c.request_id = 'e5200000-0000-4000-8000-0000000000db'
+          ),
+          (
+            select
+              coalesce(sum(abs(sm.quantity)), 0)::numeric(20, 2)
+            from
+              app.stock_movements sm
+            where
+              sm.item_id = b.item_id
+              and sm.movement_type in ('count_adjustment', 'count_compensation')
+          )
+        )
+      from
+        app.item_balances b
+      where
+        b.item_id = 'e5200000-0000-4000-8000-000000000011'
+    ),
+    '11.00|440.00|1|0.00',
+    'the late count finds the 10 of its instant, not the 11 of today'
   );
 
 -- 11. Privileges, RLS, and append-only guards.
@@ -1670,11 +1698,16 @@ select
 -- A 100001-event component is too slow for this suite (see
 -- backdated_recompute.test.sql), so the cap's inputs are checked in the source.
 select
-  matches (
+  ok (
     pg_catalog.pg_get_functiondef (
       'app.replay_execute(uuid[],jsonb,uuid,boolean)'::regprocedure
-    ),
-    'ledger_scratch\.recompute_row\s+\)\s+\+\s+\(\s+select\s+count\(\*\)\s+from\s+app\.stock_count_anchors',
+    ) ~ 'v_anchor_cnt\s*:=\s*v_anchor_cnt\s*\+\s*app\.replay_anchor_count\s*\('
+    and pg_catalog.pg_get_functiondef (
+      'app.replay_execute(uuid[],jsonb,uuid,boolean)'::regprocedure
+    ) ~ 'ledger_scratch\.recompute_row\s+\)\s+\+\s+v_anchor_cnt\s*>\s*100000'
+    and pg_catalog.pg_get_functiondef (
+      'app.replay_anchor_count(uuid,timestamp with time zone,timestamp with time zone,timestamp with time zone)'::regprocedure
+    ) ~ 'from\s+app\.stock_count_anchors',
     'the replay cap counts anchors together with replay rows'
   );
 

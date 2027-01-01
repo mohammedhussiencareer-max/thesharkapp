@@ -1,3 +1,10 @@
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+  futureTimeMessage,
+  futureTimeServerMessage,
+} from '@/lib/future-time';
+
 export const genericPurchaseError = 'حصل خطأ. حاول تاني.';
 
 export const permissionMessage = 'مفيش صلاحية للعملية دي';
@@ -33,7 +40,7 @@ const namedReasons: ReadonlyArray<readonly [string, (name: string) => string]> =
     [
       'item already has movements: ',
       (name) =>
-        `مينفعش تسجّل رصيد افتتاحي لـ ${name} — الصنف عليه حركات قبل كده`,
+        `مينفعش تسجّل رصيد افتتاحي لـ ${name} — الصنف عليه حركات قبل كده. علّمه «صفر صريح» وقت تفعيل المخزون وبعدين ظبّط رصيده بجرد`,
     ],
     [
       'duplicate opening item: ',
@@ -51,6 +58,8 @@ const namedReasons: ReadonlyArray<readonly [string, (name: string) => string]> =
 
 const exactReasons: ReadonlyArray<readonly [string, string]> = [
   ['conversion changed', conversionChangedMessage],
+  [futureTimeServerMessage, futureTimeMessage],
+  [clockBehindServerMessage, clockBehindMessage],
   [
     'request_id already used for a different purchase',
     'الحفظ اللي فات ممكن يكون اتسجل قبل التعديل. راجع قايمة المشتريات قبل ما تسجّل تاني',
@@ -63,6 +72,10 @@ const exactReasons: ReadonlyArray<readonly [string, string]> = [
   ['purchased_at must be a finite timestamp', 'وقت الشراء مش مظبوط'],
   ['occurred_at is required', 'اكتب وقت الرصيد'],
   ['occurred_at must be a finite timestamp', 'وقت الرصيد مش مظبوط'],
+  [
+    'opening stock date is before the restatement window',
+    'تاريخ الرصيد الافتتاحي أقدم من فترة الـ 35 يوم المسموحة',
+  ],
   ['supplier must be at most 120 characters', 'اسم المورد أطول من 120 حرف'],
   ['invoice_no must be at most 60 characters', 'رقم الفاتورة أطول من 60 حرف'],
   ['note must be at most 500 characters', 'الملاحظة أطول من 500 حرف'],

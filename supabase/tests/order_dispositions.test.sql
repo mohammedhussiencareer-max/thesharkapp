@@ -3,6 +3,9 @@
 begin;
 
 select
+  set_config('app.test_clock', '2030-05-02 12:00:00+00', true);
+
+select
   no_plan ();
 
 insert into
@@ -194,6 +197,22 @@ begin
   );
 end;
 $$;
+
+-- 8u rule T4: an order is not due before the ledger clock reaches its time, and
+-- a document is not written for a later time. The orders of this file are dated
+-- after its first pin, so the pinned clock follows each order into the queue.
+create function pg_temp.clock_follows_orders () returns trigger language plpgsql as $$
+begin
+  if new.due_at > current_setting('app.test_clock')::timestamptz then
+    perform set_config('app.test_clock', new.due_at::text, true);
+  end if;
+  return new;
+end;
+$$;
+
+create trigger clock_follows_orders
+after insert or update on app.accounting_work_queue for each row
+execute function pg_temp.clock_follows_orders ();
 
 create function pg_temp.mk_order (
   p_id text,
@@ -594,7 +613,7 @@ insert into
   )
 values
   (
-    '2030-06-01T00:00:00Z',
+    '2030-05-01T00:00:00Z',
     'a5500000-0000-4000-8000-0000000000a1',
     'a5500000-0000-4000-8000-0000000000e1',
     repeat('a', 32)
@@ -721,15 +740,14 @@ select
 
 select
   results_eq (
-    $$select l.event_position, l.piece_position
+    $$select count(*) filter (where m.movement_type = 'sale'),
+        min(l.piece_position) filter (where m.movement_type = 'sale'),
+        count(*) filter (where m.movement_type = 'waste')
       from app.order_cost_movement_links l
       join app.stock_movements m on m.id = l.movement_id
-      where l.order_id = 'd-c1' and m.movement_type = 'sale' order by 1, 2$$,
-    $$select l.event_position, l.piece_position
-      from app.order_cost_movement_links l
-      join app.stock_movements m on m.id = l.movement_id
-      where l.order_id = 'd-c1' and m.movement_type = 'waste' order by 1, 2$$,
-    'the waste keeps the sale''s movement-piece partition'
+      where l.order_id = 'd-c1'$$,
+    $$values (1::bigint, 1, 0::bigint)$$,
+    'the retained sale keeps its movement-piece partition and no replacement waste is posted (paired reclassification, design 272-285)'
   );
 
 select
@@ -917,8 +935,8 @@ select
             l.order_id = 'd-c1'
         )
     ),
-    2::bigint,
-    'the first waste stays retired and a second one was posted, not reactivated'
+    1::bigint,
+    'the first prepared waste was a retained-sale reclassification (no waste movement) and the made-again waste is the only posted waste, not a reactivation'
   );
 
 select
@@ -1774,8 +1792,8 @@ select
 select
   results_eq (
     $$select pg_temp.net('d-x1', '1'), pg_temp.live_waste('d-x1')$$,
-    $$values (-2::numeric, 1::bigint)$$,
-    'one waste of 2 kg, never two deductions'
+    $$values (-2::numeric, 0::bigint)$$,
+    'one 2 kg deduction retained and reclassified in place, never two deductions and no waste reposting'
   );
 
 insert into
@@ -2085,8 +2103,8 @@ select
   results_eq (
     $$select pg_temp.disp('d-q1'), pg_temp.net('d-q1', '1'), live_waste, (pg_temp.ev('d-q1')).returned -> 0 ->> 'returned'
       from (select pg_temp.live_waste('d-q1') as live_waste) x$$,
-    $$values ('prepared_waste', -1::numeric, 1::bigint, '1')$$,
-    'f1: the waste consumes Q - R = 1 kg, not the returned kilo again'
+    $$values ('prepared_waste', -1::numeric, 0::bigint, '1')$$,
+    'f1: the retained 1 kg (Q - R) is reclassified as waste in place, not the returned kilo again'
   );
 
 select
@@ -2209,7 +2227,7 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000003', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 1, 'unit_cost', 33.34)
+        'occurred_at', '2030-05-20T00:00:00Z', 'quantity', 1, 'unit_cost', 33.34)
     ))$$,
     'f3: 1 kg of fish c is bought at 33.34'
   );
@@ -2243,7 +2261,7 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000003', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-02T00:00:00Z', 'quantity', 2, 'unit_cost', 33.335)
+        'occurred_at', '2030-05-21T00:00:00Z', 'quantity', 2, 'unit_cost', 33.335)
     ))$$,
     'f3: a backdated purchase of 2 kg for 66.67 arrives'
   );
@@ -2267,13 +2285,13 @@ select
 
 select
   results_eq (
-    $$select m.quantity::numeric
+    $$select m.movement_type::text, m.quantity::numeric
       from app.order_cost_movement_links l
       join app.stock_movements m on m.id = l.movement_id
-      where l.order_id = 'd-q3' and m.movement_type = 'waste'
+      where l.order_id = 'd-q3' and m.movement_type in ('sale', 'waste')
       order by l.event_position, l.piece_position, l.movement_id$$,
-    $$values (-1::numeric), (-1::numeric)$$,
-    'f3: the waste keeps the sale''s two 1 kg pieces'
+    $$values ('sale', -1::numeric), ('sale', -1::numeric)$$,
+    'f3: the retained sale keeps its two 1 kg pieces and no waste pieces are added'
   );
 
 select
@@ -2595,7 +2613,7 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000004', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 1, 'unit_cost', 0.33)
+        'occurred_at', '2030-05-20T00:00:00Z', 'quantity', 1, 'unit_cost', 0.33)
     ))$$,
     'g1: 1 kg of fish d is bought at 0.33'
   );
@@ -2613,6 +2631,10 @@ select
 
 select
   pg_temp.drain ();
+
+-- 8u rule T1: the two movements below are dated 12 June 13:00 and 13 June.
+select
+  set_config('app.test_clock', '2030-06-13 00:00:00+00', true);
 
 select
   lives_ok (
@@ -2671,13 +2693,13 @@ select
 
 select
   results_eq (
-    $$select m.quantity::numeric, m.is_provisional, l.piece_position
+    $$select m.movement_type::text, m.quantity::numeric, m.is_provisional, l.piece_position
       from app.order_cost_movement_links l
       join app.stock_movements m on m.id = l.movement_id
-      where l.order_id = 'd-s1' and m.movement_type = 'waste'
+      where l.order_id = 'd-s1' and m.movement_type in ('sale', 'waste')
       order by l.event_position, l.piece_position, l.movement_id$$,
-    $$values (-0.75::numeric, false, 1), (-0.25::numeric, true, 2), (-1::numeric, true, 3)$$,
-    'g1: the waste pieces are numbered 1 to 3 across both lines, in line order'
+    $$values ('sale', -1::numeric, false, 1), ('sale', -1::numeric, true, 2)$$,
+    'g1: the retained sale keeps its two original pieces numbered 1 and 2 and no waste pieces are added (no repartition on reclassification)'
   );
 
 select
@@ -2699,10 +2721,10 @@ select
         join app.stock_movements m on m.id = l.movement_id
       where
         l.order_id = 'd-s1'
-        and m.movement_type = 'waste'
+        and m.movement_type in ('sale', 'waste')
     ),
     -0.68::numeric,
-    'g1: the waste costs 0.68 like the sale, not 0.67'
+    'g1: the retained pieces still cost 0.68 in total, not 0.67'
   );
 
 -- Finding 2: reinstating the canceled order keeps the waste pieces as well.
@@ -3414,9 +3436,9 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000005', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 20, 'unit_cost', 4),
+        'occurred_at', '2030-05-20T00:00:00Z', 'quantity', 20, 'unit_cost', 4),
       jsonb_build_object('item_id', 'a5500000-0000-4000-8000-000000000006', 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 20, 'unit_cost', 5)
+        'occurred_at', '2030-05-20T00:00:00Z', 'quantity', 20, 'unit_cost', 5)
     ))$$,
     'j5: fish e and f are bought'
   );

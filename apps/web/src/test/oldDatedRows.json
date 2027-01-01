@@ -1,0 +1,911 @@
+{
+  "sorts": [
+    {
+      "id": "5b57e45c-f539-4f82-8c2d-2a786ab2c95d",
+      "note": null,
+      "created_at": "2026-12-31T11:52:23.625579+00:00",
+      "occurred_at": "2026-10-05T10:00:00+00:00",
+      "loss_qty_text": "1.000000",
+      "mixed_item_id": "cf000000-0000-4000-8000-0000000000f6",
+      "qty_taken_text": "4.000000",
+      "sizes_qty_text": "3.000000",
+      "loss_value_text": "50.00",
+      "mixed_item_name": "8w M",
+      "cost_per_kg_text": "50.000000"
+    },
+    {
+      "id": "f4a9bf5c-9eac-471b-8f4e-06c44fb71e31",
+      "note": null,
+      "created_at": "2026-12-31T11:52:23.625579+00:00",
+      "occurred_at": "2026-10-06T11:00:00+00:00",
+      "loss_qty_text": "1.000000",
+      "mixed_item_id": "cf000000-0000-4000-8000-0000000000f6",
+      "qty_taken_text": "4.000000",
+      "sizes_qty_text": "3.000000",
+      "loss_value_text": "75.00",
+      "mixed_item_name": "8w M",
+      "cost_per_kg_text": "75.000000"
+    }
+  ],
+  "sortLines": [
+    {
+      "line_no": 1,
+      "batch_id": "5b57e45c-f539-4f82-8c2d-2a786ab2c95d",
+      "stock_items": { "name": "8w A" },
+      "size_item_id": "cf000000-0000-4000-8000-0000000000f4",
+      "quantity_text": "3.000000"
+    },
+    {
+      "line_no": 1,
+      "batch_id": "f4a9bf5c-9eac-471b-8f4e-06c44fb71e31",
+      "stock_items": { "name": "8w A" },
+      "size_item_id": "cf000000-0000-4000-8000-0000000000f4",
+      "quantity_text": "3.000000"
+    }
+  ],
+  "counts": [
+    {
+      "id": "8009bf0e-f671-480a-a9bd-8926c4757785",
+      "note": null,
+      "frequency": "daily",
+      "counted_at": "2026-10-08T10:00:00+00:00",
+      "created_at": "2026-12-31T11:52:23.625579+00:00",
+      "item_count": 2,
+      "has_surplus": true,
+      "has_compensator": false,
+      "surplus_value_text": "20.00",
+      "shortage_value_text": "442.30",
+      "compensator_sum_text": "0.00",
+      "revised_difference_text": "0.00"
+    }
+  ],
+  "pendingCounts": [
+    {
+      "payload": {
+        "note": null,
+        "lines": [
+          {
+            "item_id": "cf000000-0000-4000-8000-0000000000f4",
+            "counted_qty": "1.000000",
+            "expected_base_unit": "kg"
+          }
+        ],
+        "frequency": "daily",
+        "counted_at": "2026-10-09T10:00:00+00:00",
+        "request_id": "eb57c1e9-99dd-4c5b-81c4-92f8079ce6a9"
+      },
+      "counted_at": "2026-10-09T10:00:00+00:00",
+      "item_count": 1,
+      "request_id": "eb57c1e9-99dd-4c5b-81c4-92f8079ce6a9",
+      "prepared_at": "2026-12-31T11:52:24.093219+00:00"
+    }
+  ],
+  "countDetail": [
+    {
+      "v": {
+        "note": null,
+        "found": true,
+        "lines": [
+          {
+            "name": "8w B",
+            "item_id": "cf000000-0000-4000-8000-0000000000f5",
+            "line_no": "1",
+            "postings": [
+              {
+                "role": "original",
+                "quantity": "2",
+                "created_at": "2026-12-31T11:52:23.625579Z",
+                "total_cost": "20",
+                "movement_id": "348",
+                "occurred_at": "2026-11-20T12:00:00.000004Z",
+                "movement_type": "closed_period"
+              }
+            ],
+            "base_unit": "kg",
+            "counted_qty": "12",
+            "derivations": [],
+            "compensator_qty": "0",
+            "derived_surplus": true,
+            "original_surplus": true,
+            "compensator_value": "0",
+            "original_delta_qty": "2",
+            "latest_expected_qty": "10",
+            "latest_required_qty": "2",
+            "original_delta_value": "20",
+            "latest_required_value": "20",
+            "original_expected_qty": "10"
+          },
+          {
+            "name": "8w A",
+            "item_id": "cf000000-0000-4000-8000-0000000000f4",
+            "line_no": "2",
+            "postings": [
+              {
+                "role": "original",
+                "quantity": "-20",
+                "created_at": "2026-12-31T11:52:23.625579Z",
+                "total_cost": "-442.3",
+                "movement_id": "350",
+                "occurred_at": "2026-11-20T12:00:00.000004Z",
+                "movement_type": "closed_period"
+              }
+            ],
+            "base_unit": "kg",
+            "counted_qty": "3",
+            "derivations": [],
+            "compensator_qty": "0",
+            "derived_surplus": false,
+            "original_surplus": false,
+            "compensator_value": "0",
+            "original_delta_qty": "-20",
+            "latest_expected_qty": "23",
+            "latest_required_qty": "-20",
+            "original_delta_value": "-442.3",
+            "latest_required_value": "-442.3",
+            "original_expected_qty": "23"
+          }
+        ],
+        "count_id": "8009bf0e-f671-480a-a9bd-8926c4757785",
+        "frequency": "daily",
+        "counted_at": "2026-10-08T10:00:00.000000Z",
+        "has_surplus": true,
+        "waiting_for_sync": false,
+        "waiting_for_processing": false
+      }
+    }
+  ],
+  "waste": [
+    {
+      "id": 26,
+      "kind": "record",
+      "lines": [
+        {
+          "name": "8w M",
+          "value": "150.00",
+          "factor": "1",
+          "item_id": "cf000000-0000-4000-8000-0000000000f6",
+          "line_no": 1,
+          "base_unit": "kg",
+          "input_unit": "kg",
+          "base_quantity": "2",
+          "factor_source": "base",
+          "input_quantity": "2",
+          "conversion_version_id": null
+        }
+      ],
+      "value": "150.00",
+      "is_void": false,
+      "created_at": "2026-12-31T11:52:23.880399+00:00",
+      "is_current": true,
+      "request_id": "f1aa830c-ad17-4b41-b587-cf7952cbda77",
+      "explanation": null,
+      "occurred_at": "2026-10-06T12:00:00+00:00",
+      "reason_code": "spoilage",
+      "successor_id": null,
+      "predecessor_id": null
+    },
+    {
+      "id": 25,
+      "kind": "record",
+      "lines": [
+        {
+          "name": "8w M",
+          "value": "50.00",
+          "factor": "1",
+          "item_id": "cf000000-0000-4000-8000-0000000000f6",
+          "line_no": 1,
+          "base_unit": "kg",
+          "input_unit": "kg",
+          "base_quantity": "1",
+          "factor_source": "base",
+          "input_quantity": "1",
+          "conversion_version_id": null
+        }
+      ],
+      "value": "50.00",
+      "is_void": false,
+      "created_at": "2026-12-31T11:52:23.805658+00:00",
+      "is_current": true,
+      "request_id": "f9430330-64b0-4625-8121-ba59dab4f4a4",
+      "explanation": null,
+      "occurred_at": "2026-10-05T10:30:00+00:00",
+      "reason_code": "spoilage",
+      "successor_id": null,
+      "predecessor_id": null
+    }
+  ],
+  "purchases": [
+    {
+      "id": "6dc46b21-b8fd-4741-8a2c-056d224f0f72",
+      "note": null,
+      "supplier": null,
+      "created_at": "2026-12-31T11:52:23.625579+00:00",
+      "invoice_no": null,
+      "purchased_at": "2026-10-06T10:00:00+00:00",
+      "total_paid_text": "500.00"
+    }
+  ],
+  "purchaseLines": [
+    {
+      "unit": "kg",
+      "item_id": "cf000000-0000-4000-8000-0000000000f6",
+      "line_no": 1,
+      "purchase_id": "6dc46b21-b8fd-4741-8a2c-056d224f0f72",
+      "stock_items": { "name": "8w M", "base_unit": "kg" },
+      "quantity_text": "5.000000",
+      "amount_paid_text": "500.00",
+      "base_quantity_text": "5.000000"
+    }
+  ],
+  "decisions": [
+    {
+      "token": "9f7047a8670a9e0a40bcd1b7b66e46c8",
+      "source": "system_default",
+      "episode": 1,
+      "history": [
+        {
+          "class": "canceled",
+          "reason": null,
+          "source": "system_default",
+          "episode": 1,
+          "decision": "made",
+          "event_id": 6,
+          "returned": [],
+          "created_at": "2026-12-31T11:52:24.06498+00:00",
+          "differences": {
+            "cogs": "-66.35",
+            "waste": "66.35",
+            "profit": "0.00",
+            "stock_value": "0.00",
+            "stock_quantity": "0"
+          },
+          "owner_reviewed": false
+        }
+      ],
+      "refunds": [],
+      "decision": "made",
+      "event_id": 6,
+      "order_id": "o1",
+      "returned": [],
+      "decided_at": "2026-12-31T11:52:24.06498+00:00",
+      "ordered_at": "2026-10-07T10:00:00+00:00",
+      "basis_items": [
+        {
+          "name": "8w A",
+          "quantity": "3",
+          "base_unit": "kg",
+          "stock_item_id": "cf000000-0000-4000-8000-0000000000f4"
+        }
+      ],
+      "differences": {
+        "cogs": "-66.35",
+        "waste": "66.35",
+        "profit": "0.00",
+        "stock_value": "0.00",
+        "stock_quantity": "0"
+      },
+      "order_total": "100.00",
+      "basis_status": "ready",
+      "order_number": 9101,
+      "order_status": "canceled",
+      "refund_total": "0",
+      "current_class": "canceled",
+      "decided_class": "canceled",
+      "review_reason": null,
+      "needs_decision": true,
+      "owner_reviewed": false,
+      "decision_reason": null,
+      "missing_from_pos": false,
+      "decided_order_total": "100.00",
+      "decided_refund_total": "0.00"
+    }
+  ],
+  "unlinked": [
+    {
+      "tx_id": "tx-old",
+      "amount": "30.00",
+      "shift_id": "sh-8u",
+      "occurred_at": "2026-10-02T13:00:00+00:00"
+    }
+  ],
+  "orderCost": [
+    {
+      "v": {
+        "found": true,
+        "input": {
+          "digest": "055d524dd936ed0855a0be5300f4a0bb",
+          "input_id": "13",
+          "snapshot_id": "13",
+          "input_revision": "2",
+          "missing_from_pos": false,
+          "snapshot_version": "2"
+        },
+        "state": {
+          "causes": [],
+          "disposition": "prepared_waste",
+          "owner_application_id": "40",
+          "latest_application_id": "40"
+        },
+        "order_id": "o1",
+        "applications": [
+          {
+            "id": "34",
+            "lines": [
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "3",
+                "base_unit": "kg"
+              }
+            ],
+            "posted": [
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "-3",
+                "total_cost": "-66.35",
+                "movement_id": "346",
+                "occurred_at": "2026-11-20T12:00:00.000003Z",
+                "movement_type": "closed_period"
+              }
+            ],
+            "shift_id": "sh-8u",
+            "reversals": [],
+            "signature": "05c34689bd5d5e4f5bf967c57df84203",
+            "created_at": "2026-12-31T11:52:23.960895Z",
+            "provenance": {
+              "loss_versions": [
+                {
+                  "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                  "loss_pct": "0",
+                  "version_id": "6ece463e-8ab5-447f-ba0a-6e417779a4ec"
+                }
+              ],
+              "recipe_versions": [],
+              "mapping_versions": [
+                "30e75552-0b93-4b7e-8c81-ec3443249fe5",
+                "b4f1f2c7-6bf2-4392-a90a-3f16534cff4e"
+              ],
+              "algorithm_version": "1",
+              "packaging_versions": [
+                "e4d382c7-05d8-4268-96ef-26f33b31b576",
+                "efb4ecca-13ef-43aa-94ab-53b0767202da"
+              ],
+              "conversion_versions": []
+            },
+            "adjustments": [],
+            "disposition": "sale",
+            "occurred_at": "2026-10-07T10:00:00.000000Z",
+            "snapshot_id": "12",
+            "receipt_kind": "posting",
+            "cost_input_id": "12",
+            "input_revision": "1",
+            "predecessor_id": null,
+            "snapshot_version": "1",
+            "algorithm_version": "1",
+            "movement_owner_id": "34",
+            "retired_application_id": null
+          },
+          {
+            "id": "35",
+            "lines": [
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "3",
+                "base_unit": "kg"
+              }
+            ],
+            "posted": [],
+            "shift_id": "sh-8u",
+            "reversals": [],
+            "signature": "05c34689bd5d5e4f5bf967c57df84203",
+            "created_at": "2026-12-31T11:52:23.973961Z",
+            "provenance": {
+              "loss_versions": [
+                {
+                  "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                  "loss_pct": "0",
+                  "version_id": "6ece463e-8ab5-447f-ba0a-6e417779a4ec"
+                }
+              ],
+              "recipe_versions": [],
+              "mapping_versions": [
+                "30e75552-0b93-4b7e-8c81-ec3443249fe5",
+                "b4f1f2c7-6bf2-4392-a90a-3f16534cff4e"
+              ],
+              "algorithm_version": "1",
+              "packaging_versions": [
+                "e4d382c7-05d8-4268-96ef-26f33b31b576",
+                "efb4ecca-13ef-43aa-94ab-53b0767202da"
+              ],
+              "conversion_versions": []
+            },
+            "adjustments": [],
+            "disposition": "sale",
+            "occurred_at": "2026-10-07T10:00:00.000000Z",
+            "snapshot_id": "12",
+            "receipt_kind": "evaluation",
+            "cost_input_id": "12",
+            "input_revision": "1",
+            "predecessor_id": "34",
+            "snapshot_version": "1",
+            "algorithm_version": "1",
+            "movement_owner_id": "34",
+            "retired_application_id": null
+          },
+          {
+            "id": "36",
+            "lines": [
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "3",
+                "base_unit": "kg"
+              }
+            ],
+            "posted": [],
+            "shift_id": "sh-8u",
+            "reversals": [],
+            "signature": "05c34689bd5d5e4f5bf967c57df84203",
+            "created_at": "2026-12-31T11:52:23.983244Z",
+            "provenance": {
+              "loss_versions": [
+                {
+                  "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                  "loss_pct": "0",
+                  "version_id": "6ece463e-8ab5-447f-ba0a-6e417779a4ec"
+                }
+              ],
+              "recipe_versions": [],
+              "mapping_versions": [
+                "30e75552-0b93-4b7e-8c81-ec3443249fe5",
+                "b4f1f2c7-6bf2-4392-a90a-3f16534cff4e"
+              ],
+              "algorithm_version": "1",
+              "packaging_versions": [
+                "e4d382c7-05d8-4268-96ef-26f33b31b576",
+                "efb4ecca-13ef-43aa-94ab-53b0767202da"
+              ],
+              "conversion_versions": []
+            },
+            "adjustments": [],
+            "disposition": "sale",
+            "occurred_at": "2026-10-07T10:00:00.000000Z",
+            "snapshot_id": "12",
+            "receipt_kind": "evaluation",
+            "cost_input_id": "12",
+            "input_revision": "1",
+            "predecessor_id": "35",
+            "snapshot_version": "1",
+            "algorithm_version": "1",
+            "movement_owner_id": "34",
+            "retired_application_id": null
+          },
+          {
+            "id": "37",
+            "lines": [
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "3",
+                "base_unit": "kg"
+              }
+            ],
+            "posted": [],
+            "shift_id": "sh-8u",
+            "reversals": [],
+            "signature": "05c34689bd5d5e4f5bf967c57df84203",
+            "created_at": "2026-12-31T11:52:23.991586Z",
+            "provenance": {
+              "loss_versions": [
+                {
+                  "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                  "loss_pct": "0",
+                  "version_id": "6ece463e-8ab5-447f-ba0a-6e417779a4ec"
+                }
+              ],
+              "recipe_versions": [],
+              "mapping_versions": [
+                "30e75552-0b93-4b7e-8c81-ec3443249fe5",
+                "b4f1f2c7-6bf2-4392-a90a-3f16534cff4e"
+              ],
+              "algorithm_version": "1",
+              "packaging_versions": [
+                "e4d382c7-05d8-4268-96ef-26f33b31b576",
+                "efb4ecca-13ef-43aa-94ab-53b0767202da"
+              ],
+              "conversion_versions": []
+            },
+            "adjustments": [],
+            "disposition": "sale",
+            "occurred_at": "2026-10-07T10:00:00.000000Z",
+            "snapshot_id": "12",
+            "receipt_kind": "evaluation",
+            "cost_input_id": "12",
+            "input_revision": "1",
+            "predecessor_id": "36",
+            "snapshot_version": "1",
+            "algorithm_version": "1",
+            "movement_owner_id": "34",
+            "retired_application_id": null
+          },
+          {
+            "id": "38",
+            "lines": [
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "3",
+                "base_unit": "kg"
+              }
+            ],
+            "posted": [],
+            "shift_id": "sh-8u",
+            "reversals": [],
+            "signature": "05c34689bd5d5e4f5bf967c57df84203",
+            "created_at": "2026-12-31T11:52:24.001813Z",
+            "provenance": {
+              "loss_versions": [
+                {
+                  "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                  "loss_pct": "0",
+                  "version_id": "6ece463e-8ab5-447f-ba0a-6e417779a4ec"
+                }
+              ],
+              "recipe_versions": [],
+              "mapping_versions": [
+                "30e75552-0b93-4b7e-8c81-ec3443249fe5",
+                "b4f1f2c7-6bf2-4392-a90a-3f16534cff4e"
+              ],
+              "algorithm_version": "1",
+              "packaging_versions": [
+                "e4d382c7-05d8-4268-96ef-26f33b31b576",
+                "efb4ecca-13ef-43aa-94ab-53b0767202da"
+              ],
+              "conversion_versions": []
+            },
+            "adjustments": [],
+            "disposition": "sale",
+            "occurred_at": "2026-10-07T10:00:00.000000Z",
+            "snapshot_id": "12",
+            "receipt_kind": "evaluation",
+            "cost_input_id": "12",
+            "input_revision": "1",
+            "predecessor_id": "37",
+            "snapshot_version": "1",
+            "algorithm_version": "1",
+            "movement_owner_id": "34",
+            "retired_application_id": null
+          },
+          {
+            "id": "39",
+            "lines": [
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "3",
+                "base_unit": "kg"
+              }
+            ],
+            "posted": [],
+            "shift_id": "sh-8u",
+            "reversals": [],
+            "signature": "05c34689bd5d5e4f5bf967c57df84203",
+            "created_at": "2026-12-31T11:52:24.011626Z",
+            "provenance": {
+              "loss_versions": [
+                {
+                  "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                  "loss_pct": "0",
+                  "version_id": "6ece463e-8ab5-447f-ba0a-6e417779a4ec"
+                }
+              ],
+              "recipe_versions": [],
+              "mapping_versions": [
+                "30e75552-0b93-4b7e-8c81-ec3443249fe5",
+                "b4f1f2c7-6bf2-4392-a90a-3f16534cff4e"
+              ],
+              "algorithm_version": "1",
+              "packaging_versions": [
+                "e4d382c7-05d8-4268-96ef-26f33b31b576",
+                "efb4ecca-13ef-43aa-94ab-53b0767202da"
+              ],
+              "conversion_versions": []
+            },
+            "adjustments": [],
+            "disposition": "sale",
+            "occurred_at": "2026-10-07T10:00:00.000000Z",
+            "snapshot_id": "12",
+            "receipt_kind": "evaluation",
+            "cost_input_id": "12",
+            "input_revision": "1",
+            "predecessor_id": "38",
+            "snapshot_version": "1",
+            "algorithm_version": "1",
+            "movement_owner_id": "34",
+            "retired_application_id": null
+          },
+          {
+            "id": "40",
+            "lines": [
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "3",
+                "base_unit": "kg"
+              }
+            ],
+            "posted": [
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "0",
+                "total_cost": "66.35",
+                "movement_id": "351",
+                "occurred_at": "2026-11-20T13:00:00.000000Z",
+                "movement_type": "closed_period"
+              },
+              {
+                "name": "8w A",
+                "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                "quantity": "0",
+                "total_cost": "-66.35",
+                "movement_id": "352",
+                "occurred_at": "2026-11-20T13:00:00.000000Z",
+                "movement_type": "closed_period"
+              }
+            ],
+            "shift_id": "sh-8u",
+            "reversals": [],
+            "signature": "9f07e2c8f25bf8007ef962a5b7e38306",
+            "created_at": "2026-12-31T11:52:24.083980Z",
+            "provenance": {
+              "loss_versions": [
+                {
+                  "item_id": "cf000000-0000-4000-8000-0000000000f4",
+                  "loss_pct": "0",
+                  "version_id": "6ece463e-8ab5-447f-ba0a-6e417779a4ec"
+                }
+              ],
+              "recipe_versions": [],
+              "mapping_versions": [
+                "30e75552-0b93-4b7e-8c81-ec3443249fe5",
+                "b4f1f2c7-6bf2-4392-a90a-3f16534cff4e"
+              ],
+              "algorithm_version": "1",
+              "packaging_versions": [
+                "e4d382c7-05d8-4268-96ef-26f33b31b576",
+                "efb4ecca-13ef-43aa-94ab-53b0767202da"
+              ],
+              "conversion_versions": []
+            },
+            "adjustments": [],
+            "disposition": "prepared_waste",
+            "occurred_at": "2026-10-07T10:00:00.000000Z",
+            "snapshot_id": "13",
+            "receipt_kind": "posting",
+            "cost_input_id": "13",
+            "input_revision": "2",
+            "predecessor_id": "39",
+            "snapshot_version": "2",
+            "algorithm_version": "1",
+            "movement_owner_id": "40",
+            "retired_application_id": "34"
+          }
+        ],
+        "order_number": "9101"
+      }
+    }
+  ],
+  "shifts": [
+    {
+      "v": {
+        "causes": ["unreviewed_decisions", "unresolved_refund_attribution"],
+        "revised": true,
+        "shift_id": "sh-8u",
+        "sync_due": false,
+        "closed_at": "2026-10-02T22:00:00.000000Z",
+        "daily_due": false,
+        "opened_at": "2026-10-02T08:00:00.000000Z",
+        "revisions": [
+          {
+            "cause_id": "1",
+            "is_latest": false,
+            "source_at": "2026-10-02T13:00:00.000000Z",
+            "cause_kind": "refund",
+            "cause_sort": "1",
+            "captured_at": "2026-12-31T11:52:23.625579Z",
+            "recorded_at": "2026-12-31T11:52:24.090906Z",
+            "cogs_difference": "0.00",
+            "count_difference": "0.00",
+            "waste_difference": "0.00",
+            "profit_difference": "-30.00",
+            "inventory_difference": "0.00",
+            "net_sales_difference": "-30.00",
+            "cumulative_cogs_difference": "0.00",
+            "cumulative_count_difference": "0.00",
+            "cumulative_waste_difference": "0.00",
+            "cumulative_profit_difference": "-30.00",
+            "cumulative_inventory_difference": "0.00",
+            "cumulative_net_sales_difference": "-30.00"
+          },
+          {
+            "cause_id": "13",
+            "is_latest": true,
+            "source_at": "2026-11-20T13:00:00.000000Z",
+            "cause_kind": "order_total",
+            "cause_sort": "13",
+            "captured_at": "2026-12-31T11:52:23.625579Z",
+            "recorded_at": "2026-12-31T11:52:24.057758Z",
+            "cogs_difference": "0.00",
+            "count_difference": "0.00",
+            "waste_difference": "0.00",
+            "profit_difference": "-100.00",
+            "inventory_difference": "0.00",
+            "net_sales_difference": "-100.00",
+            "cumulative_cogs_difference": "0.00",
+            "cumulative_count_difference": "0.00",
+            "cumulative_waste_difference": "0.00",
+            "cumulative_profit_difference": "-130.00",
+            "cumulative_inventory_difference": "0.00",
+            "cumulative_net_sales_difference": "-130.00"
+          }
+        ],
+        "shift_open": false,
+        "sync_fresh": true,
+        "weekly_due": false,
+        "daily_roster": [],
+        "status_label": "ناقص",
+        "daily_covered": 0,
+        "expense_month": "2026-10-01",
+        "weekly_roster": [],
+        "daily_required": 0,
+        "weekly_covered": 0,
+        "weekly_required": 0,
+        "open_order_count": 0,
+        "latest_difference": {
+          "cogs_difference": "0.00",
+          "count_difference": "0.00",
+          "waste_difference": "0.00",
+          "profit_difference": "-100.00",
+          "inventory_difference": "0.00",
+          "net_sales_difference": "-100.00"
+        },
+        "expenses_confirmed": false,
+        "stale_applications": 0,
+        "sync_scope_covered": true,
+        "blocked_applications": 0,
+        "pending_applications": 0,
+        "unreviewed_decisions": 1,
+        "cumulative_difference": {
+          "cogs_difference": "0.00",
+          "count_difference": "0.00",
+          "waste_difference": "0.00",
+          "profit_difference": "-130.00",
+          "inventory_difference": "0.00",
+          "net_sales_difference": "-130.00"
+        },
+        "tracking_unknown_items": 0,
+        "unresolved_preparation": 0,
+        "completed_lines_covered": "0",
+        "incomplete_applications": 0,
+        "provisional_deficit_qty": "0",
+        "completed_orders_covered": "0",
+        "count_sync_scope_covered": true,
+        "provisional_deficit_count": 0,
+        "completed_lines_denominator": "0",
+        "completed_orders_denominator": "0",
+        "unresolved_refund_attribution": 1
+      }
+    }
+  ],
+  "opening": [
+    {
+      "v": {
+        "roster": [
+          {
+            "name": "8w A",
+            "active": true,
+            "item_id": "cf000000-0000-4000-8000-0000000000f4",
+            "missing": false,
+            "base_unit": "kg",
+            "observation": {
+              "unit": "kg",
+              "line_no": "1",
+              "quantity": "20",
+              "unit_cost": "10",
+              "opening_id": "1ec6c76f-aa97-4854-8827-62a8deb0e06d",
+              "occurred_at": "2026-10-01T08:00:00.000000Z",
+              "explicit_zero": false
+            },
+            "opening_line_count": "1"
+          },
+          {
+            "name": "8w B",
+            "active": true,
+            "item_id": "cf000000-0000-4000-8000-0000000000f5",
+            "missing": false,
+            "base_unit": "kg",
+            "observation": {
+              "unit": "kg",
+              "line_no": "2",
+              "quantity": "10",
+              "unit_cost": "10",
+              "opening_id": "1ec6c76f-aa97-4854-8827-62a8deb0e06d",
+              "occurred_at": "2026-10-01T08:00:00.000000Z",
+              "explicit_zero": false
+            },
+            "opening_line_count": "1"
+          },
+          {
+            "name": "8w M",
+            "active": true,
+            "item_id": "cf000000-0000-4000-8000-0000000000f6",
+            "missing": false,
+            "base_unit": "kg",
+            "observation": {
+              "unit": "kg",
+              "line_no": "3",
+              "quantity": "10",
+              "unit_cost": "50",
+              "opening_id": "1ec6c76f-aa97-4854-8827-62a8deb0e06d",
+              "occurred_at": "2026-10-01T08:00:00.000000Z",
+              "explicit_zero": false
+            },
+            "opening_line_count": "1"
+          }
+        ],
+        "activated": true,
+        "checklist": [
+          { "code": "not_activated", "count": "1", "ready": true },
+          { "code": "missing_observations", "count": "0", "ready": true },
+          { "code": "unreceipted_outflows", "count": "2", "ready": false },
+          { "code": "empty_roster", "count": "3", "ready": true }
+        ],
+        "can_activate": false,
+        "next_item_id": null,
+        "stock_started_at": "2026-10-01T08:00:00.000000Z",
+        "opening_manifest_hash": "23f6ad88c069ea901ad7be25de124dbb"
+      }
+    }
+  ],
+  "countItems": [
+    {
+      "id": "cf000000-0000-4000-8000-0000000000f4",
+      "name": "8w A",
+      "active": true,
+      "base_unit": "kg",
+      "item_balances": {
+        "avg_cost_text": "22.116667",
+        "on_hand_qty_text": "3.000000",
+        "on_hand_value_text": "66.35"
+      },
+      "count_frequency": "daily"
+    },
+    {
+      "id": "cf000000-0000-4000-8000-0000000000f5",
+      "name": "8w B",
+      "active": true,
+      "base_unit": "kg",
+      "item_balances": {
+        "avg_cost_text": "10.000000",
+        "on_hand_qty_text": "12.000000",
+        "on_hand_value_text": "120.00"
+      },
+      "count_frequency": "daily"
+    },
+    {
+      "id": "cf000000-0000-4000-8000-0000000000f6",
+      "name": "8w M",
+      "active": true,
+      "base_unit": "kg",
+      "item_balances": {
+        "avg_cost_text": "75.000000",
+        "on_hand_qty_text": "4.000000",
+        "on_hand_value_text": "300.00"
+      },
+      "count_frequency": "daily"
+    }
+  ]
+}

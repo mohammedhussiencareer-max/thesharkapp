@@ -322,6 +322,7 @@ export function resultOf(value: unknown): DecisionResult {
     decisionClass,
     outcome: text(row.outcome),
     reason: textOrNull(row.reason),
+    ...(row.due_at === undefined ? {} : { dueAt: text(row.due_at) }),
     differences: differencesOf(row.differences),
   };
 }

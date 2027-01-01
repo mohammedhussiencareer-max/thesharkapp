@@ -692,6 +692,7 @@ describe('accounting RPCs', () => {
       'ingestPage',
       'recordAccountingCallFailure',
       'recordAccountingRecomputeTimeout',
+      'recoverAccountingAttempt',
       'runAccountingWork',
       'startPeriod',
       'startRun',

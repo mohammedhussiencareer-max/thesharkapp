@@ -1,6 +1,9 @@
 begin;
 
 select
+  set_config('app.test_clock', '2026-11-15 12:00:00+00', true);
+
+select
   no_plan ();
 
 insert into
@@ -1480,7 +1483,7 @@ select
     $$values (
       2::numeric(20, 6),
       266.67::numeric(14, 2),
-      round(400::numeric / 3, 6)::numeric(20, 6)
+      round(266.67::numeric / 2, 6)::numeric(20, 6)
     )$$,
     'same-instant count, purchase, and sale land at 2 / 266.67'
   );
@@ -1812,7 +1815,7 @@ select
     $$values (
       18::numeric(20, 6),
       (3900::numeric - round(3900::numeric / 19, 2))::numeric(14, 2),
-      round(3900::numeric / 19, 6)::numeric(20, 6),
+      round((3900::numeric - round(3900::numeric / 19, 2)) / 18, 6)::numeric(20, 6),
       -100.00::numeric(14, 2),
       -round(3900::numeric / 19, 2)::numeric(14, 2)
     )$$,
@@ -3326,8 +3329,8 @@ select
         n.nspname = 'ledger_scratch'
         and c.relkind = 'r'
     ),
-    8::bigint,
-    'ledger_scratch has the eight replay tables'
+    18::bigint,
+    'ledger_scratch has the eighteen replay, dependent-valuation, and run-control tables'
   );
 
 select

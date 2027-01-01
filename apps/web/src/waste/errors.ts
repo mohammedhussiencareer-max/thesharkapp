@@ -3,6 +3,12 @@ import {
   genericCatalogError,
   StaleWriteError,
 } from '@/items/errors';
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+  futureTimeMessage,
+  futureTimeServerMessage,
+} from '@/lib/future-time';
 
 export const alreadyCorrectedMessage =
   'السجل ده اتصحّح من مكان تاني — اتحدّثت البيانات، راجعها وصحّح تاني';
@@ -121,6 +127,8 @@ const phrases: ReadonlyArray<readonly [string, string]> = [
     'معرّف الحفظ اتستخدم لسجل تاني',
   ],
   ['a POS sync is running', syncRunningMessage],
+  [futureTimeServerMessage, futureTimeMessage],
+  [clockBehindServerMessage, clockBehindMessage],
   [alreadyCorrectedServerMessage, alreadyCorrectedMessage],
 ];
 

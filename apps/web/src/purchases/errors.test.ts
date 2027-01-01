@@ -6,6 +6,12 @@ import {
   mapPurchaseError,
   permissionMessage,
 } from '@/purchases/errors';
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+  futureTimeMessage,
+  futureTimeServerMessage,
+} from '@/lib/future-time';
 
 describe('mapPurchaseError', () => {
   it('names the item on a back-dated ledger error', () => {
@@ -66,7 +72,9 @@ describe('mapPurchaseError', () => {
         code: '22023',
         message: 'item already has movements: جمبري',
       }),
-    ).toBe('مينفعش تسجّل رصيد افتتاحي لـ جمبري — الصنف عليه حركات قبل كده');
+    ).toBe(
+      'مينفعش تسجّل رصيد افتتاحي لـ جمبري — الصنف عليه حركات قبل كده. علّمه «صفر صريح» وقت تفعيل المخزون وبعدين ظبّط رصيده بجرد',
+    );
     expect(
       mapPurchaseError({
         code: '22023',
@@ -91,10 +99,35 @@ describe('mapPurchaseError', () => {
         message: 'unit_cost must have at most 6 decimal places',
       }),
     ).toBe('تكلفة الوحدة مينفعش تبقى أدق من 6 خانات');
+    expect(
+      mapPurchaseError({
+        code: '22023',
+        message: 'opening stock date is before the restatement window',
+      }),
+    ).toBe('تاريخ الرصيد الافتتاحي أقدم من فترة الـ 35 يوم المسموحة');
     expect(mapPurchaseError({ code: '22023', message: 'something new' })).toBe(
       'البيانات مش مظبوطة',
     );
     expect(mapPurchaseError({ message: 'boom' })).toBe(genericPurchaseError);
     expect(mapPurchaseError(null)).toBe(genericPurchaseError);
+  });
+});
+
+describe('a time in the future', () => {
+  it('tells the owner to check the date and hour', () => {
+    expect(
+      mapPurchaseError({ code: '22023', message: futureTimeServerMessage }),
+    ).toBe(futureTimeMessage);
+  });
+});
+
+describe('a server clock behind the last posting', () => {
+  it('tells the owner to check the server clock', () => {
+    expect(
+      mapPurchaseError({
+        code: '55000',
+        message: `${clockBehindServerMessage}: it reads x`,
+      }),
+    ).toBe(clockBehindMessage);
   });
 });

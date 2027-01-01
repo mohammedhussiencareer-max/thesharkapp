@@ -2,6 +2,9 @@
 begin;
 
 select
+  set_config('app.test_clock', '2030-06-02 12:00:00+00', true);
+
+select
   no_plan ();
 
 insert into
@@ -417,7 +420,7 @@ insert into
   )
 values
   (
-    '2030-06-01T00:00:00Z',
+    '2030-05-01T00:00:00Z',
     'a6600000-0000-4000-8000-0000000000a1',
     pg_temp.u (902),
     repeat('a', 32)
@@ -916,6 +919,10 @@ where
   item_id = pg_temp.u (4)
   and effective_from = '2030-07-01T00:00:00Z';
 
+-- 8u rule T1: the document below is dated 10 June 10:00.
+select
+  set_config('app.test_clock', '2030-06-10 10:00:00+00', true);
+
 select
   app.record_waste (
     pg_temp.u (130),
@@ -927,6 +934,10 @@ select
       jsonb_build_array(pg_temp.ln (4, '5', 'piece'))
     )
   );
+
+-- 8u rule T1: the document below is dated 5 July 10:00.
+select
+  set_config('app.test_clock', '2030-07-05 10:00:00+00', true);
 
 select
   app.record_waste (
@@ -1702,8 +1713,8 @@ select
     $$select sum(sm.quantity)::text, sum(sm.total_cost)::text, count(*)::int
       from app.stock_movements sm
       where sm.item_id = pg_temp.u(7) and sm.movement_type = 'count_compensation'$$,
-    $$values ('2.000000', '200.00', 2)$$,
-    'the counted anchor holds: one compensation per replay step, netting +2 kg for the extra waste'
+    $$values ('2.000000', '200.00', 1)$$,
+    'the counted anchor holds: the coupled replacement publishes one +2 kg/+200 compensation'
   );
 
 select
@@ -1802,7 +1813,7 @@ select
     $$insert into app.waste_documents (request_id, occurred_at, reason_code, event_position, actor)
       values (gen_random_uuid(), now(), 'spoilage', 1, 'a6600000-0000-4000-8000-0000000000a1')$$,
     '42501',
-    null::text,
+    'permission denied for table waste_documents',
     'authenticated cannot insert a waste document directly'
   );
 
@@ -1944,7 +1955,7 @@ select
         'movement_type',
         'opening',
         'occurred_at',
-        '2030-05-01T00:00:00Z',
+        '2030-06-01T00:00:00Z',
         'quantity',
         1,
         'unit_cost',
@@ -1974,7 +1985,7 @@ select
         'movement_type',
         'purchase',
         'occurred_at',
-        '2030-05-15T00:00:00Z',
+        '2030-06-01T12:00:00Z',
         'quantity',
         2,
         'unit_cost',
@@ -2025,20 +2036,20 @@ select
   results_eq (
     $$select sm.quantity::text from app.waste_line_movements wm
       join app.stock_movements sm on sm.id = wm.movement_id
-      where wm.document_id = pg_temp.doc_id (301) order by sm.piece_position, sm.id$$,
+      where wm.document_id in (pg_temp.doc_id (300), pg_temp.doc_id (301)) order by sm.piece_position, sm.id$$,
     $$values ('-1.000000'), ('-1.000000')$$,
-    'the correction keeps the previous piece partition'
+    'the retained pieces keep their partition and the reason-only correction posts no replacement pieces (paired reclassification)'
   );
 
 select
   results_eq (
     $$select sum(sm.total_cost)::text from app.waste_line_movements wm
       join app.stock_movements sm on sm.id = wm.movement_id
-      where wm.document_id = pg_temp.doc_id (301)$$,
+      where wm.document_id in (pg_temp.doc_id (300), pg_temp.doc_id (301))$$,
     $$select sum(sm.total_cost)::text from app.waste_line_movements wm
       join app.stock_movements sm on sm.id = wm.movement_id
       where wm.document_id = pg_temp.doc_id (300)$$,
-    'the per-piece rounding is the same as before'
+    'the per-piece rounding is the same as before and nothing is posted twice'
   );
 
 -- A changed time is a different event: the line is posted as one piece again.
@@ -2058,16 +2069,34 @@ select
   );
 
 select
-  is (
-    (
-      select
-        count(*)
-      from
-        app.waste_line_movements wm
-      where
-        wm.document_id = pg_temp.doc_id (302)
-    ),
-    1::bigint,
+  results_eq (
+    $$select
+        sm.movement_type::text,
+        sm.item_id = pg_temp.u (8),
+        sm.occurred_at = '2030-06-01T15:30:00Z'::timestamptz,
+        sm.quantity::numeric,
+        sm.total_cost::numeric,
+        pk.initial_waste_reason,
+        sm.id not in (
+          select p.movement_id
+          from app.waste_line_movements p
+          where p.document_id = pg_temp.doc_id (300)
+        ),
+        (
+          select count(*)
+          from app.stock_movements rev
+          where rev.reverses_movement_id in (
+            select p.movement_id
+            from app.waste_line_movements p
+            where p.document_id = pg_temp.doc_id (300)
+          )
+        )
+      from app.waste_line_movements wm
+      join app.stock_movements sm on sm.id = wm.movement_id
+      join app.accounting_piece_keys pk on pk.movement_id = sm.id
+      where wm.document_id = pg_temp.doc_id (302)
+      order by sm.id$$,
+    $$values ('waste', true, true, -2::numeric, -200.01::numeric, 'staff_meal', true, 2::bigint)$$,
     'a changed time does not reuse the previous pieces'
   );
 
@@ -2118,7 +2147,7 @@ select
   lives_ok (
     $$select app.post_movements(jsonb_build_array(
       jsonb_build_object('item_id', pg_temp.u(9), 'movement_type', 'purchase',
-        'occurred_at', '2030-05-01T00:00:00Z', 'quantity', 1, 'unit_cost', 0.33)
+        'occurred_at', '2030-06-01T00:00:00Z', 'quantity', 1, 'unit_cost', 0.33)
     ))$$,
     'd-s1: 1 kg of fish is bought at 0.33'
   );
@@ -2183,6 +2212,26 @@ from
 where
   wm.document_id = pg_temp.doc_id (310);
 
+insert into
+  kv
+select
+  'd1-pieces-before',
+  jsonb_agg(
+    jsonb_build_array(
+      sm.quantity::text,
+      sm.is_provisional,
+      sm.piece_position
+    )
+    order by
+      sm.piece_position,
+      sm.id
+  )
+from
+  app.waste_line_movements wm
+  join app.stock_movements sm on sm.id = wm.movement_id
+where
+  wm.document_id = pg_temp.doc_id (310);
+
 select
   cmp_ok (
     (
@@ -2231,9 +2280,11 @@ select
   results_eq (
     $$select sm.quantity::text, sm.is_provisional, sm.piece_position from app.waste_line_movements wm
       join app.stock_movements sm on sm.id = wm.movement_id
-      where wm.document_id = pg_temp.doc_id (311) order by sm.piece_position, sm.id$$,
-    $$values ('-0.750000', false, 1), ('-0.250000', true, 2), ('-1.000000', true, 3)$$,
-    'd-s1: the correction numbers its pieces 1 to 3 in the order the valuation used'
+      where wm.document_id in (pg_temp.doc_id (310), pg_temp.doc_id (311)) order by sm.piece_position, sm.id$$,
+    $$select (e.value ->> 0), (e.value ->> 1)::boolean, (e.value ->> 2)::integer
+      from kv, jsonb_array_elements(kv.v) with ordinality as e (value, ord)
+      where kv.k = 'd1-pieces-before' order by e.ord$$,
+    'd-s1: the retained pieces keep their original partition and numbering and the correction adds none (no repartition on reclassification)'
   );
 
 select
@@ -2244,7 +2295,7 @@ select
       from
         app.waste_line_movements wm
       where
-        wm.document_id = pg_temp.doc_id (311)
+        wm.document_id in (pg_temp.doc_id (310), pg_temp.doc_id (311))
     ),
     (
       select

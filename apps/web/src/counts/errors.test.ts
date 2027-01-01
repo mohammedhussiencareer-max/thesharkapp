@@ -17,6 +17,12 @@ import {
   unknownItemMessage,
   waitingForSyncMessage,
 } from '@/counts/errors';
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+  futureTimeMessage,
+  futureTimeServerMessage,
+} from '@/lib/future-time';
 
 describe('mapCountError', () => {
   it('translates the stable count refusals', () => {
@@ -130,5 +136,24 @@ describe('mapCountError', () => {
     expect(beforeOpeningCountMessage('بلطي')).toBe(
       'مينفعش تسجّل حركة لـ بلطي قبل رصيده الافتتاحي',
     );
+  });
+});
+
+describe('a time in the future', () => {
+  it('tells the owner to check the date and hour', () => {
+    expect(
+      mapCountError({ code: '22023', message: futureTimeServerMessage }),
+    ).toBe(futureTimeMessage);
+  });
+});
+
+describe('a server clock behind the last posting', () => {
+  it('tells the owner to check the server clock', () => {
+    expect(
+      mapCountError({
+        code: '55000',
+        message: `${clockBehindServerMessage}: it reads x`,
+      }),
+    ).toBe(clockBehindMessage);
   });
 });

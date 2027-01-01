@@ -7,6 +7,10 @@
 # Connection: libpq variables for the TARGET. A non-loopback host also needs
 #   BACKUP_RESTORE_CONFIRM=RESTORE-INTO-EMPTY-PROJECT and PGSSLMODE=verify-full (default).
 # Optional: BACKUP_ARCHIVE_SHA256, BACKUP_STRICT_SEQUENCES=1.
+# The archive must hold migration 20261108090000_replay_checkpoint (ARCHIVE_TOO_OLD
+# otherwise). After the manifest compare the restore runs app.audit_accounting_state():
+# a backup whose own accounting data was wrong still matches its manifest, and the
+# audit refuses it (RESTORE_AUDIT_FAILED).
 # On failure after the first restore step the target holds a partial restore: drop
 # schemas app and ledger_scratch (see docs/RESTORE-RUNBOOK.md) before trying again.
 set -euo pipefail
@@ -40,6 +44,9 @@ step "verifying the archive"
 package="$work_dir/package"
 mkdir -p "$package"
 verify_archive "$archive" "$package"
+
+step "checking the archive holds the checkpoint migration"
+guard archive-current "$package/manifest.json" >/dev/null
 
 step "checking versions"
 assert_majors pg_restore psql
@@ -77,10 +84,13 @@ compare_args=()
 if [ "${BACKUP_STRICT_SEQUENCES:-0}" = 1 ]; then compare_args+=(--strict-sequences); fi
 node_cli node "$here/compare.mjs" "$package/manifest.json" "$work_dir/restored-manifest.json" ${compare_args[@]+"${compare_args[@]}"}
 
+step "auditing the restored accounting state"
+guard restore-audit >/dev/null
+
 step "running functional checks"
 owner_uuid=$(psql -X -q -A -t -v ON_ERROR_STOP=1 -c 'select user_id from app.owner') ||
   fail FUNCTIONAL_FAILED "cannot read the restored owner"
 psql -X -q -v ON_ERROR_STOP=1 -v "owner=$owner_uuid" -f "$here/sql/functional-checks.sql" >/dev/null ||
   fail FUNCTIONAL_FAILED "the owner or anon access check failed"
 
-info "restore complete: manifest matches, owner is app.is_owner(), anon is denied"
+info "restore complete: manifest matches, the accounting audit is clean, owner is app.is_owner(), anon is denied"

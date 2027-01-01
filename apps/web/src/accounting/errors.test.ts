@@ -9,7 +9,7 @@ import {
   scalingNotReadyMessage,
   writeError,
 } from '@/accounting/errors';
-import { genericCatalogError } from '@/items/errors';
+import { ConfirmedRefusalError, genericCatalogError } from '@/items/errors';
 import { isUnknownOutcome } from '@/lib/write-outcome';
 
 describe('accounting errors', () => {
@@ -47,6 +47,18 @@ describe('accounting errors', () => {
     expect(error.message).toBe(scalingNotReadyMessage);
     expect((error as { code?: string }).code).toBe('55000');
     expect(error.message).not.toContain('scaling');
+  });
+
+  it('maps pre-window stock start refusal to Arabic', () => {
+    const error = mapActivationError({
+      code: '22023',
+      message: 'stock start is before the restatement window',
+    });
+    expect(error.message).toBe(
+      'بداية المخزون أقدم من فترة الـ 35 يوم المسموحة',
+    );
+    expect(error.message).not.toContain('restatement');
+    expect(error).toBeInstanceOf(ConfirmedRefusalError);
   });
 
   it('treats 42501 and 22023 as definite Arabic refusals', () => {

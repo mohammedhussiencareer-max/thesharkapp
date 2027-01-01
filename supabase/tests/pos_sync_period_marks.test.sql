@@ -1658,3 +1658,13 @@ from
   finish ();
 
 rollback;
+
+-- The rolled back rows stay behind as dead pages, hundreds of them in a table
+-- that is nearly empty in this database. Later files measure how many pages a
+-- call reads, so this file cleans up.
+vacuum app.pos_shifts,
+app.pos_sync_runs,
+app.pos_sync_run_orders,
+app.pos_order_snapshots,
+app.pos_orders,
+app.pos_order_lines;

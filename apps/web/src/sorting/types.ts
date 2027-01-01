@@ -55,7 +55,7 @@ export type SortRecord = {
   sizesQty: string;
   lossQty: string;
   lossValue: string;
-  costPerKg: string;
+  costPerKg: string | null;
   lines: SortLine[];
 };
 

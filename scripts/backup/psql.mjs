@@ -29,6 +29,16 @@ export function failureMessage({ status, stderr }, env) {
   return `psql failed (exit ${status ?? 'signal'}${code})`;
 }
 
+// A query that reads or rewrites a whole table must not be cut off by the
+// server's statement_timeout (the accounting audit took almost 12 minutes on the
+// 110,000-order benchmark ledger). It is a session setting, so it is part of
+// the same psql run as the query it covers.
+export const NO_STATEMENT_TIMEOUT = 'set statement_timeout = 0;\n';
+
+export function withoutTimeout(sql) {
+  return `${NO_STATEMENT_TIMEOUT}${sql}`;
+}
+
 export function runPsql({
   sql,
   vars = {},

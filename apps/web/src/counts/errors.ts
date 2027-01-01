@@ -1,3 +1,10 @@
+import {
+  clockBehindMessage,
+  clockBehindServerMessage,
+  futureTimeMessage,
+  futureTimeServerMessage,
+} from '../lib/future-time';
+
 export const genericCountError = 'حصل خطأ. حاول تاني.';
 
 export const permissionMessage = 'مفيش صلاحية للعملية دي';
@@ -99,6 +106,8 @@ const exactReasons: ReadonlyArray<readonly [string, string]> = [
   ['duplicate item', duplicateItemMessage],
   ['counted_at is required', timeRequiredMessage],
   ['counted_at must be a finite timestamp', timeInvalidMessage],
+  [futureTimeServerMessage, futureTimeMessage],
+  [clockBehindServerMessage, clockBehindMessage],
   [phoneMessage, phoneMessage],
 ];
 

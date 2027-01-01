@@ -19,7 +19,7 @@ export function SortList({ sorts }: { sorts: readonly SortRecord[] }) {
           <p>{`الأحجام ${formatKg(sort.sizesQty)}`}</p>
           <p>{`الفاقد ${formatKg(sort.lossQty)}`}</p>
           <p>{`قيمة الفاقد ${formatLossMoney(sort.lossValue)}`}</p>
-          <p>{`تكلفة الكيلو ${formatCostPerKg(sort.costPerKg)}`}</p>
+          <p>{`تكلفة الكيلو ${sort.costPerKg === null ? '—' : formatCostPerKg(sort.costPerKg)}`}</p>
           {sort.note ? <p>{sort.note}</p> : null}
           {sort.lines.length > 0 ? (
             <ul className="flex flex-col gap-1">

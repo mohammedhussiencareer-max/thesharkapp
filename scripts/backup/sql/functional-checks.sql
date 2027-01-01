@@ -1,3 +1,6 @@
+set
+  statement_timeout = 0;
+
 begin;
 
 select

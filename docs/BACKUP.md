@@ -61,6 +61,10 @@ Server text is never printed by a production run, including `ci-roundtrip.sh res
 | `OWNER_MISSING`, `REMAP_SUBSET`                     | The owner user is missing in the target, or the owner id is not the only value replaced. |
 | `COMPARE_DIFF`                                      | The restored database differs from the manifest. `DIFF` lines name the objects.          |
 | `FUNCTIONAL_FAILED`                                 | After the restore, the owner is not `app.is_owner()` or anon can read `app.stock_items`.  |
+| `RESTORE_AUDIT_FAILED`                              | After the manifest compare, `app.audit_accounting_state()` found a problem in the restored data: the backup itself held wrong accounting totals. The message names the checks and their counts, never a row. The target now holds the rejected restore: drop schemas `app` and `ledger_scratch` before retrying. |
+| `RESTORE_AUDIT_QUERY_FAILED`                        | The audit query itself could not run (for example `app.audit_accounting_state()` does not exist in the restored database, or the connection dropped). The audit runs with no statement timeout, because it reads every ledger table and took almost 12 minutes on a 110,000-order database. Nothing was proven about the data: treat the restore as unverified, drop schemas `app` and `ledger_scratch`, and retry. |
+| `MANIFEST_INVALID`                                  | The manifest file is not valid JSON or has no owner. The archive is damaged; take a new backup. |
+| `ARCHIVE_TOO_OLD`                                   | The archive was taken before migration `20261108090000_replay_checkpoint` (its manifest has no table `app.replay_checkpoints`). It is refused before the target is touched. |
 | `SCHEDULER_NET_UNSAFE`                              | Either `pg_net` is installed and `backup_reader` has effective `USAGE` on schema `net` or `SELECT` on a `net` table/view (proven `net` access), or `pg_net` is installed and `backup_reader` does not exist so `net` isolation cannot be verified (fail closed). Remove `pg_net` (and run `provision-backup-reader.sql` if `backup_reader` is missing), then rerun the guarded backup. The command does not change privileges. |
 | `SCHEDULER_ROLE_UNSAFE`                             | `backup_reader` has usage on `cron` or `vault`. Fix the named privilege and rerun the guarded backup. `pg_net` may be absent; do not remove it for this code. |
 | `SCHEDULER_QUERY_FAILED`                            | `ensure-scheduler.mjs` could not run its SQL (psql exit status and SQLSTATE only).        |
@@ -249,3 +253,30 @@ These could not be run in the sandbox where this was written; the first CI run o
 - The migration name the hosted history stores equals the repository file's suffix (`<version>_<name>.sql`), for both the MCP `apply_migration` and the CLI.
 - The normalised statement hash (SQL-aware, in `migration-hash.mjs`) makes one chunk stored by MCP and the same SQL split by the CLI compare equal. CI proves it for the CLI against the repository files; confirm it against the real hosted `schema_migrations` rows.
 - Three green daily runs, then one full restore into a temporary second free project, then delete that project with the owner's approval.
+
+## If the server date is wrong
+
+Days older than the restatement window (35 days) are closed, and the committed boundary `app.accounting_window_watermark` only moves forward. It is never lowered: that would open days whose figures are already final.
+
+**Posting fails with `accounting_clock_jump`.** The boundary would move more than 60 days after the last posting. Nothing was written.
+
+- The server date is wrong: correct it. Work goes on without another step.
+- The date is right and there really was no posting for more than 60 days: as the database owner, move the boundary to today's window once, then go on:
+
+```sql
+update app.accounting_window_watermark
+set window_start = app.restatement_window_start (now()), updated_at = now()
+where id = 1 and window_start < app.restatement_window_start (now());
+```
+
+**Posting fails with `accounting_clock_behind`.** The server clock is more than 10 minutes behind the last posting, on a day that is still open. Nothing was written.
+
+- The server clock is wrong now: correct it. Work goes on without another step.
+- The clock was ahead when that posting was written and is right now: wait until it has passed the time in the message, then go on. If that is too long, restore the newest backup from before the wrong date, as below.
+
+**Posting fails with `window_watermark_regression`.** Something was posted while the date was ahead by 60 days or less, and the date has been corrected since. The days in between were closed too early.
+
+1. Do not lower the boundary, and do not enter anything while the date is in doubt.
+2. Take a backup of the present state, so that nothing entered since is lost.
+3. Restore the last backup from before the wrong date into an empty project, as described above, and enter what came after it again. Sales come back by themselves with the next sync.
+4. If the date was ahead by a day or two only, waiting until the real date has caught up is simpler. Entries can be written down on paper meanwhile.

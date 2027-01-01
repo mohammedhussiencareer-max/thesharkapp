@@ -402,6 +402,21 @@ describe('order decisions api', () => {
   });
 
   describe('resultOf', () => {
+    it('keeps the time at which an order that is not due will be posted', () => {
+      expect(
+        resultOf({
+          ...okResult,
+          outcome: 'none',
+          reason: 'not_due',
+          due_at: '2030-01-15T13:00:00+00:00',
+        }),
+      ).toMatchObject({
+        reason: 'not_due',
+        dueAt: '2030-01-15T13:00:00+00:00',
+      });
+      expect(resultOf(okResult)).not.toHaveProperty('dueAt');
+    });
+
     it('refuses a result it does not understand', () => {
       expect(() => resultOf({ status: 'maybe' })).toThrow(genericCatalogError);
       expect(() => resultOf({ ...okResult, class: 'free' })).toThrow(
